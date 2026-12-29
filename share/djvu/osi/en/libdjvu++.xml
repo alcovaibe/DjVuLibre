@@ -24,7 +24,7 @@
 [1-%0!05u!] File chunk corrupt -- too short.
 </MESSAGE>
 <MESSAGE name="DjVuText.bad_version" number="10103">
-[1-%0!05u!] Text version '%1!c!' unexpected.
+[1-%0!05u!] Text version '%1!s!' unexpected.
 </MESSAGE>
 <MESSAGE name="DjVuText.one_word" number="10104">
 [1-%0!05u!] Separator found in the middle of a word.

@@ -16,7 +16,7 @@
 [1-%0!05u!] ファイルチャンクが不正です。ファイルチャンクが短すぎます。
 </MESSAGE>
 <MESSAGE name="DjVuText.bad_version" number="10103">
-[1-%0!05u!] テキストバージョン &apos;%1!c!&apos; はサポートしていません。
+[1-%0!05u!] テキストバージョン &apos;%1!s!&apos; はサポートしていません。
 </MESSAGE>
 <MESSAGE name="DjVuText.one_word" number="10104">
 [1-%0!05u!] 単語中にセパレータが見つかりました。

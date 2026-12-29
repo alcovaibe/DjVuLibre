@@ -928,7 +928,8 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
         else if (file->is_decode_failed())
           get_portcaster()->notify_file_flags_changed(file, DECODE_FAILED, 0);
       }
-      desc.format( ERR_MSG("DjVuFile.indir_chunk1") "\t" + file->get_url().fname() );
+      desc.format( ERR_MSG("DjVuFile.indir_chunk1") "\t%s",
+                   (const char *)file->get_url().fname() );
     } else
       desc.format( ERR_MSG("DjVuFile.indir_chunk2") );
   }
