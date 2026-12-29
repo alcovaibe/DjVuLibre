@@ -118,9 +118,8 @@ class JB2Image;
     can then create a \Ref{MMRDecoder} object with the flags #inverted# and
     #striped# as obtained when decoding the header.  One can also decode raw
     MMR data by simply initialising a \Ref{MMRDecoder} object with flag
-    #striped# unset.  Each call to \Ref{MMRDecoder::scanruns},
-    \Ref{MMRDecoder::scanrle} or \Ref{MMRDecoder::scanline} will then decode a
-    row of the MMR encoded image.
+    #striped# unset.  Each call to \Ref{MMRDecoder::scanruns} will then decode
+    a row of the MMR encoded image.
 
     Function \Ref{MMRDecoder::decode} is a convenience function for decoding
     the contents of a #"Smmr"# chunk.  It returns a \Ref{JB2Image} divided
@@ -179,31 +178,12 @@ public:
       specified by the optional argument #endptr#.  The buffer data should be
       processed before calling this function again. */
   const unsigned short *scanruns(const unsigned short **endptr=0);
-  /** Decodes a scanline and returns a pointer to RLE encoded data.  The
-      buffer contains the length of the runs for the current line encoded as
-      described in \Ref{PNM and RLE file formats}.)  The flag #invert# can be
-      used to indicate that the MMR data is encoded in reverse video.  The RLE
-      data is followed by two zero bytes.  The position of these two zeroes is
-      stored in the pointer specified by the optional argument #endptr#.  The
-      buffer data should be processed before calling this function again. This
-      is implemented by calling \Ref{MMRDecoder::scanruns}. */
-  const unsigned char  *scanrle(const bool invert, 
-                                const unsigned char **endptr=0);
-#if 0
-  /** Decodes a scanline and returns a pointer to an array of #0# or #1# bytes.
-      Returns a pointer to the scanline buffer containing one byte per pixel. 
-      The buffer data should be processed before calling this function again.
-      This is implemented by calling \Ref{MMRDecoder::scanruns}. */
-  const unsigned char *scanline();
-#endif
  private:
   int width;
   int height;
   int lineno;
   int striplineno;
   int rowsperstrip;
-  unsigned char  *line;
-  GPBuffer<unsigned char> gline;
   unsigned short *lineruns;
   GPBuffer<unsigned short> glineruns;
   unsigned short *prevruns;
