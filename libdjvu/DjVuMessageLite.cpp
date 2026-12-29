@@ -137,7 +137,11 @@ DjVuMessageLite::getByteStream(void)
 GP<DjVuMessageLite> &
 DjVuMessageLite::getDjVuMessageLite(void)
 {
-  static GP<DjVuMessageLite> message;
+  // The message catalogue is reachable from DjVuFile decode threads, which
+  // report errors through DjVuMessageLite::LookUp.  A function-local static
+  // would be destroyed by exit() while such a thread is still running, and the
+  // thread would then read a freed message map.  Never destroy it.
+  static GP<DjVuMessageLite> &message = *(new GP<DjVuMessageLite>);
   return message;
 }
 
