@@ -24,7 +24,7 @@
 [1-%0!05u!] Fehlerhafter Dateiabschnitt: zu kurz.
 </MESSAGE>
 <MESSAGE name="DjVuText.bad_version" number="10103">
-[1-%0!05u!] Unerwartete Textversion: '%1!c!'
+[1-%0!05u!] Unerwartete Textversion: '%1!s!'
 </MESSAGE>
 <MESSAGE name="DjVuText.one_word" number="10104">
 [1-%0!05u!] Trennzeichen mitten in Wort gefunden

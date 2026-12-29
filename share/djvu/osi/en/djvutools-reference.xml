@@ -122,7 +122,7 @@
 <MESSAGE name="ddjvu.compound" number="17705"
   value="This is a legal Compound DjVu image." />
 <MESSAGE name="ddjvu.decode" number="17706"
-  value="Decoding time: %1!lu! ms" />
+  value="Decoding time: %1!u! ms" />
 <MESSAGE name="ddjvu.dupl_page" number="17707"
   value="[1-%0!05u!] Duplicate page number specification." />
 <MESSAGE name="ddjvu.dupl_render" number="17708"
@@ -150,7 +150,7 @@
 <MESSAGE name="ddjvu.photo" number="17719"
   value="This is a legal Photo DjVu image." />
 <MESSAGE name="ddjvu.render" number="17720"
-  value="Rendering time: %1!lu! ms." />
+  value="Rendering time: %1!u! ms." />
 <MESSAGE name="ddjvu.syntax" number="17721"
   value="[1-%0!05u!] Syntax error in geometry specification." />
 <MESSAGE name="cjb2.ccs_after" number="17800"

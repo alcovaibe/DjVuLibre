@@ -24,7 +24,7 @@
 [1-%0!05u!] Bloc de fichier endommagé : taille insuffisante.
 </MESSAGE>
 <MESSAGE name="DjVuText.bad_version" number="10103">
-[1-%0!05u!] Version de texte %1!c! inattendue
+[1-%0!05u!] Version de texte %1!s! inattendue
 </MESSAGE>
 <MESSAGE name="DjVuText.one_word" number="10104">
 [1-%0!05u!] Détection d'un séparateur au milieu d&apos;un mot.

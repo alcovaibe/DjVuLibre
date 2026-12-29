@@ -536,10 +536,9 @@ MMRDecoder::~MMRDecoder() {}
 
 MMRDecoder::MMRDecoder( const int xwidth, const int xheight )
 : width(xwidth), height(xheight), lineno(0), 
-  striplineno(0), rowsperstrip(0), gline(line,width+8),
+  striplineno(0), rowsperstrip(0),
   glineruns(lineruns,width+8), gprevruns(prevruns,width+8)
 {
-  gline.clear();
   glineruns.clear();
   gprevruns.clear();
   lineruns[0] = width;
@@ -790,67 +789,6 @@ MMRDecoder::scanruns(const unsigned short **endptr)
 }
 
 
-
-const unsigned char *
-MMRDecoder::scanrle(const bool invert, const unsigned char **endptr)
-{
-  // Obtain run lengths
-  const unsigned short *xre;
-  const unsigned short *xr = scanruns(&xre);
-  if (!xr)
-    return 0;
-  unsigned char *p=line;
-  // Process inversion
-  if (invert)
-    {
-      if (! *xr) 
-      {
-        xr++;
-      }else
-      {
-        *p = 0; p++;
-      }
-    }
-  // Encode lenghts using the RLE format
-  for(int a0=0;a0 < width;)
-  {
-    if (xr > xre) return 0;
-    int count = *xr++;
-    a0 += count;
-    GBitmap::append_run(p, count);
-  }
-  if (endptr)
-    *endptr = p;
-  p[0] = 0;
-  p[1] = 0;
-  return line;
-}
-
-
-#if 0
-const unsigned char *
-MMRDecoder::scanline(void)
-{
-  // Obtain run lengths
-  const unsigned short *xre;
-  const unsigned short *xr = scanruns();
-  if (!xr) return 0;
-  // Allocate data buffer if needed
-  unsigned char *p = line;
-  // Decode run lengths
-  int a0 = 0;
-  int a0color = 0;
-  while (a0 < width)
-    {
-      if (xr > xre) return 0;
-      int a1 = a0 + *xr++;
-      while (a0<a1 && a0<width)
-        line[a0++] = a0color;
-      a0color = !a0color;
-    }
-  return line;
-}
-#endif
 
 
 

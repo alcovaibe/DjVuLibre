@@ -196,15 +196,12 @@ protected:
 
   /*  Expands a single message and inserts the arguments. Single_Message
       contains no separators (newlines), but includes all the parameters
-      separated by tabs. */
+      separated by tabs.  The message text is scanned once, from left to
+      right; each '%N!...!' field description is replaced by argument N.
+      Substituted arguments are never rescanned, so argument text cannot
+      introduce new field descriptions.  Arguments that the message does
+      not mention are appended at the end. */
   GUTF8String LookUpSingle( const GUTF8String & Single_Message ) const;
-
-  /*  Insert a string into the message text. Will insert into any field
-      description.  Except for an ArgId of zero (message number), if the
-      #ArgId# is not found, the routine adds a line with the parameter
-      so information will not be lost. */
-  void InsertArg(
-    GUTF8String &message, const int ArgId, const GUTF8String &arg ) const;
 
   void AddByteStream(const GP<ByteStream> &bs);
 

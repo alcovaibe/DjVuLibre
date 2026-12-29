@@ -72,6 +72,7 @@
 #include "GURL.h"
 #include "debug.h"
 #include <ctype.h>
+#include <stdio.h>
 #include <string.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -136,7 +137,11 @@ DjVuMessageLite::getByteStream(void)
 GP<DjVuMessageLite> &
 DjVuMessageLite::getDjVuMessageLite(void)
 {
-  static GP<DjVuMessageLite> message;
+  // The message catalogue is reachable from DjVuFile decode threads, which
+  // report errors through DjVuMessageLite::LookUp.  A function-local static
+  // would be destroyed by exit() while such a thread is still running, and the
+  // thread would then read a freed message map.  Never destroy it.
+  static GP<DjVuMessageLite> &message = *(new GP<DjVuMessageLite>);
   return message;
 }
 
@@ -225,6 +230,202 @@ DjVuMessageLite::LookUp( const GUTF8String & MessageList ) const
 }
 
 
+// ------------------------------------------------------------------
+// Field descriptions
+//
+// A message text contains field descriptions of the form '%N!body!'
+// where N is a decimal position indicator selecting one of the
+// arguments, and body is a conversion specification that is passed to
+// snprintf(3) after a percent sign has been prepended.  The routines
+// below check a body before it reaches snprintf.  Only the conversions
+// effectively used by the message files are accepted; in particular
+// '%n' can never be accepted because it would write through one of the
+// arguments.  Widths and precisions are bounded so that a message file
+// cannot request an arbitrarily large output.
+
+#define MSG_MAX_FIELD 512   /* largest accepted width or precision */
+
+//  Checks that 'body' is a well formed conversion specification.
+//  Returns the conversion character, or 0 when the body must not be
+//  given to snprintf.  Argument 'format' receives the corresponding
+//  snprintf format string, with bounded width and precision.
+static char
+check_body(const GUTF8String &body, GUTF8String &format)
+{
+  const int len = body.length();
+  int i = 0;
+  //  Flags
+  while (i < len && body[i] && strchr("-+ #0", (unsigned char)body[i]))
+    i += 1;
+  const GUTF8String flags = body.substr(0, i);
+  //  Width
+  int width = 0;
+  int nwidth = 0;
+  while (i < len && isdigit((unsigned char)body[i])) {
+    if (width < MSG_MAX_FIELD)
+      width = width * 10 + (body[i] - '0');
+    if (width > MSG_MAX_FIELD)
+      width = MSG_MAX_FIELD;
+    nwidth += 1;
+    i += 1;
+  }
+  //  Precision
+  int precision = -1;
+  if (i < len && body[i] == '.') {
+    i += 1;
+    precision = 0;
+    while (i < len && isdigit((unsigned char)body[i])) {
+      if (precision < MSG_MAX_FIELD)
+        precision = precision * 10 + (body[i] - '0');
+      if (precision > MSG_MAX_FIELD)
+        precision = MSG_MAX_FIELD;
+      i += 1;
+    }
+  }
+  //  Exactly one conversion character, taken from the accepted set.
+  //  Anything else -- a length modifier, a second conversion
+  //  character, the 'n' conversion, a stray character -- is rejected.
+  if (i != len - 1)
+    return 0;
+  const char conv = body[i];
+  switch (conv) {
+    case 'd': case 'i': case 'u': case 'o':
+    case 'x': case 'X': case 'f': case 'g':
+    case 'e': case 's':
+      break;
+    default:
+      return 0;
+  }
+  //  Rebuild the format string from the parsed elements so that the
+  //  bounds applied above cannot be bypassed.
+  format = "%" + flags;
+  if (nwidth)
+    format += GUTF8String(width);
+  if (precision >= 0)
+    format += "." + GUTF8String(precision);
+  format += conv;
+  return conv;
+}
+
+//  Reports a conversion specification that could not be validated.
+static void
+warn_bad_body(const GUTF8String &body)
+{
+  fprintf(stderr, "DjVuMessage: malformed field description '%s!'\n",
+          (const char *)body);
+}
+
+//  Formats 'arg' according to a validated conversion specification.
+//  Returns 0 when the argument cannot be interpreted as required by
+//  the conversion character; the caller then uses the argument verbatim.
+static int
+render_body(const GUTF8String &format, const char conv,
+            const GUTF8String &arg, GUTF8String &result)
+{
+  const char * const fmt = (const char *)format;
+  switch (conv) {
+    case 'd': case 'i':
+      result.format(fmt, arg.toInt());
+      return 1;
+    case 'u': case 'o': case 'x': case 'X':
+      result.format(fmt, (unsigned int)arg.toInt());
+      return 1;
+    case 'f': case 'g': case 'e': {
+      int endpos = -1;
+      const double value = arg.toDouble(0, endpos);
+      if (endpos < 0)
+        return 0;
+      result.format(fmt, value);
+      return 1;
+    }
+    default: /* 's' */
+      result.format(fmt, (const char *)arg);
+      return 1;
+  }
+}
+
+//  Scans 'text' once from left to right and copies it to 'result',
+//  replacing each field description by the argument selected by its
+//  position indicator.  Index 0 selects 'msg_number'; index N selects
+//  args[N-1].  Substituted text is copied to the result and is never
+//  scanned again, so that an argument cannot introduce a new field
+//  description, whatever it contains.  A field description that
+//  selects an argument which was not supplied is copied verbatim, as
+//  was done previously.  Array 'used' receives one byte per argument,
+//  set to one when the argument has been used.
+static void
+substitute_fields(const GUTF8String &text,
+                  const DArray<GUTF8String> &args, const int count,
+                  const GUTF8String &msg_number,
+                  GUTF8String &result, DArray<char> &used)
+{
+  result.empty();
+  used.resize(count - 1);
+  for (int i = 0; i < count; i++)
+    used[i] = 0;
+  const int len = text.length();
+  int pos = 0;
+  while (pos < len) {
+    const int pct = text.search('%', pos);
+    if (pct < 0) {
+      result += text.substr(pos, len - pos);
+      break;
+    }
+    if (pct > pos)
+      result += text.substr(pos, pct - pos);
+    //  A field description is '%', decimal digits, '!', body, '!'
+    int i = pct + 1;
+    long index = 0;
+    int ndigits = 0;
+    while (i < len && isdigit((unsigned char)text[i])) {
+      if (index < 1000000)
+        index = index * 10 + (text[i] - '0');
+      ndigits += 1;
+      i += 1;
+    }
+    if (ndigits == 0 || i >= len || text[i] != '!') {
+      //  Not a field description.  Keep the percent sign verbatim.
+      result += '%';
+      pos = pct + 1;
+      continue;
+    }
+    const int body_end = text.search('!', i + 1);
+    if (body_end < 0) {
+      result += '%';
+      pos = pct + 1;
+      continue;
+    }
+    //  Select the argument designated by the position indicator
+    const GUTF8String *argp = 0;
+    if (index == 0)
+      argp = &msg_number;
+    else if (index >= 1 && index <= count)
+      argp = &args[(int)index - 1];
+    if (! argp) {
+      result += text.substr(pct, body_end + 1 - pct);
+      pos = body_end + 1;
+      continue;
+    }
+    //  Format the argument, or use it verbatim when the message file
+    //  contains a conversion specification we do not accept.
+    const GUTF8String body = text.substr(i + 1, body_end - i - 1);
+    GUTF8String format;
+    GUTF8String value;
+    const char conv = check_body(body, format);
+    if (! conv) {
+      warn_bad_body(body);
+      value = *argp;
+    } else if (! render_body(format, conv, *argp, value)) {
+      value = *argp;
+    }
+    result += value;
+    if (index >= 1)
+      used[(int)index - 1] = 1;
+    pos = body_end + 1;
+  }
+}
+
+
 // Expands a single message and inserts the arguments. Single_Message
 // contains no separators (newlines), but includes all the parameters
 // separated by tabs.
@@ -236,7 +437,7 @@ DjVuMessageLite::LookUpSingle( const GUTF8String &Single_Message ) const
     return Single_Message;
 #endif
   //  Isolate the message ID and get the corresponding message text
-  int ending_posn = Single_Message.contains("\t\v");
+  int ending_posn = Single_Message.search('\t');
   if( ending_posn < 0 )
     ending_posn = Single_Message.length();
   GUTF8String msg_text;
@@ -261,30 +462,51 @@ DjVuMessageLite::LookUpSingle( const GUTF8String &Single_Message ) const
       return LookUpSingle(unrecognized + ("\t" + Single_Message));
     }
   }
-    
-  //  Insert the parameters (if any)
-  unsigned int param_num = 0;
-  while( (unsigned int)ending_posn < Single_Message.length() )
-  {
-    GUTF8String arg;
-    const int start_posn = ending_posn+1;
-    if(Single_Message[ending_posn] == '\v')
-    {
-      ending_posn=Single_Message.length();
-      arg=LookUpSingle(Single_Message.substr(start_posn,ending_posn));
-    }else
-    {
-      ending_posn = Single_Message.contains("\v\t",start_posn);
-      if( ending_posn < 0 )
-        ending_posn = Single_Message.length();
-      arg=Single_Message.substr(start_posn, ending_posn-start_posn);
-    }
-    InsertArg( msg_text, ++param_num, arg);
-  }
-  //  Insert the message number
-  InsertArg( msg_text, 0, msg_number );
 
-  return msg_text;
+  //  Split the parameters.  A tab introduces a plain argument, which
+  //  extends to the next tab or to the end of the string.
+  const unsigned int total = Single_Message.length();
+  DArray<GUTF8String> args;
+  int count = 0;
+  while( (unsigned int)ending_posn < total )
+  {
+    const int start_posn = ending_posn+1;
+    ending_posn = Single_Message.search('\t',start_posn);
+    if( ending_posn < 0 )
+      ending_posn = total;
+    args.touch(count);
+    args[count] = Single_Message.substr(start_posn, ending_posn-start_posn);
+    count += 1;
+  }
+
+  //  Substitute the arguments and the message number in a single pass.
+  GUTF8String result;
+  DArray<char> used;
+  substitute_fields(msg_text, args, count, msg_number, result, used);
+
+  //  Report the arguments that the message did not mention, so that
+  //  information will not be lost.  The argument is substituted into
+  //  the parameter line and is never parsed, so that an argument
+  //  cannot select another message name.
+  for (int i = 1; i < count; i++)
+  {
+    if (used[i])
+      continue;
+    GUTF8String ptext;
+    GUTF8String pnumber;
+    LookUpID(uparameter, ptext, pnumber);
+    if (! ptext.length())
+      ptext = uparameter_default;
+    DArray<GUTF8String> one;
+    one.touch(0);
+    one[0] = args[i];
+    GUTF8String line;
+    DArray<char> dummy;
+    substitute_fields(ptext, one, 1, pnumber, line, dummy);
+    result += "\n" + line;
+  }
+
+  return result;
 }
 
 
@@ -334,84 +556,6 @@ DjVuMessageLite::LookUpID( const GUTF8String &xmsgID,
       {
         message_number=tag->get_args()[numberpos];
       }
-    }
-  }
-}
-
-
-// Insert a string into the message text. Will insert into any field
-// description.  Except for an ArgId of zero (message number), if the ArgId
-// is not found, the routine adds a line with the parameter so information
-// will not be lost.
-void
-DjVuMessageLite::InsertArg( GUTF8String &message,
-  const int ArgId, const GUTF8String &arg ) const
-{
-    // argument target string
-  const GUTF8String target= "%"+GUTF8String(ArgId)+"!";
-    // location of target string
-  int format_start = message.search( (const char *)target );
-  if( format_start >= 0 )
-  {
-    do
-    {
-      const int n=format_start+target.length()+1;
-      const int format_end=message.search((unsigned long)'!',n);
-      if (format_end <= format_start) {
-        // This is insane. Not only this code makes no sense when
-        // formats in message strings are illegal, but nothing
-        // prevents a substitution to create new and possibly illegal
-        // format strings!
-        break;
-      } else {
-        const int len=1+format_end-n;
-        if(len && isascii(message[n-1]))
-        {
-          GUTF8String narg;
-          GUTF8String format="%"+message.substr(n-1,len);
-          switch(format[len])
-          {
-            case 'd':
-            case 'i':
-              narg.format((const char *)format,arg.toInt());
-              break;
-            case 'u':
-            case 'o':
-            case 'x':
-            case 'X':
-              narg.format((const char *)format,(unsigned int)arg.toInt());
-              break;
-            case 'f':
-            case 'g':
-            case 'e':
-              {
-                int endpos;
-                narg.format((const char *)format, arg.toDouble(0,endpos));
-                if( endpos < 0 )
-                  narg = arg;
-              }
-              break;
-            default:
-              narg.format((const char *)format,(const char *)arg);
-              break;
-          }
-          message = message.substr( 0, format_start )+narg
-            +message.substr( format_end+1, -1 );
-        }else
-        {
-          message = message.substr( 0, format_start )+arg
-            +message.substr( format_end+1, -1 );
-        }
-      }
-      format_start=message.search((const char*)target, format_start+arg.length());
-    } while(format_start >= 0);
-  }
-  else
-  {
-    //  Not found, fake it
-    if( ArgId != 0 )
-    {
-      message += "\n"+LookUpSingle(uparameter+("\t"+arg));
     }
   }
 }
