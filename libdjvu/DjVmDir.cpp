@@ -221,183 +221,195 @@ DjVmDir::File::get_str_type(void) const
 
 const int DjVmDir::version=1;
 
-void 
-DjVmDir::decode(const GP<ByteStream> &gstr)
+static int
+read_directory_strings(ByteStream &stream, GTArray<char> &strings)
 {
-   ByteStream &str=*gstr;
-   DEBUG_MSG("DjVmDir::decode(): decoding contents of 'DIRM' chunk...\n");
-   DEBUG_MAKE_INDENT(3);
-   
-   GCriticalSectionLock lock(&class_lock);
-
-   GPosition pos;
-
-   files_list.empty();
-   page2file.resize(-1);
-   name2file.empty();
-   id2file.empty();
-
-   int ver=str.read8();
-   bool bundled=(ver & 0x80)!=0;
-   ver&=0x7f;
-
-   DEBUG_MSG("DIRM version=" << ver << ", our version=" << version << "\n");
-   if (ver>version)
-      G_THROW( ERR_MSG("DjVmDir.version_error") "\t" 
-               + GUTF8String(version) + "\t" + GUTF8String(ver));
-   // Unable to read DJVM directories of versions higher than xxx
-   // Data version number is yyy.
-   DEBUG_MSG("bundled directory=" << bundled << "\n");
-   DEBUG_MSG("reading the directory records...\n");
-   int files=str.read16();
-   DEBUG_MSG("number of files=" << files << "\n");
-
-   if (files)
-   {
-      DEBUG_MSG("reading offsets (and sizes for ver==0)\n");
-      for(int nfile=0;nfile<files;nfile++)
-      {
-         GP<File> file=new File();
-         files_list.append(file);
-         if (bundled)
-         {
-            file->offset=str.read32();
-            if (ver==0)
-              file->size=str.read24();
-            if (file->offset==0)
-               G_THROW( ERR_MSG("DjVmDir.no_indirect") );
-         } else
-         {
-           file->offset=file->size=0;
-         }
-      }
-
-      GP<ByteStream> gbs_str=BSByteStream::create(gstr);
-      ByteStream &bs_str=*gbs_str;
-      if (ver>0)
-      {
-         DEBUG_MSG("reading and decompressing sizes...\n");
-         for(GPosition pos=files_list;pos;++pos)
-            files_list[pos]->size=bs_str.read24();
-      }
-         
-      DEBUG_MSG("reading and decompressing flags...\n");
-      for(pos=files_list;pos;++pos)
-         files_list[pos]->flags=bs_str.read8();
-
-      if (!ver)
-      {
-         DEBUG_MSG("converting flags from version 0...\n");
-         for(pos=files_list;pos;++pos)
-         {
-            unsigned char flags_0=files_list[pos]->flags;
-            unsigned char flags_1;
-            flags_1=(flags_0 & File::IS_PAGE_0)?(File::PAGE):(File::INCLUDE);
-            if (flags_0 & File::HAS_NAME_0)
-              flags_1|=File::HAS_NAME;
-            if (flags_0 & File::HAS_TITLE_0)
-              flags_1|=File::HAS_TITLE;
-            files_list[pos]->flags=flags_1;
-         }
-      }
-   
-      DEBUG_MSG("reading and decompressing names...\n");
-      GTArray<char> strings;
-      char buffer[1024];
-      int length;
-      while((length=bs_str.read(buffer, 1024)))
-      {
-         int strings_size=strings.size();
-         strings.resize(strings_size+length-1);
-         memcpy((char*) strings+strings_size, buffer, length);
-      }
-      DEBUG_MSG("size of decompressed names block=" << strings.size() << "\n");
-      int strings_size=strings.size();
-      strings.resize(strings_size+3);
-      memset((char*) strings+strings_size, 0, 4);
-      
-      // Copy names into the files
-      const char * ptr=strings;
-      for(pos=files_list;pos;++pos)
-      {
-         GP<File> file=files_list[pos];
-         if (ptr >= (const char*)strings + strings_size)
-           G_THROW( ByteStream::EndOfFile );
-         file->id=ptr;
-         ptr+=file->id.length()+1;
-         if (file->flags & File::HAS_NAME)
-         {
-           file->name=ptr;
-           ptr+=file->name.length()+1;
-         }
-         else
-         {
-            file->name=file->id;
-         }
-         if (file->flags & File::HAS_TITLE)
-         {
-           file->title=ptr;
-           ptr+=file->title.length()+1;
-         }
-         else
-         {
-           file->title=file->id;
-         }
-         /* msr debug:  multipage file, file->title is null.  
-         DEBUG_MSG(file->name << ", " << file->id << ", " << file->title << ", " <<
-                   file->offset << ", " << file->size << ", " <<
-                   file->is_page() << "\n"); */
-      }
-
-      // Check that there is only one file with SHARED_ANNO flag on
-      int shared_anno_cnt=0;
-      for(pos=files_list;pos;++pos)
-      {
-         if (files_list[pos]->is_shared_anno())
-         {
-            shared_anno_cnt++;
-         }
-      }
-      if (shared_anno_cnt>1)
-        G_THROW( ERR_MSG("DjVmDir.corrupt") );
-
-         // Now generate page=>file array for direct access
-      int pages=0;
-      for(pos=files_list;pos;++pos)
-              pages+=files_list[pos]->is_page() ? 1 : 0;
-      DEBUG_MSG("got " << pages << " pages\n");
-      page2file.resize(pages-1);
-      int page_num=0;
-      for(pos=files_list;pos;++pos)
-      {
-               GP<File> file=files_list[pos];
-               if (file->is_page())
-               {
-                  page2file[page_num]=file;
-                  file->page_num=page_num++;
-               }
-      }
-
-         // Generate name2file map
-      for(pos=files_list;pos;++pos)
-      {
-	       GP<File> file=files_list[pos];
-	       if (name2file.contains(file->name))
-	          G_THROW( ERR_MSG("DjVmDir.dupl_name") "\t" + file->name );
-	       name2file[file->name]=file;
-      }
-
-         // Generate id2file map
-      for(pos=files_list;pos;++pos)
-      {
-	       GP<File> file=files_list[pos];
-	       if (id2file.contains(file->id))
-	          G_THROW( ERR_MSG("DjVmDir.dupl_id") "\t" + file->id);
-	       id2file[file->id]=file;
-      }
-   }
+  char buffer[1024];
+  int length;
+  while ((length = stream.read(buffer, sizeof(buffer))))
+    {
+      const int start = strings.size();
+      strings.resize(start + length - 1);
+      memcpy((char *)strings + start, buffer, length);
+    }
+  const int size = strings.size();
+  DEBUG_MSG("size of decompressed names block=" << size << "\n");
+  // Terminate the final ID and its optional name and title.
+  strings.resize(size + 3);
+  memset((char *)strings + size, 0, 4);
+  return size;
 }
 
+static void
+read_directory_records(ByteStream &input, GPList<DjVmDir::File> &files, int count,
+                       bool bundled, int version)
+{
+  for (int i = 0; i < count; ++i)
+    {
+      GP<DjVmDir::File> file = DjVmDir::File::create();
+      files.append(file);
+      if (!bundled)
+        {
+          file->offset = file->size = 0;
+          continue;
+        }
+      file->offset = input.read32();
+      if (!version)
+        file->size = input.read24();
+      if (!file->offset)
+        G_THROW( ERR_MSG("DjVmDir.no_indirect") );
+    }
+}
+
+namespace {
+class DirectoryStrings
+{
+  GTArray<char> data;
+  const char *ptr;
+  const char *end;
+
+  void take(GUTF8String &value)
+  {
+    value = ptr;
+    ptr += value.length() + 1;
+  }
+
+public:
+  explicit DirectoryStrings(ByteStream &body)
+  {
+    const int size = read_directory_strings(body, data);
+    ptr = data;
+    end = ptr + size;
+  }
+
+  void read(GUTF8String &id, GUTF8String &name, GUTF8String &title,
+            bool has_name, bool has_title)
+  {
+    if (ptr >= end)
+      G_THROW(ByteStream::EndOfFile);
+    take(id);
+    if (has_name)
+      take(name);
+    else
+      name = id;
+    if (has_title)
+      take(title);
+    else
+      title = id;
+  }
+};
+}
+
+static int
+count_directory_pages(const GPList<DjVmDir::File> &files)
+{
+  int shared = 0, pages = 0;
+  for (GPosition pos = files; pos; ++pos)
+    {
+      const DjVmDir::File &file = *files[pos];
+      shared += file.is_shared_anno();
+      pages += file.is_page();
+    }
+  if (shared > 1)
+    G_THROW( ERR_MSG("DjVmDir.corrupt") );
+  return pages;
+}
+
+static void
+index_directory(const GPList<DjVmDir::File> &files, GPMap<GUTF8String, DjVmDir::File> &index,
+                GUTF8String DjVmDir::File::*field, const char *error)
+{
+  for (GPosition pos = files; pos; ++pos)
+    {
+      GP<DjVmDir::File> file = files[pos];
+      const GUTF8String &key = (*file).*field;
+      if (index.contains(key))
+        G_THROW(error + key);
+      index[key] = file;
+    }
+}
+
+void
+DjVmDir::decode(const GP<ByteStream> &gstr)
+{
+  DEBUG_MSG("DjVmDir::decode(): decoding contents of 'DIRM' chunk...\n");
+  DEBUG_MAKE_INDENT(3);
+  GCriticalSectionLock lock(&class_lock);
+  files_list.empty();
+  page2file.resize(-1);
+  name2file.empty();
+  id2file.empty();
+
+  const int header = gstr->read8();
+  const bool bundled = (header & 0x80) != 0;
+  const int ver = header & 0x7f;
+  DEBUG_MSG("DIRM version=" << ver << ", our version=" << version << "\n");
+  if (ver > version)
+    G_THROW( ERR_MSG("DjVmDir.version_error") "\t"
+             + GUTF8String(version) + "\t" + GUTF8String(ver));
+  DEBUG_MSG("bundled directory=" << bundled << "\n");
+  DEBUG_MSG("reading the directory records...\n");
+  const int count = gstr->read16();
+  DEBUG_MSG("number of files=" << count << "\n");
+  if (!count)
+    return;
+
+  DEBUG_MSG("reading offsets (and sizes for ver==0)\n");
+  read_directory_records(*gstr, files_list, count, bundled, ver);
+  GP<ByteStream> body = BSByteStream::create(gstr);
+
+  // Version 1 stores sizes together, ahead of the flag bytes.
+  if (ver)
+    {
+      DEBUG_MSG("reading and decompressing sizes...\n");
+      for (GPosition pos = files_list; pos; ++pos)
+        files_list[pos]->size = body->read24();
+    }
+  DEBUG_MSG("reading and decompressing flags...\n");
+  for (GPosition pos = files_list; pos; ++pos)
+    files_list[pos]->flags = body->read8();
+  if (!ver)
+    {
+      DEBUG_MSG("converting flags from version 0...\n");
+      for (GPosition pos = files_list; pos; ++pos)
+        {
+          const unsigned char old = files_list[pos]->flags;
+          unsigned char flags = old & File::IS_PAGE_0 ? File::PAGE : File::INCLUDE;
+          if (old & File::HAS_NAME_0)
+            flags |= File::HAS_NAME;
+          if (old & File::HAS_TITLE_0)
+            flags |= File::HAS_TITLE;
+          files_list[pos]->flags = flags;
+        }
+    }
+
+  DEBUG_MSG("reading and decompressing names...\n");
+  DirectoryStrings strings(*body);
+  for (GPosition pos = files_list; pos; ++pos)
+    {
+      File &file = *files_list[pos];
+      strings.read(file.id, file.name, file.title,
+                   file.flags & File::HAS_NAME, file.flags & File::HAS_TITLE);
+    }
+
+  const int pages = count_directory_pages(files_list);
+  DEBUG_MSG("got " << pages << " pages\n");
+  page2file.resize(pages - 1);
+  int number = 0;
+  for (GPosition pos = files_list; pos; ++pos)
+    {
+      GP<File> file = files_list[pos];
+      if (file->is_page())
+        {
+          page2file[number] = file;
+          file->page_num = number++;
+        }
+    }
+
+  // Validate all names before IDs so duplicate errors retain their priority.
+  index_directory(files_list, name2file, &File::name, ERR_MSG("DjVmDir.dupl_name") "\t");
+  index_directory(files_list, id2file, &File::id, ERR_MSG("DjVmDir.dupl_id") "\t");
+}
 
 void
 DjVmDir::encode(const GP<ByteStream> &gstr, const bool do_rename) const

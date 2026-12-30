@@ -75,86 +75,70 @@ namespace DJVU {
 #endif
 #endif
 
-static unsigned char nill=0;
-
-static void const * 
-checkmarks(void const * const xbuf,
-           unsigned int &bufsize,
-           GStringRep::EncodeType &rep)
+// A zero size with a known encoding is also used to probe a mark.
+static unsigned int
+leading_zero_mark(const unsigned char *buf, unsigned int size, GStringRep::EncodeType &type)
 {
-  unsigned char const *buf=(unsigned char const *)xbuf;
-  if(bufsize >= 2 || (xbuf && !bufsize && rep != GStringRep::XOTHER))
-  {
-    const unsigned int s=(((unsigned int)buf[0])<<8)+(unsigned int)buf[1];
-    switch(s)
+  if (size < 4 && (size || (type != GStringRep::XUCS4BE && type != GStringRep::XUCS4_2143)))
+    return 0;
+  if (buf[2] == 0xfe && buf[3] == 0xff)
+    type = GStringRep::XUCS4BE;
+  else if (buf[2] == 0xff && buf[3] == 0xfe)
+    type = GStringRep::XUCS4_2143;
+  else
+    return 0;
+  return 4;
+}
+
+static unsigned int
+mark_length(const unsigned char *buf, unsigned int size, GStringRep::EncodeType &type)
+{
+  const unsigned int prefix = (buf[0] << 8) | buf[1];
+  switch (prefix)
     {
-      case 0:
-        if((bufsize>=4)||(!bufsize && rep == GStringRep::XUCS4BE)
-          ||(!bufsize && rep == GStringRep::XUCS4_2143))
-        {
-          const unsigned int s=(((unsigned int)buf[2])<<8)+(unsigned int)buf[3];
-          if(s == 0xfeff)
-          { 
-            rep=GStringRep::XUCS4BE;
-            buf+=4;
-          }else if(s == 0xfffe)
+    case 0:
+      return leading_zero_mark(buf, size, type);
+    case 0xfffe:
+    case 0xfeff:
+      {
+        const GStringRep::EncodeType wide =
+          prefix == 0xfffe ? GStringRep::XUCS4LE : GStringRep::XUCS4_3412;
+        if ((size >= 4 || (!size && type == wide)) && !buf[2] && !buf[3])
           {
-            rep=GStringRep::XUCS4_2143;
-            buf+=4;
+            type = wide;
+            return 4;
           }
-        }
-        break;
-      case 0xfffe:
-        if(((bufsize>=4)||(!bufsize && rep == GStringRep::XUCS4LE)) 
-           && !((unsigned char *)buf)[2] && !((unsigned char *)buf)[3])
-        {
-          rep=GStringRep::XUCS4LE;
-          buf+=4;
-        }else
-        {
-          rep=GStringRep::XUTF16LE;
-          buf+=2;
-        }
-        break;
-      case 0xfeff:
-        if(((bufsize>=4)||(!bufsize && rep == GStringRep::XUCS4_3412)) 
-           && !((unsigned char *)buf)[2] && !((unsigned char *)buf)[3])
-        {
-          rep=GStringRep::XUCS4_3412;
-          buf+=4;
-        }else
-        {
-          rep=GStringRep::XUTF16LE;
-          buf+=2;
-        }
-        break;
-      case 0xefbb:
-        if(((bufsize>=3)||(!bufsize && GStringRep::XUTF8 == rep))&&(buf[2] == 0xbf))
-        {
-          rep=GStringRep::XUTF8;
-          buf+=3;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  if(buf != xbuf)
-  {
-    if(bufsize)
-    {
-      const size_t s=(size_t)xbuf-(size_t)buf;
-      if(bufsize> s)
-      {
-        bufsize-=s;
-      }else
-      {
-        bufsize=0;
-        buf=(const unsigned char *)&nill;
+        // Both short marks historically select LE in this interface.
+        type = GStringRep::XUTF16LE;
+        return 2;
       }
+    case 0xefbb:
+      if ((size >= 3 || (!size && type == GStringRep::XUTF8)) && buf[2] == 0xbf)
+        {
+          type = GStringRep::XUTF8;
+          return 3;
+        }
+      break;
     }
-  }
-  return buf;
+  return 0;
+}
+
+static const void *
+checkmarks(const void *input, unsigned int &size, GStringRep::EncodeType &type)
+{
+  const unsigned char *buf = static_cast<const unsigned char *>(input);
+  if (!buf || (size < 2 && (size || type == GStringRep::XOTHER)))
+    return input;
+  const unsigned int length = mark_length(buf, size, type);
+  if (!length)
+    return input;
+  if (!size)
+    return buf + length;
+  // Preserve the bounded API's mark handling. A marked buffer sets the
+  // encoding for the next call through get_remainder().
+  static const unsigned char empty = 0;
+  size = 0;
+  return &empty;
 }
 
 class GStringRep::Unicode : public GStringRep::UTF8
@@ -372,162 +356,122 @@ GStringRep::Unicode::create(
   return retval;
 }
 
-GP<GStringRep>
-GStringRep::Unicode::create(
-  void const * const xbuf,
-  unsigned int bufsize,
-  EncodeType t)
+// Estimate the output space and stop at the first zero input unit.
+// Read whole units with memcpy because a byte buffer need not be aligned.
+template<class Unit>
+static unsigned int
+measure_units(const unsigned char *&end, const unsigned char *limit,
+              unsigned int low, unsigned int high)
 {
-  GP<GStringRep> gretval;
-  GStringRep *retval=0;
-  void const * const buf=checkmarks(xbuf,bufsize,t); 
-  if(buf && bufsize)
-  {
-    unsigned char const *eptr=(unsigned char *)buf;
-    unsigned int maxutf8size=0;
-    void const* const xeptr=(void const *)((size_t)eptr+bufsize);
-    switch(t)
+  unsigned int capacity = 0;
+  while (size_t(limit - end) >= sizeof(Unit))
     {
-      case XUCS4:
-      case XUCS4BE:
-      case XUCS4LE:
-      case XUCS4_2143:
-      case XUCS4_3412:
-      {
-        for(uint32_t w;
-          (eptr<xeptr)&&(w=*(uint32_t const *)eptr);
-          eptr+=sizeof(uint32_t))
-        {
-          maxutf8size+=(w>0x7f)?6:1;
-        }
-        break;
-      }
-      case XUTF16:
-      case XUTF16BE:
-      case XUTF16LE:
-      {
-        for(uint16_t w;
-          (eptr<xeptr)&&(w=*(uint16_t const *)eptr);
-          eptr+=sizeof(uint16_t))
-        {
-          maxutf8size+=3;
-        }
-        break;
-      }
-      case XUTF8:
-        for(;(eptr<xeptr)&&*eptr;maxutf8size++,eptr++)
-          EMPTY_LOOP;
-        break;
-      case XEBCDIC:
-        for(;(eptr<xeptr)&&*eptr;eptr++)
-        {
-          maxutf8size+=(*eptr>0x7f)?2:1;
-        }
-        break;
-      default:
-        break;
+      Unit unit;
+      memcpy(&unit, end, sizeof(unit));
+      if (!unit)
+        return capacity;
+      capacity += unit > 0x7f ? high : low;
+      end += sizeof(unit);
     }
-    unsigned char *utf8buf=0;
-    GPBuffer<unsigned char> gutf8buf(utf8buf,maxutf8size+1);
-    utf8buf[0]=0;
-    if (maxutf8size)
+  // An incomplete unit belongs to the continuation buffer.
+  end = limit;
+  return capacity;
+}
+
+static unsigned int
+measure_input(const unsigned char *&end, unsigned int size, GStringRep::EncodeType type)
+{
+  const unsigned char *limit = end + size;
+  switch (type)
     {
-      unsigned char *optr=utf8buf;
-      unsigned char const *iptr=(unsigned char *)buf;
-      uint16_t const *sptr=(uint16_t *)buf;
-      uint32_t w;
-      switch(t)
-      {
-        case XUCS4:
-          for(;
-            (iptr<eptr)&&(w=*(uint32_t const *)iptr);
-             iptr+=sizeof(uint32_t const))
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XUCS4BE:
-          for(;(w=UCS4BEtoUCS4(iptr,eptr));)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XUCS4LE:
-          for(;(w=UCS4LEtoUCS4(iptr,eptr));)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XUCS4_2143:
-          for(;(w=UCS4_2143toUCS4(iptr,eptr));)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XUCS4_3412:
-          for(;(w=UCS4_3412toUCS4(iptr,eptr));)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XUTF16:
-          for(;(w=xUTF16toUCS4(sptr,eptr));)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XUTF16BE:
-          for(;(w=UTF16BEtoUCS4(iptr,eptr));)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XUTF16LE:
-          for(;(w=UTF16LEtoUCS4(iptr,eptr));)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XUTF8:
-          for(;(w=UTF8toUCS4(iptr,eptr));)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        case XEBCDIC:
-          for(;(iptr<eptr)&&(w=*iptr++);)
-          {
-            optr=UCS4toUTF8(w,optr);
-          }
-          break;
-        default:
-          break;
-      }
-      const unsigned int size=(size_t)optr-(size_t)utf8buf;
-      if(size)
-      {
-        retval=(gretval=GStringRep::Unicode::create(size));
-        memcpy(retval->data,utf8buf,size);
-      }
-      else
-      {
-        retval=(gretval=GStringRep::Unicode::create(1));
-        retval->size=size;
-      }
-      retval->data[size]=0;
-      gutf8buf.resize(0);
-      const size_t s=(size_t)eptr-(size_t)iptr;
-      retval->set_remainder(iptr,s,t);
+    case GStringRep::XUCS4:
+    case GStringRep::XUCS4BE:
+    case GStringRep::XUCS4LE:
+    case GStringRep::XUCS4_2143:
+    case GStringRep::XUCS4_3412:
+      return measure_units<uint32_t>(end, limit, 1, 6);
+    case GStringRep::XUTF16:
+    case GStringRep::XUTF16BE:
+    case GStringRep::XUTF16LE:
+      return measure_units<uint16_t>(end, limit, 3, 3);
+    case GStringRep::XUTF8:
+      return measure_units<unsigned char>(end, limit, 1, 1);
+    case GStringRep::XEBCDIC:
+      return measure_units<unsigned char>(end, limit, 1, 2);
+    default:
+      return 0;
     }
-  }
-  if(!retval)
+}
+
+typedef uint32_t (*UnicodeReader)(const unsigned char *&, const void *);
+
+static UnicodeReader
+byte_reader(GStringRep::EncodeType type)
+{
+  switch (type)
     {
-      retval=(gretval=GStringRep::Unicode::create(1));
-      retval->data[0]=0;
-      retval->size=0;
-      retval->set_remainder(0,0,t);
+    case GStringRep::XUCS4BE:    return UCS4BEtoUCS4;
+    case GStringRep::XUCS4LE:    return UCS4LEtoUCS4;
+    case GStringRep::XUCS4_2143: return UCS4_2143toUCS4;
+    case GStringRep::XUCS4_3412: return UCS4_3412toUCS4;
+    case GStringRep::XUTF16BE:   return UTF16BEtoUCS4;
+    case GStringRep::XUTF16LE:   return UTF16LEtoUCS4;
+    case GStringRep::XUTF8:      return GStringRep::UTF8toUCS4;
+    default:                     return 0;
     }
-  return gretval;
+}
+
+static unsigned char *
+convert_input(const unsigned char *&input, const unsigned char *end,
+              GStringRep::EncodeType type, unsigned char *output)
+{
+  if (type == GStringRep::XUCS4)
+    {
+      while (size_t(end - input) >= sizeof(uint32_t))
+        {
+          uint32_t word;
+          memcpy(&word, input, sizeof(word));
+          output = GStringRep::UCS4toUTF8(word, output);
+          input += sizeof(word);
+        }
+    }
+  else if (type == GStringRep::XUTF16)
+    {
+      // The native UTF-16 reader has its own cursor. Preserve the byte
+      // cursor used by the legacy continuation API.
+      const uint16_t *words = reinterpret_cast<const uint16_t *>(input);
+      while (uint32_t word = xUTF16toUCS4(words, end))
+        output = GStringRep::UCS4toUTF8(word, output);
+    }
+  else if (type == GStringRep::XEBCDIC)
+    {
+      while (input < end)
+        output = GStringRep::UCS4toUTF8(*input++, output);
+    }
+  else if (UnicodeReader read = byte_reader(type))
+    {
+      while (uint32_t word = read(input, end))
+        output = GStringRep::UCS4toUTF8(word, output);
+    }
+  return output;
+}
+
+GP<GStringRep>
+GStringRep::Unicode::create(const void *xbuf, unsigned int bufsize, EncodeType type)
+{
+  const unsigned char *input = static_cast<const unsigned char *>(checkmarks(xbuf, bufsize, type));
+  const unsigned char *end = input;
+  const unsigned int capacity = input && bufsize ? measure_input(end, bufsize, type) : 0;
+  unsigned char *bytes;
+  GPBuffer<unsigned char> storage(bytes, capacity + 1);
+  const unsigned int length = capacity ? convert_input(input, end, type, bytes) - bytes : 0;
+  GP<GStringRep> result = create(length ? length : 1);
+  if (length)
+    memcpy(result->data, bytes, length);
+  result->size = length;
+  result->data[length] = 0;
+  result->set_remainder(input, input ? end - input : 0, type);
+  return result;
 }
 
 static uint32_t

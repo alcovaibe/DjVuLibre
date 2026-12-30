@@ -161,147 +161,127 @@ IFFByteStream::check_id(const char *id)
 
 
 
-// IFFByteStream::get_chunk
-// -- get next chunk header
+namespace {
+// offset tracks bytes consumed. seekto stops before the secondary ID
+// because a composite chunk includes that ID in its declared size.
+struct ChunkHeader
+{
+  ByteStream &stream;
+  long &offset;
+  long &seekto;
+  const long *parent_end;
 
-int  
+  bool align()
+  {
+    if (seekto > offset)
+      {
+        stream.seek(seekto);
+        offset = seekto;
+      }
+    if (parent_end && offset == *parent_end)
+      return false;
+    if (offset & 1)
+      {
+        char pad;
+        const int bytes = stream.read(&pad, 1);
+        if (!bytes && !parent_end)
+          return false;
+        offset += bytes;
+      }
+    return true;
+  }
+
+  bool read_id(IFFByteStream &iff, char *id)
+  {
+    for (;;)
+      {
+        if (parent_end && offset == *parent_end)
+          return false;
+        if (parent_end && offset + 4 > *parent_end)
+          G_THROW( ERR_MSG("IFFByteStream.corrupt_end") );
+        const int bytes = stream.readall(id, 4);
+        offset += bytes;
+        seekto = offset;
+        if (!bytes && !parent_end)
+          return false;
+        if (bytes != 4)
+          G_THROW(ByteStream::EndOfFile);
+        if (!memcmp(id, "SDJV", 4))
+          iff.has_magic_sdjv = true;
+        else if (!memcmp(id, "AT&T", 4))
+          iff.has_magic_att = true;
+        else
+          return true;
+      }
+  }
+
+  long read_size()
+  {
+    if (parent_end && offset + 4 > *parent_end)
+      G_THROW( ERR_MSG("IFFByteStream.corrupt_end2") );
+    unsigned char bytes[4];
+    const int count = stream.readall(bytes, 4);
+    offset += count;
+    seekto = offset;
+    if (count != 4)
+      G_THROW(ByteStream::EndOfFile);
+    const long size = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+    if (parent_end && offset + size > *parent_end)
+      G_THROW( ERR_MSG("IFFByteStream.corrupt_mangled") );
+    return size;
+  }
+
+  void read_secondary_id(char *id)
+  {
+    if (parent_end && offset + 4 > *parent_end)
+      G_THROW( ERR_MSG("IFFByteStream.corrupt_header") );
+    const int count = stream.readall(id, 4);
+    offset += count;
+    if (count != 4)
+      G_THROW(ByteStream::EndOfFile);
+    if (IFFByteStream::check_id(id))
+      G_THROW( ERR_MSG("IFFByteStream.corrupt_2nd_id") );
+  }
+};
+}
+
+int
 IFFByteStream::get_chunk(GUTF8String &chkid, int *rawoffsetptr, int *rawsizeptr)
 {
-  int bytes;
-  char buffer[8];
-  
-  // Check that we are allowed to read a chunk
   if (dir > 0)
     G_THROW( ERR_MSG("IFFByteStream.read_write") );
   if (ctx && !ctx->bComposite)
     G_THROW( ERR_MSG("IFFByteStream.not_ready") );
   dir = -1;
 
-  // Seek to end of previous chunk if necessary
-  if (seekto > offset)
-    {
-      bs->seek(seekto);
-      offset = seekto;
-    }
-
-  // Skip padding byte
-  if (ctx && offset == ctx->offEnd)
+  ChunkHeader header = {*bs, offset, seekto, ctx ? &ctx->offEnd : 0};
+  if (!header.align())
     return 0;
-  if (offset & 1)
-    {
-      bytes = bs->read( (void*)buffer, 1);
-      if (bytes==0 && !ctx)
-        return 0;
-      offset += bytes;
-    }
-  
-  // Record raw offset
-  int rawoffset = offset;
-  
-  // Read chunk id (skipping magic sequences inserted here to make
-  // DjVu files recognizable.)
-  for(;;)
-  {
-    if (ctx && offset == ctx->offEnd)
-      return 0;
-    if (ctx && offset+4 > ctx->offEnd)
-      G_THROW( ERR_MSG("IFFByteStream.corrupt_end") );
-    bytes = bs->readall( (void*)&buffer[0], 4);
-    offset = seekto = offset + bytes;
-    if (bytes==0 && !ctx)
-      return 0;
-    if (bytes != 4)
-      G_THROW(ByteStream::EndOfFile);
-    if (buffer[0] == 'S' && buffer[1] == 'D' &&
-        buffer[2] == 'J' && buffer[3] == 'V' )
-      {
-        has_magic_sdjv = true;
-        continue;
-      }
-    else if (buffer[0] == 'A' && buffer[1] == 'T' &&
-             buffer[2] == '&' && buffer[3] == 'T' )
-      {
-        has_magic_att=true;
-        continue;
-      }
-    else
-      break;
-  }
-  
-  // Read chunk size
-  if (ctx && offset+4 > ctx->offEnd)
-    G_THROW( ERR_MSG("IFFByteStream.corrupt_end2") );
-  bytes = bs->readall( (void*)&buffer[4], 4);
-  offset = seekto = offset + bytes;
-  if (bytes != 4)
-    G_THROW( ByteStream::EndOfFile );
-  long size = ((unsigned char)buffer[4]<<24) |
-              ((unsigned char)buffer[5]<<16) |
-              ((unsigned char)buffer[6]<<8)  |
-              ((unsigned char)buffer[7]);
-  if (ctx && offset+size > ctx->offEnd)
-    G_THROW( ERR_MSG("IFFByteStream.corrupt_mangled") );
-  
-  // Check if composite 
-  int composite = check_id(buffer);
+  const int rawoffset = offset;
+  IFFContext next = {};
+  if (!header.read_id(*this, next.idOne))
+    return 0;
+  const long size = header.read_size();
+  const int composite = check_id(next.idOne);
   if (composite < 0)
     G_THROW( ERR_MSG("IFFByteStream.corrupt_id") );
-  
-  // Read secondary id of composite chunk
   if (composite)
-  {
-    if (ctx && ctx->offEnd<offset+4)
-      G_THROW( ERR_MSG("IFFByteStream.corrupt_header") );
-    bytes = bs->readall( (void*)&buffer[4], 4);
-    offset += bytes;
-    if (bytes != 4)
-      G_THROW( ByteStream::EndOfFile );
-    if (check_id(&buffer[4]))
-      G_THROW( ERR_MSG("IFFByteStream.corrupt_2nd_id") );
-  }
+    header.read_secondary_id(next.idTwo);
 
-  // Create context record
-  IFFContext *nctx = new IFFContext;
-  G_TRY
-  {
-    nctx->next = ctx;
-    nctx->offStart = seekto;
-    nctx->offEnd = seekto + size;
-    if (composite)
-    {
-      memcpy( (void*)(nctx->idOne), (void*)&buffer[0], 4);
-      memcpy( (void*)(nctx->idTwo), (void*)&buffer[4], 4);
-      nctx->bComposite = 1;
-    }
-    else
-    {
-      memcpy( (void*)(nctx->idOne), (void*)&buffer[0], 4);
-      memset( (void*)(nctx->idTwo), 0, 4);
-      nctx->bComposite = 0;
-    }
-  }
-  G_CATCH_ALL
-  {
-    delete nctx;
-    G_RETHROW;
-  }
-  G_ENDCATCH;
-  
-  // Install context record
-  ctx = nctx;
+  next.next = ctx;
+  next.offStart = seekto;
+  next.offEnd = seekto + size;
+  next.bComposite = composite;
+  ctx = new IFFContext(next);
   chkid = GUTF8String(ctx->idOne, 4);
   if (composite)
     chkid = chkid + ":" + GUTF8String(ctx->idTwo, 4);
-
-  // Return
   if (rawoffsetptr)
     *rawoffsetptr = rawoffset;
   if (rawsizeptr)
-    *rawsizeptr = ( ctx->offEnd - rawoffset + 1) & ~0x1;
+    *rawsizeptr = (ctx->offEnd - rawoffset + 1) & ~0x1;
   return size;
 }
-
-
 
 // IFFByteStream::put_chunk
 // -- write new chunk header

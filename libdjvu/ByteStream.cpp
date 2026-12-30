@@ -1126,76 +1126,82 @@ ByteStream::create(char const * const mode)
   return retval;
 }
 
-GP<ByteStream>
-ByteStream::create(const int fd,char const * const mode,const bool closeme)
-{
-  GP<ByteStream> retval;
-  const char *default_mode="rb";
 #if HAS_MEMMAP
-  if (   (!mode&&(fd!=0)&&(fd!=1)&&(fd!=2)) 
-      || (mode&&(GUTF8String("rb") == mode)))
-  {
-    MemoryMapByteStream *rb=new MemoryMapByteStream();
-    retval=rb;
-    /* Same as in the GURL overload: never let init() close the fd,
-       the fdopen() fallback below reuses that very number when
-       closeme is set (dup() is only done when it isn't). */
-    GUTF8String errmessage=rb->init(fd,false);
-    if(errmessage.length())
-    {
-      retval=0;
-    }
-    else if(closeme)
-    {
-      close(fd);
-    }
-  }
-  if(!retval)
+static bool
+map_descriptor(int fd, const char *mode)
+{
+  if (mode)
+    return GUTF8String("rb") == mode;
+  return fd != 0 && fd != 1 && fd != 2;
+}
 #endif
-  {
-    int fd2 = fd;
-    FILE *f = 0;
-    if (fd == 0 && !closeme 
-        && (!mode || mode[0]=='r') )
-      {
-        f=stdin;
-        default_mode = "r";
-        fd2=(-1);
-      }
-    else if (fd == 1 && !closeme 
-             && (!mode || mode[0]=='a' || mode[0]=='w') )
-      {
-        default_mode = "a";
-        f=stdout;
-        fd2 = -1;
-      }
-    else if (fd == 2 && !closeme
-             && (!mode || mode[0]=='a' || mode[0]=='w') )
-      {
-        default_mode = "a";
-        f=stderr;
-        fd2 = -1;
-      }
-    else
-      {
-        if (! closeme)
-          fd2 = dup(fd);
-        f = fdopen(fd2,(char*)(mode?mode:default_mode));
-      }
 
-    if(!f)
-      {
-        if ( fd2 >= 0)
-          close(fd2);
-        G_THROW( ERR_MSG("ByteStream.open_fail2") );
-      }
-    Stdio *sbs=new Stdio();
-    retval=sbs;
-    GUTF8String errmessage=sbs->init(f,mode?mode:default_mode,(fd2>=0));
-    if(errmessage.length())
-      G_THROW(errmessage);
-  }
-  return retval;
+// Standard streams are borrowed only when the requested access is compatible.
+// All other descriptors are either transferred by the caller or duplicated.
+static FILE *
+standard_stream(int fd, const char *&mode)
+{
+  if (fd == 0 && (!mode || mode[0] == 'r'))
+    {
+      if (!mode)
+        mode = "r";
+      return stdin;
+    }
+  if ((fd == 1 || fd == 2) && (!mode || mode[0] == 'a' || mode[0] == 'w'))
+    {
+      if (!mode)
+        mode = "a";
+      return fd == 1 ? stdout : stderr;
+    }
+  return 0;
+}
+
+static FILE *
+open_descriptor(int fd, const char *&mode, bool &owned)
+{
+  if (!owned)
+    {
+      if (FILE *stream = standard_stream(fd, mode))
+        return stream;
+      fd = dup(fd);
+      owned = true;
+    }
+  if (!mode)
+    mode = "rb";
+  FILE *file = fdopen(fd, mode);
+  if (!file && fd >= 0)
+    close(fd);
+  return file;
+}
+
+GP<ByteStream>
+ByteStream::create(const int fd, char const * const mode, const bool closeme)
+{
+#if HAS_MEMMAP
+  if (map_descriptor(fd, mode))
+    {
+      MemoryMapByteStream *mapped = new MemoryMapByteStream();
+      GP<ByteStream> stream = mapped;
+      // The stdio fallback needs the same descriptor if mapping fails.
+      if (!mapped->init(fd, false).length())
+        {
+          if (closeme)
+            close(fd);
+          return stream;
+        }
+    }
+#endif
+  const char *access = mode;
+  bool owned = closeme;
+  FILE *file = open_descriptor(fd, access, owned);
+  if (!file)
+    G_THROW( ERR_MSG("ByteStream.open_fail2") );
+  Stdio *stdio_stream = new Stdio();
+  GP<ByteStream> result = stdio_stream;
+  const GUTF8String error = stdio_stream->init(file, access, owned);
+  if (error.length())
+    G_THROW(error);
+  return result;
 }
 
 GP<ByteStream>

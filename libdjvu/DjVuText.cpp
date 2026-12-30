@@ -558,134 +558,97 @@ DjVuTXT::find_text_with_rect(const GRect &box, GUTF8String &text,
 }
 
 
+// Prefer the paragraph with the greatest fraction of its area covered.
+// A tie keeps the first paragraph in document order.
+static const DjVuTXT::Zone *
+selected_paragraph(const GList<DjVuTXT::Zone *> &paragraphs, const GRect &box)
+{
+  const DjVuTXT::Zone *selected = 0;
+  float best = 0;
+  for (GPosition pos = paragraphs; pos; ++pos)
+    {
+      GRect rect = paragraphs[pos]->rect;
+      const int area = rect.area();
+      if (rect.intersect(rect, box))
+        {
+          const float fraction = rect.area() / (float)area;
+          if (fraction > best)
+            {
+              best = fraction;
+              selected = paragraphs[pos];
+            }
+        }
+    }
+  return selected;
+}
+
+static void
+selected_lines(const DjVuTXT &page, const GRect &box, GList<DjVuTXT::Zone *> &lines)
+{
+  GList<DjVuTXT::Zone *> zones;
+  page.get_zones(DjVuTXT::PARAGRAPH, &page.page_zone, zones);
+  // OCR without paragraph structure falls back to all lines on the page.
+  const DjVuTXT::Zone *parent = zones.isempty() ? &page.page_zone : selected_paragraph(zones, box);
+  if (!parent)
+    return;
+  zones.empty();
+  page.get_zones(DjVuTXT::LINE, parent, zones);
+  for (GPosition pos = zones; pos; ++pos)
+    {
+      GRect rect = zones[pos]->rect;
+      const int half = rect.height() / 2;
+      if (rect.intersect(rect, box) && rect.height() > half)
+        lines.append(zones[pos]);
+    }
+}
+
+// On a multi-line selection, take the suffix of the first line and the
+// prefix of the last. The API returns that last prefix in reverse order.
+static void
+append_line_edge(const GList<DjVuTXT::Zone *> &words, const GRect &box,
+                 bool reverse, GList<DjVuTXT::Zone *> &result)
+{
+  bool started = false;
+  GPosition pos = words;
+  if (reverse)
+    pos = words.lastpos();
+  while (pos)
+    {
+      GRect rect = words[pos]->rect;
+      if (started || rect.intersect(rect, box))
+        {
+          result.append(words[pos]);
+          started = true;
+        }
+      if (reverse)
+        --pos;
+      else
+        ++pos;
+    }
+}
+
 GList<DjVuTXT::Zone *>
 DjVuTXT::find_text_in_rect(GRect target_rect, GUTF8String &text) const
-   // returns a list of zones of type WORD in the nearest/selected paragraph 
 {
-   GList<Zone *> zone_list;
-   GList<Zone *> lines;
-
-   get_zones((int)PARAGRAPH, &page_zone, zone_list);
-   // it's possible that no paragraph structure exists for reasons that  
-   // 1) ocr engine is not capable 2) file was modified by user. In such case, 
-   // we can only make a rough guess, i.e., select all the lines intersected with
-   // target_rect
-   if (zone_list.isempty())
-   {
-      get_zones((int)LINE, &page_zone, zone_list);
-      GPosition pos;
-      for(pos=zone_list; pos; ++pos)
-      {
-	 GRect rect=zone_list[pos]->rect;
-	 int h0=rect.height()/2;
-	 if(rect.intersect(rect,target_rect) && rect.height()>h0)
-	    lines.append(zone_list[pos]);
-      }
-   } else 
-   {
-      GPosition pos, pos_sel=zone_list;
-      float ar=0;
-      for(pos=zone_list; pos; ++pos)
-      {
-	 GRect rect=zone_list[pos]->rect;
-	 int area=rect.area();
-	 if (rect.intersect(rect, target_rect))
-	 {
-	    float ftmp=rect.area()/(float)area;
-	    if ( !ar || ar<ftmp )
-	    {
-	       ar=ftmp;
-	       pos_sel=pos;
-	    }
-	 }
-      }
-      Zone *parag = 0;
-      if ( ar>0 ) parag=zone_list[pos_sel];
-      zone_list.empty();
-      if ( ar>0 ) 
-      {
-	 get_zones((int)LINE, parag, zone_list);
-	 if ( !zone_list.isempty() )
-	 {
-	    for(GPosition pos=zone_list; pos; ++pos)
-	    {
-	       GRect rect=zone_list[pos]->rect;
-	       int h0=rect.height()/2;
-	       if(rect.intersect(rect,target_rect) && rect.height()>h0)
-		  lines.append(zone_list[pos]);
-	    }
-	 }
-      }
-   }
-
-   zone_list.empty();
-   if (!lines.isempty()) 
-   {
-      int i=1, lsize=lines.size();
-
+  GList<Zone *> result, lines;
+  selected_lines(*this, target_rect, lines);
+  const int count = lines.size();
+  int index = 0;
+  for (GPosition line = lines; line; ++line, ++index)
+    {
       GList<Zone *> words;
-      for (GPosition pos=lines; pos; ++pos, ++i)
-      {
-	 words.empty();
-	 get_zones((int)WORD, lines[pos], words);
-
-	 if ( lsize==1 )
-	 {
-	    for(GPosition p=words;p;++p)
-	    {
-	       GRect rect=words[p]->rect;
-	       if(rect.intersect(rect,target_rect))
-	       //if (target_rect.contains(words[p]->rect))
-		  zone_list.append(words[p]);
-	    }
-	 } else
-	 {
-	    if (i==1)
-	    {
-	       bool start=true;
-	       for(GPosition p=words; p; ++p)
-	       {
-		  if ( start )
-		  {
-		     GRect rect=words[p]->rect;
-		     if(rect.intersect(rect,target_rect))
-			//if (target_rect.contains(words[p]->rect))
-		     {
-			start=false;
-			zone_list.append(words[p]);
-		     }
-		  } else 
-		     zone_list.append(words[p]);
-	       }
-	    } else if (i==lsize)
-	    {
-	       bool end=true;
-	       for(GPosition p=words.lastpos();p;--p)
-	       {
-		  if ( end )
-		  {
-		     GRect rect=words[p]->rect;
-		     if(rect.intersect(rect,target_rect))
-			//if(target_rect.contains(words[p]->rect) )
-		     {
-			end=false;
-			zone_list.append(words[p]);
-		     }
-		  } else 
-		     zone_list.append(words[p]);
-	       }
-	    }
-
-	    if (i!=1 && i!=lsize )
-	    {
-	       for(GPosition p=words;p;++p)
-		  zone_list.append(words[p]);
-	    }
-	 }
-      }
-   } 
-
-   return zone_list;
+      get_zones(WORD, lines[line], words);
+      if (count > 1 && (index == 0 || index == count - 1))
+        append_line_edge(words, target_rect, index == count - 1, result);
+      else
+        for (GPosition word = words; word; ++word)
+          {
+            GRect rect = words[word]->rect;
+            if (count > 1 || rect.intersect(rect, target_rect))
+              result.append(words[word]);
+          }
+    }
+  return result;
 }
 
 unsigned int 

@@ -256,160 +256,162 @@ appendPath(const GURL &url,
     }
 }
 
+#if defined(_WIN32) || defined(UNIX)
+static void
+module_paths(GMap<GUTF8String, void *> &seen, GList<GURL> &paths)
+{
+  GURL module(GetModulePath());
+  if (module.is_empty() || !module.is_dir())
+    return;
+#if defined(UNIX) && !defined(AUTOCONF) && !defined(NDEBUG)
+  appendPath(GURL::UTF8(DebugModuleDjVuDir, module), seen, paths);
+#endif
+  appendPath(module, seen, paths);
+  // Search the module directory and three successive parents.
+  for (int level = 0; level < 4; ++level)
+    {
+      if (level)
+        module = module.base();
+      appendPath(GURL::UTF8(ModuleDjVuDir, module), seen, paths);
+      appendPath(GURL::UTF8(ProfilesDjVuDir, module), seen, paths);
+    }
+}
+#endif
+
+static void
+profile_roots(GList<GURL> &paths)
+{
+  GMap<GUTF8String, void *> seen;
+  const GUTF8String config = GOS::getenv(DjVuEnv);
+  if (config.length())
+    appendPath(GURL::Filename::UTF8(config), seen, paths);
+#if defined(_WIN32) || defined(UNIX)
+  module_paths(seen, paths);
+#endif
+#ifdef AUTOCONF
+  appendPath(GURL::Filename::UTF8(DjVuDataDir), seen, paths);
+#endif
+#ifdef _WIN32
+  appendPath(RegOpenReadConfig(HKEY_CURRENT_USER), seen, paths);
+  appendPath(RegOpenReadConfig(HKEY_LOCAL_MACHINE), seen, paths);
+#else
+  GUTF8String home = GOS::getenv("HOME");
+# if HAVE_GETPWUID
+  if (!home.length())
+    if (struct passwd *pw = getpwuid(getuid()))
+      home = GNativeString(pw->pw_dir);
+# endif
+  if (home.length())
+    appendPath(GURL::UTF8(LocalDjVuDir, GURL::Filename::UTF8(home)), seen, paths);
+#endif
+#ifdef LT_DEFAULT_PREFIX
+  appendPath(GURL::Filename::UTF8(DjVuPrefixDir), seen, paths);
+#endif
+  appendPath(GURL::Filename::UTF8(RootDjVuDir), seen, paths);
+}
+
+typedef GMap<GUTF8String, GP<lt_XMLTags> > LocaleMap;
+
+static void
+read_locale_maps(const GList<GURL> &paths, GList<LocaleMap> &maps)
+{
+  for (GPosition pos = paths; pos; ++pos)
+    {
+      const GURL path = GURL::UTF8(LanguageFile, paths[pos]);
+      if (!path.is_file())
+        continue;
+      const GP<lt_XMLTags> xml(lt_XMLTags::create(ByteStream::create(path, "rb")));
+      const GPList<lt_XMLTags> body(xml->get_Tags(bodystring));
+      GPosition first = body;
+      if (!first || first != body.lastpos())
+        G_THROW( ERR_MSG("XMLAnno.extra_body") );
+      if (!body[first])
+        G_THROW( ERR_MSG("XMLAnno.no_body") );
+      LocaleMap map;
+      lt_XMLTags::get_Maps(languagestring, localestring, body, map);
+      maps.append(map);
+    }
+}
+
+static GUTF8String
+message_locale()
+{
+  GUTF8String locale = getenv("LANGUAGE");
+  if (!locale)
+    {
+      const GUTF8String old(setlocale(LC_MESSAGES, 0));
+      locale = setlocale(LC_MESSAGES, "");
+      setlocale(LC_MESSAGES, (const char *)old);
+    }
+  return locale;
+}
+
+static void
+locale_directories(const GList<GURL> &paths, const GUTF8String &subdir, GList<GURL> &result)
+{
+  for (GPosition pos = paths; pos; ++pos)
+    {
+      const GURL path = GURL::UTF8(subdir, paths[pos]);
+      if (path.is_dir())
+        result.append(path);
+    }
+}
+
+static void
+find_locale(const GUTF8String &locale, const GList<LocaleMap> &maps,
+            const GList<GURL> &paths, GList<GURL> &result)
+{
+  // Try the complete name first, then strip modifier, encoding, region
+  // and trailing description, each relative to the original name.
+  static const char separators[] = " _.@";
+  for (int i = sizeof(separators) - 1; i >= 0; --i)
+    {
+      const int length = separators[i] ? locale.search(separators[i]) : locale.length();
+      if (length <= 0)
+        continue;
+      const GUTF8String key(locale, length);
+      const GUTF8String lowercase("downcase^" + key.downcase());
+      for (GPosition pos = maps; pos; ++pos)
+        {
+          const LocaleMap &map = maps[pos];
+          GPosition entry = map.contains(key);
+          if (!entry)
+            entry = map.contains(lowercase);
+          if (entry)
+            {
+              const GMap<GUTF8String, GUTF8String> &args = map[entry]->get_args();
+              GPosition source = args.contains(srcstring);
+              if (source)
+                locale_directories(paths, args[source], result);
+              return;
+            }
+        }
+      locale_directories(paths, key, result);
+    }
+}
+
 GList<GURL>
 DjVuMessage::GetProfilePaths(void)
 {
-  static bool first=true;
+  static bool first = true;
   static GList<GURL> realpaths;
-  if(first)
-  {
-    first=false;
-    GMap<GUTF8String,void *> pathsmap;
-    GList<GURL> paths;
-    GURL path;
-    const GUTF8String envp(GOS::getenv(DjVuEnv));
-    if(envp.length())
-      appendPath(GURL::Filename::UTF8(envp),pathsmap,paths);
-#if defined(_WIN32) || defined(UNIX)
-    GURL mpath(GetModulePath());
-    if(!mpath.is_empty() && mpath.is_dir())
+  if (first)
     {
-#if defined(UNIX) && !defined(AUTOCONF) && !defined(NDEBUG)
-      appendPath(GURL::UTF8(DebugModuleDjVuDir,mpath),pathsmap,paths);
-#endif
-      appendPath(mpath,pathsmap,paths);
-      appendPath(GURL::UTF8(ModuleDjVuDir,mpath),pathsmap,paths);
-      appendPath(GURL::UTF8(ProfilesDjVuDir,mpath),pathsmap,paths);
-      mpath=mpath.base();
-      appendPath(GURL::UTF8(ModuleDjVuDir,mpath),pathsmap,paths);
-      appendPath(GURL::UTF8(ProfilesDjVuDir,mpath),pathsmap,paths);
-      mpath=mpath.base();
-      appendPath(GURL::UTF8(ModuleDjVuDir,mpath),pathsmap,paths);
-      appendPath(GURL::UTF8(ProfilesDjVuDir,mpath),pathsmap,paths);
-      mpath=mpath.base();
-      appendPath(GURL::UTF8(ModuleDjVuDir,mpath),pathsmap,paths);
-      appendPath(GURL::UTF8(ProfilesDjVuDir,mpath),pathsmap,paths);
-    }
-#endif
-#if defined(AUTOCONF)
-    GURL dpath = GURL::Filename::UTF8(DjVuDataDir);
-    appendPath(dpath,pathsmap,paths);
-#endif
-#ifdef _WIN32
-    appendPath(RegOpenReadConfig(HKEY_CURRENT_USER),pathsmap,paths);
-    appendPath(RegOpenReadConfig(HKEY_LOCAL_MACHINE),pathsmap,paths);
-#else
-    GUTF8String home=GOS::getenv("HOME");
-# if HAVE_GETPWUID
-    if (! home.length()) {
-      struct passwd *pw=0;
-      if ((pw = getpwuid(getuid())))
-        home=GNativeString(pw->pw_dir);
-    }
-# endif
-    if (home.length()) {
-      GURL hpath = GURL::UTF8(LocalDjVuDir,GURL::Filename::UTF8(home));
-      appendPath(hpath,pathsmap,paths);
-    }
-#endif
-#ifdef LT_DEFAULT_PREFIX
-    appendPath(GURL::Filename::UTF8(DjVuPrefixDir),pathsmap,paths);
-#endif
-    appendPath(GURL::Filename::UTF8(RootDjVuDir),pathsmap,paths);
-    pathsmap.empty();
+      first = false;
+      GList<GURL> roots, localized;
+      GList<LocaleMap> maps;
+      profile_roots(roots);
+      read_locale_maps(roots, maps);
+      find_locale(message_locale(), maps, roots, localized);
+      if (localized.isempty())
+        find_locale("C", maps, roots, localized);
 
-    GPosition pos;
-    GList< GMap<GUTF8String,GP<lt_XMLTags> > > localemaps;
-    for(pos=paths;pos;++pos)
-    {
-      path=GURL::UTF8(LanguageFile,paths[pos]);
-      if(path.is_file())
-      {
-        const GP<lt_XMLTags> xml(lt_XMLTags::create(ByteStream::create(path,"rb")));
-        const GPList<lt_XMLTags> Body(xml->get_Tags(bodystring));
-        GPosition pos=Body;
-        if(!pos || (pos != Body.lastpos()))
-        {
-          G_THROW( ERR_MSG("XMLAnno.extra_body") );
-        }
-        const GP<lt_XMLTags> GBody(Body[pos]);
-        if(!GBody)
-        {
-          G_THROW( ERR_MSG("XMLAnno.no_body") );
-        }
-        GMap<GUTF8String,GP<lt_XMLTags> > localemap;
-        lt_XMLTags::get_Maps(languagestring,localestring,Body,localemap);
-        localemaps.append(localemap);
-      }
-    } 
-    GList<GURL> localepaths;
-
-    // Need to do it the right way!
-    GUTF8String defaultlocale = getenv("LANGUAGE");
-    if (! defaultlocale) 
-      {
-        const GUTF8String oldlocale(setlocale(LC_MESSAGES,0));
-        defaultlocale = setlocale(LC_MESSAGES,"");
-        setlocale(LC_MESSAGES,(const char *)oldlocale);
-      }
-    // Unfathomable search.
-    for(int loop=0; loop<2; loop++)
-    {
-      static const char sepchars[]=" _.@";
-      const char *p=sepchars+sizeof(sepchars)-1;
-      do
-      {
-        int sepcharpos=p[0]?defaultlocale.search(p[0]):defaultlocale.length();
-        if(sepcharpos > 0)
-        {
-          const GUTF8String sublocale(defaultlocale,sepcharpos);
-          const GUTF8String downcasesublocale("downcase^"+sublocale.downcase());
-          for(pos=localemaps;pos;++pos) 
-          {
-            const GMap<GUTF8String,GP<lt_XMLTags> > &localemap=localemaps[pos];
-            GPosition pos=localemap.contains(sublocale);
-            if(!pos)
-              pos=localemap.contains(downcasesublocale);
-            if(pos)
-            {
-              const GMap<GUTF8String,GUTF8String>&args
-                = localemap[pos]->get_args();
-              pos = args.contains(srcstring);
-              if (pos)
-              {
-                const GUTF8String src(args[pos]);
-                for(pos=paths;pos;++pos)
-                {
-                  path=GURL::UTF8(src,paths[pos]);
-                  if(path.is_dir())
-                    localepaths.append(path);
-                }
-              }
-              // We don't need to check anymore language files.
-              p=sepchars;
-              break;
-            }
-          }
-          if(!pos)
-            {
-            for(pos=paths;pos;++pos)
-              {
-              path=GURL::UTF8(sublocale,paths[pos]);
-              if(path.is_dir())
-                localepaths.append(path);
-            }
-          }
-        }
-      } while(p-- != sepchars);
-      if((GPosition) localepaths)
-        break;
-      defaultlocale="C";
+      GMap<GUTF8String, void *> seen;
+      for (GPosition pos = localized; pos; ++pos)
+        appendPath(localized[pos], seen, realpaths);
+      for (GPosition pos = roots; pos; ++pos)
+        appendPath(roots[pos], seen, realpaths);
     }
-    for(pos=localepaths;pos;++pos)
-      appendPath(localepaths[pos],pathsmap,realpaths);
-    for(pos=paths;pos;++pos)
-      appendPath(paths[pos],pathsmap,realpaths);
-  }
   return realpaths;
 }
 
