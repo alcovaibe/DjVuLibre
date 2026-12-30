@@ -15,6 +15,8 @@ def inventory(filename, name):
     files = {}
     with tarfile.open(filename) as archive:
         for item in archive:
+            if {'.deps', '.libs'}.intersection(Path(item.name).parts):
+                raise SystemExit(f'{filename}: build output in source distribution: {item.name}')
             if item.isdir():
                 continue
             parent, _, path = item.name.partition('/')

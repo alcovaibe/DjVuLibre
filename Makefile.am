@@ -116,9 +116,20 @@ tests_master2_tiff_types_SOURCES = tests/master2/tiff-types.c
 tests_master2_tiff_types_CPPFLAGS = -I$(top_srcdir)/tools $(TIFF_CFLAGS)
 tests_master2_tiff_types_LDADD = $(TIFF_LIBS)
 
+EXTRA_DIST += tests/master2/codec_sources.py docs/master2/codecs.md
 EXTRA_DIST += docs/master2/analysis-tools.md tests/master2/analysis-requirements.txt
 
+if PINNED_CODECS
+check_PROGRAMS += tests/master2/codec-check
+tests_master2_codec_check_SOURCES = tests/master2/codec-check.c
+tests_master2_codec_check_CPPFLAGS = $(JPEG_CFLAGS) $(TIFF_CFLAGS)
+tests_master2_codec_check_LDADD = $(TIFF_LIBS) $(JPEG_LIBS) -lz
+endif
+
 check-local: $(check_PROGRAMS)
+if PINNED_CODECS
+	if test "x$(build)" = "x$(host)"; then ./tests/master2/codec-check$(EXEEXT); fi
+endif
 	if test "x$(build)" = "x$(host)"; then \
 	  ./tests/master2/cxx11$(EXEEXT) || exit 1; \
 	  ./tests/master2/decoder-limits$(EXEEXT) || exit 1; \

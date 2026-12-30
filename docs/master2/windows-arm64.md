@@ -9,39 +9,28 @@ does not publish a release or create an installer.
 ## Prepare the inputs
 
 The verified host setup used Debian 13 x86-64, Python 3 with `pefile`,
-Autoconf, Automake, Libtool, GNU Make, CMake 3.31.6 and Ninja 1.12.1.
+Autoconf, Automake, Libtool, GNU Make, CMake 3.31.6 and Ninja 1.13.2.
 Use the [LLVM-MinGW UCRT toolchain](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215)
 with the `aarch64-w64-mingw32` target. The tested host archive was
 `llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz` with SHA-256
 `7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be`.
 
-Prepare the following patched Debian source packages. Keep their
-`debian/copyright` files. Use the same signed Debian source indexes or
-an archived snapshot when the mirror has newer revisions.
+Use the [verified codec archives](codecs.md). The script checks
+the SHA-256 digests and extracts all three sources into a fresh path.
+Omit `--download` for an existing offline cache.
 
-| Directory under `sources/` | Debian source version | Linkage |
+| Directory under `sources/` | Version | Linkage |
 | --- | --- | --- |
-| `libjpeg-turbo` | `1:2.1.5-4` | `libjpeg-62.dll`, IJG v6b API |
-| `tiff` | `4.7.0-3+deb13u3` | `libtiff.dll`, JPEG and Deflate enabled |
-| `zlib` | `1:1.3.dfsg+really1.3.1-1+deb13u1` | Static inside libtiff |
-
-For example, on a host with matching `deb-src` entries, run these commands
-from the repository root. Use a fresh working directory without spaces
-for Autotools and Libtool.
+| `libjpeg-turbo` | 3.2.2 | `libjpeg-62.dll`, IJG v6b API |
+| `tiff` | 4.7.2 | `libtiff-6.dll`, JPEG and Deflate enabled |
+| `zlib` | 1.4 | `libzs.a` linked into libtiff |
 
 ```sh
 set -eu
 work=$(mktemp -d)
-mkdir "$work/sources" "$work/djvu"
+mkdir "$work/djvu"
 git archive master2 | tar -xf - -C "$work/djvu"
-(
-  cd "$work/sources"
-  apt-get source --download-only libjpeg-turbo=1:2.1.5-4 \
-    tiff=4.7.0-3+deb13u3 zlib=1:1.3.dfsg+really1.3.1-1+deb13u1
-  for source in libjpeg-turbo tiff zlib; do
-    dpkg-source -x "${source}_"*.dsc "$source"
-  done
-)
+python3 tests/master2/codec_sources.py "$work/cache" "$work/codecs" --download
 ```
 
 ## Build and verify
@@ -54,7 +43,7 @@ llvm="$HOME/llvm-mingw"
 cd "$work/djvu"
 NOCONFIGURE=1 ./autogen.sh
 python3 tests/master2/windows-arm64.py --llvm "$llvm" \
-  --sources "$work/sources" --work "$work/arm64" -j 2
+  --sources "$work/codecs/sources" --work "$work/arm64" -j 2
 cd "$work/arm64"
 python3 "$work/djvu/tests/master2/windows-arm64.py" \
   --verify djvulibre-windows-arm64.zip
@@ -68,9 +57,10 @@ resolution against each included DLL. It leaves Windows system APIs to
 the operating system. The checksums detect changes to individual files.
 Use a trusted copy of the archive digest to verify provenance.
 
-The build uses software JPEG without SIMD, TIFF, XML and LLVM's own
-stack-probe builtins. The Debian zlib source omits the Windows DLL
-resource, so the build selects the static library target. The kit includes
+The C++11 build uses ARM64 JPEG SIMD, TIFF, XML and LLVM's own
+stack-probe builtins. The MinGW TIFF DLL now carries the major version
+in its filename. Keep the matching DLLs and tools together. The checker
+still accepts the older kit with `libtiff.dll`. The current kit includes
 `libc++.dll` and `libunwind.dll` from the same LLVM-MinGW ARM64 prefix.
 Libtool can report path conversion diagnostics for uninstalled launchers
 if `winepath` is missing. The native test in `make check` is skipped during

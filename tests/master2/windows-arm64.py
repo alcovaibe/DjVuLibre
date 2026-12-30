@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TARGET = "aarch64-w64-mingw32"
 DJVU = "libdjvulibre-21.dll"
 JPEG = "libjpeg-62.dll"
-TIFF = "libtiff.dll"
+TIFF = "libtiff-6.dll"
 RUNTIME = ("libc++.dll", "libunwind.dll")
 TOOLS = ("bzz c44 cjb2 cpaldjvu csepdjvu ddjvu djvm djvmcvt djvudump djvups "
          "djvuextract djvumake djvused djvutxt djvuserve djvutoxml djvuxmlparser").split()
@@ -41,9 +41,6 @@ def codecs(work, sources, llvm, jobs):
     def cmake(name, *flags, target=None):
         build = work / ("build-" + name)
         source = sources / name
-        if name == "zlib":
-            # zlib's CMake configuration renames zconf.h in the source tree.
-            source = shutil.copytree(source, work / "zlib-source")
         run("cmake", "-G", "Ninja", "-S", source, "-B", build,
             "-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=aarch64",
             f"-DCMAKE_C_COMPILER={TARGET}-gcc", f"-DCMAKE_CXX_COMPILER={TARGET}-g++",
@@ -58,17 +55,14 @@ def codecs(work, sources, llvm, jobs):
             "-DBUILD_SHARED_LIBS=ON", *flags)
         run("cmake", "--build", build, "--parallel", jobs, "--target", target or "install")
 
-    # Debian's zlib sources omit the Windows DLL resource. Link zlib into TIFF.
-    cmake("zlib", "-DZLIB_BUILD_EXAMPLES=OFF", target="zlibstatic")
-    shutil.copyfile(work / "build-zlib/libzlibstatic.a", libs / "libz.a")
-    shutil.copyfile(work / "build-zlib/zconf.h", headers / "zconf.h")
-    shutil.copyfile(sources / "zlib/zlib.h", headers / "zlib.h")
-    cmake("libjpeg-turbo", "-DENABLE_STATIC=OFF", "-DWITH_TURBOJPEG=OFF", "-DWITH_SIMD=OFF")
+    # zlib 1.4 installs libzs.a on MinGW. Keep it private to the TIFF DLL.
+    cmake("zlib", "-DZLIB_BUILD_TESTING=OFF", "-DZLIB_BUILD_SHARED=OFF")
+    cmake("libjpeg-turbo", "-DENABLE_STATIC=OFF", "-DWITH_TURBOJPEG=OFF",
+          "-DWITH_TOOLS=OFF", "-DWITH_TESTS=OFF")
     cmake("tiff", "-Dtiff-tools=OFF", "-Dtiff-tests=OFF", "-Dtiff-contrib=OFF",
-          "-Dtiff-docs=OFF", "-Dcxx=OFF", "-Dzlib=ON", "-Djpeg=ON", "-Dlibdeflate=OFF",
+          "-Dtiff-docs=OFF", "-Dtiff-cxx=OFF", "-Dzlib=ON", "-Djpeg=ON", "-Dlibdeflate=OFF",
           "-Dlzma=OFF", "-Djbig=OFF", "-Dwebp=OFF", "-Dzstd=OFF", "-Dlerc=OFF",
-          f"-DJPEG_LIBRARY={libs / 'libjpeg.dll.a'}", f"-DJPEG_INCLUDE_DIR={headers}",
-          f"-DZLIB_LIBRARY={libs / 'libz.a'}", f"-DZLIB_INCLUDE_DIR={headers}")
+          f"-DZLIB_LIBRARY={libs / 'libzs.a'}", f"-DZLIB_INCLUDE_DIR={headers}")
     config = (headers / "tiffconf.h").read_text().splitlines()
     for feature in ("ZIP", "JPEG"):
         require(f"#define {feature}_SUPPORT 1" in config, f"Missing TIFF {feature} support")
@@ -90,7 +84,7 @@ def build_library(work, prefix, jobs):
                                        text=True).strip()
     require(Path(builtins).is_file(), "Missing compiler runtime archive")
     options = f"-O2 -Wall -DNDEBUG -ffile-prefix-map={ROOT}=."
-    flags = [f"LDFLAGS=-Wl,{builtins}", f"CFLAGS={options}", f"CXXFLAGS={options}"]
+    flags = [f"LDFLAGS=-Wl,{builtins}", f"CFLAGS={options}", f"CXXFLAGS=-std=c++11 {options}"]
     run("make", "-j" + jobs, *flags, cwd=build)
     run("make", "install", f"DESTDIR={work / 'install'}", *flags, cwd=build)
     run("make", "check", *flags, cwd=build)
@@ -127,7 +121,9 @@ def stage(work, sources, llvm, prefix):
                  "tiff/LICENSE.md", "zlib/LICENSE"):
         add(sources / path, "notices/" + path)
     for name in ("zlib", "libjpeg-turbo", "tiff"):
-        add(sources / name / "debian/copyright", f"notices/{name}/debian-copyright")
+        notice = sources / name / "debian/copyright"
+        if notice.is_file():
+            add(notice, f"notices/{name}/debian-copyright")
     for path, source in files.items():
         dest = kit / path
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -161,9 +157,11 @@ def pack(kit, output):
 def verify(output):
     exports, imports = {}, {}
     programs = {tool + ".exe" for tool in TOOLS + ["read"]}
-    libraries = {DJVU, JPEG, TIFF, *RUNTIME}
     with zipfile.ZipFile(output) as archive:
         names = archive.namelist()
+        # The earlier 4.7.0 development kit used the unversioned DLL.
+        tiff = TIFF if "bin/" + TIFF in names else "libtiff.dll"
+        libraries = {DJVU, JPEG, tiff, *RUNTIME}
         require(len(names) == len(set(n.lower() for n in names)), "Duplicate ZIP entries")
         expected = {"COPYING", "COPYRIGHT", "SHA256SUMS", "include/libdjvu/ddjvuapi.h",
                     "tests/master2/read.c", "docs/master2/windows-arm64.md",
@@ -196,9 +194,9 @@ def verify(output):
             require(symbols <= exports[dll], f"Unresolved imports from {dll} in {name}")
             resolved += len(symbols)
     for image, library, symbol in ((DJVU, JPEG, b"jpeg_CreateDecompress"),
-                                   (TIFF, JPEG, b"jpeg_CreateCompress"),
-                                   ("cjb2.exe", TIFF, b"TIFFReadScanline"),
-                                   ("ddjvu.exe", TIFF, b"TIFFClientOpen"),
+                                   (tiff, JPEG, b"jpeg_CreateCompress"),
+                                   ("cjb2.exe", tiff, b"TIFFReadScanline"),
+                                   ("ddjvu.exe", tiff, b"TIFFClientOpen"),
                                    ("read.exe", DJVU, b"ddjvu_page_render"),
                                    ("read.exe", DJVU, b"miniexp_to_lstr")):
         require(symbol in imports[image].get(library, set()), f"Missing {symbol!r} in {image}")
@@ -213,7 +211,7 @@ def main():
     mode.add_argument("--verify", type=Path, help="check an existing local kit ZIP")
     mode.add_argument("--work", type=Path, help="new directory outside the source tree")
     parser.add_argument("--llvm", type=Path, help="LLVM-MinGW UCRT toolchain prefix")
-    parser.add_argument("--sources", type=Path, help="unpacked Debian codec source directories")
+    parser.add_argument("--sources", type=Path, help="unpacked codec_sources.py release directories")
     parser.add_argument("-j", "--jobs", type=int, default=2)
     args = parser.parse_args()
     if args.verify:

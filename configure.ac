@@ -241,6 +241,15 @@ AC_PATH_TIFF([have_tiff="yes"], [have_tiff="no"])
 AC_MSG_CHECKING([for libtiff])
 AC_MSG_RESULT([${have_tiff}])
 
+AC_ARG_ENABLE([pinned-codecs],
+  [AS_HELP_STRING([--enable-pinned-codecs],
+                  [check the fork's JPEG, TIFF and zlib release versions in make check])],
+  [], [enable_pinned_codecs=no])
+AS_IF([test "x$enable_pinned_codecs" = xyes &&
+       test "x$have_jpeg:$have_tiff" != xyes:yes],
+  [AC_MSG_ERROR([--enable-pinned-codecs requires JPEG and TIFF support])])
+AM_CONDITIONAL([PINNED_CODECS], [test "x$enable_pinned_codecs" = xyes])
+
 
 # ----------------------------------------
 # What to compile
