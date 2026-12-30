@@ -87,6 +87,26 @@ static void iff_chunks()
   puts("PASS IFF composite boundaries, magic, deferred seek and padding");
 }
 
+static void native_exceptions()
+{
+  bool caught = false;
+  try
+    {
+      G_TRY
+        { G_THROW("native exception"); }
+      G_CATCH(ex)
+        check(!strcmp(ex.get_cause(), "native exception"), "Exception cause");
+        G_RETHROW;
+      G_ENDCATCH
+    }
+  catch (const GException &ex)
+    {
+      caught = !strcmp(ex.get_cause(), "native exception");
+    }
+  check(caught, "G_RETHROW to C++ catch");
+  puts("PASS native C++ exceptions and legacy handlers");
+}
+
 static void descriptors()
 {
 #ifdef UNIX
@@ -200,6 +220,7 @@ int main(int argc, char **argv)
         {
           unicode();
           iff_chunks();
+          native_exceptions();
           descriptors();
           for (int format = 0; format < 4; ++format)
             directory(format & 1, format & 2);

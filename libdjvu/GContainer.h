@@ -90,27 +90,14 @@ namespace DJVU {
 #define GCONTAINER_ZERO_FILL 1
 #endif
 
-// Avoid member templates (needed by old compilers)
+// Keep the existing MSVC container layout and nested type names.
 #ifndef GCONTAINER_NO_MEMBER_TEMPLATES
-#if defined(__GNUC__) && (__GNUC__==2) && (__GNUC_MINOR__<91)
-#define GCONTAINER_NO_MEMBER_TEMPLATES 1
-#elif defined(_MSC_VER) && !defined(__ICL)
-#define GCONTAINER_NO_MEMBER_TEMPLATES 1
-#elif defined(__MWERKS__)
-#define GCONTAINER_NO_MEMBER_TEMPLATES 1
-#else
-#define GCONTAINER_NO_MEMBER_TEMPLATES 0
+# if defined(_MSC_VER) && !defined(__ICL)
+#  define GCONTAINER_NO_MEMBER_TEMPLATES 1
+# else
+#  define GCONTAINER_NO_MEMBER_TEMPLATES 0
+# endif
 #endif
-#endif
-
-// Define typename when needed
-#ifndef GCONTAINER_NO_TYPENAME
-#define GCONTAINER_NO_TYPENAME 0
-#endif
-#if GCONTAINER_NO_TYPENAME
-#define typename /**/
-#endif
-
 
 /** @name GContainer.h
 
@@ -805,7 +792,7 @@ protected:
   void *cont;
   friend class GListBase;
   friend class GSetBase;
-  void throw_invalid(void *c) const no_return;
+  [[noreturn]] void throw_invalid(void *c) const;
 };
 
 

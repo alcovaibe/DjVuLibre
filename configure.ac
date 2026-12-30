@@ -153,12 +153,19 @@ static_assert(sizeof(nullptr) == sizeof(void *), "nullptr_t");
   AC_MSG_RESULT([no])
   AC_MSG_ERROR([DjVuLibre requires C++11 or later. Check CXX and CXXFLAGS (for example -std=c++11).])
 ])
-AC_CXX_BOOL
-AC_CXX_EXCEPTIONS
-AC_CXX_TYPENAME
-AC_CXX_STDINCLUDES
-AC_CXX_NAMESPACES
-AC_CXX_MEMBER_TEMPLATES
+AC_MSG_CHECKING([for enabled C++ exceptions])
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
+  try { throw 1; } catch (int) { return 0; }
+]])], [AC_MSG_RESULT([yes])], [
+  AC_MSG_RESULT([no])
+  AC_MSG_ERROR([DjVuLibre requires C++ exceptions. Check CXXFLAGS.])
+])
+# Older internal headers check this flag when comparing class layouts.
+AC_DEFINE([HAVE_EXCEPTIONS], [1], [Define when building with native C++ exceptions])
+# Keep the historical symbol names in both release and debug builds.
+AS_IF([test "x$ac_debug" = xno], [
+  AC_DEFINE([HAVE_NAMESPACES], [1], [Define to place library classes in namespace DJVU])
+])
 AC_CXX_INTEL_ATOMIC_BUILTINS
 AC_CXX_GCCTLS
 
@@ -179,7 +186,7 @@ AC_HEADER_DIRENT
 AC_HEADER_TIME
 AC_HEADER_SYS_WAIT     
 AC_CHECK_HEADERS(wchar.h wctype.h sys/mman.h iconv.h getopt.h)
-AC_CHECK_HEADERS(langinfo.h sched.h new.h)
+AC_CHECK_HEADERS(langinfo.h sched.h)
 AC_CHECK_HEADERS(stdint.h inttypes.h sys/ipc.h sys/shm.h)
 AC_CHECK_HEADERS(cpuid.h)
 
@@ -192,7 +199,6 @@ AC_TYPE_INT32_T
 AC_TYPE_UINT16_T
 AC_TYPE_UINT32_T
 AC_CHECK_TYPES(wchar_t)
-AC_CHECK_TYPES(long long int)
 AC_CHECK_TYPES(mbstate_t,,,[#include "wchar.h"])
 AC_SYS_LARGEFILE
 
@@ -346,13 +352,6 @@ AH_BOTTOM([
 # define UNIX 1
 #endif
 
-/* - BOOL */
-#if !defined(HAVE_BOOL) && !defined(bool)
-#define bool  char
-#define true  1
-#define false 0
-#endif
-
 /* - WCHAR etc.*/
 #if ! defined(HAVE_WCHAR_T)
 #define HAS_WCHAR 0
@@ -375,14 +374,6 @@ AH_BOTTOM([
 
 /* - I18N MESSAGES HELL */
 #define HAS_CTRL_C_IN_ERR_MSG 1
-
-/* - CONTAINERS */
-#ifndef HAVE_MEMBER_TEMPLATES
-#define GCONTAINER_NO_MEMBER_TEMPLATES 1
-#endif
-#ifndef HAVE_TYPENAME
-#define GCONTAINER_NO_TYPENAME 1
-#endif
 
 /* - JPEG */
 #ifdef HAVE_JPEG

@@ -211,15 +211,7 @@ GException::cmp_cause(const char s2[]) const
 // is overidden.  The overriding functions handle
 // memory exceptions by themselves.
 static void throw_memory_error() { G_THROW(GException::outofmemory); }
-# if defined(_WIN32) || defined(__CYGWIN32__) || defined(OS2)
-static void (*old_handler)() = std::set_new_handler(throw_memory_error);
-# else 
-#   ifdef HAVE_STDINCLUDES
-static void (*old_handler)() = std::set_new_handler(throw_memory_error);
-#   else
-static void (*old_handler)() = set_new_handler(throw_memory_error);
-#  endif // HAVE_STDINCLUDES
-# endif // ! WIN32
+static std::new_handler old_handler = std::set_new_handler(throw_memory_error);
 #endif // !NEED_DJVU_MEMORY
 
 

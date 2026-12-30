@@ -62,23 +62,11 @@
 # pragma interface
 #endif
 
-#ifndef no_return
-#ifdef __GNUC__
-#define no_return __attribute__ ((noreturn))
-#else
-#define no_return
-#endif
-#endif
-
 /** @name GException.h
 
-    Files #"GException.h"# and #"GException.cpp"# are left over from a
-    portable exception scheme used through the DjVu Reference Library.  The
-    setjmp/longjmp exception emulation code was motivated because many
-    compilers did not properly support exceptions as mandated by the C++
-    standard documents. This emulation is now considered obsolete. All
-    exception are now based on C++ exception.
-    
+    The library uses native C++ exceptions. These macros keep the
+    existing calling convention and record the throw site.
+
     There are four macros for handling exceptions.  Macros #G_TRY#, #G_CATCH# and
     #G_ENDCATCH# are used to define an exception catching block.  Exceptions can
     be thrown at all times using macro #G_THROW(cause)#. An exception can be
@@ -110,13 +98,6 @@
 //@{
 
 #include "DjVuGlobal.h"
-
-// Check if compiler supports native exceptions
-#ifdef HAVE_CONFIG_H
-# ifndef HAVE_EXCEPTIONS
-#  define USE_EXCEPTION_EMULATION 1
-# endif
-#endif
 
 #ifdef HAVE_NAMESPACES
 namespace DJVU {
@@ -216,26 +197,16 @@ private:
 #undef G_RETHROW
 #undef G_THROW
 
-#ifdef USE_EXCEPTION_EMULATION
-# error "Libdjvulibre requires c++ exceptions"
+#define G_TRY         try
+#define G_CATCH(n)    catch(const GException &n) {
+#define G_CATCH_ALL   catch(...) {
+#define G_ENDCATCH    }
+#define G_RETHROW     throw
+#ifdef __GNUG__
+# define G_THROW(msg) throw GException(msg,__FILE__,__LINE__,__PRETTY_FUNCTION__)
 #else
-
-// Compiler supports ANSI C++ exceptions.
-// Defined exception macros accordingly.
-
-# define G_TRY         try
-# define G_CATCH(n)    catch(const GException &n) { 
-# define G_CATCH_ALL   catch(...) { 
-# define G_ENDCATCH    } 
-# define G_RETHROW     throw
-# ifdef __GNUG__
-#  define G_THROW(msg) throw GException(msg,__FILE__,__LINE__,__PRETTY_FUNCTION__)
-# else
-#  define G_THROW(msg) throw GException(msg,__FILE__,__LINE__)
-# endif
-
+# define G_THROW(msg) throw GException(msg,__FILE__,__LINE__)
 #endif
-
 
 // -------------- THE END
 

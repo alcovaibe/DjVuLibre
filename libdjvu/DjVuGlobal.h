@@ -62,13 +62,7 @@
 # pragma interface
 #endif
 
-#if defined(HAVE_STDINCLUDES)
-# include <new>
-#elif defined(HAVE_NEW_H)
-# include <new.h>
-#else
-# include <new> // try standard c++ anyway!
-#endif
+#include <new>
 
 #ifndef DJVUAPI
 # ifdef _WIN32
@@ -136,24 +130,6 @@ int djvu_memoryArray_callback ( djvu_delete_callback*, djvu_new_callback*);
 #  endif /* __GNUC__ */
 # endif /* STATIC_INLINE */
 
-// This clause is used when overriding operator new
-// because the standard has slightly changed.
-# if defined( __GNUC__ ) && ( __GNUC__*1000 + __GNUC_MINOR__ >= 2091 )
-#  ifndef new_throw_spec
-#   define new_throw_spec throw(std::bad_alloc)
-#  endif /* new_throw_spec */
-#  ifndef delete_throw_spec
-#   define delete_throw_spec throw()
-#  endif /* delete_throw_spec */
-# endif /* __GNUC__ ... */
-// Old style
-# ifndef new_throw_spec
-#  define new_throw_spec
-# endif /* new_throw_spec */
-# ifndef delete_throw_spec
-#  define delete_throw_spec
-# endif  /* delete_throw_spec */
-
 # ifdef UNIX
 extern djvu_new_callback *_djvu_new_ptr;
 extern djvu_new_callback *_djvu_newArray_ptr;
@@ -161,22 +137,22 @@ extern djvu_delete_callback *_djvu_delete_ptr;
 extern djvu_delete_callback *_djvu_deleteArray_ptr;
 
 #  ifndef NEED_DJVU_MEMORY_IMPLEMENTATION
-void *operator new (size_t) new_throw_spec;
-void *operator new[] (size_t) new_throw_spec;
-void operator delete (void *) delete_throw_spec;
-void operator delete[] (void *) delete_throw_spec;
+void *operator new (size_t);
+void *operator new[] (size_t);
+void operator delete (void *) noexcept;
+void operator delete[] (void *) noexcept;
 
 STATIC_INLINE void *
-operator new(size_t sz) new_throw_spec
+operator new(size_t sz)
 { return (*_djvu_new_ptr)(sz); }
 STATIC_INLINE void
-operator delete(void *addr) delete_throw_spec
+operator delete(void *addr) noexcept
 { return (*_djvu_delete_ptr)(addr); }
 STATIC_INLINE void *
-operator new [] (size_t sz) new_throw_spec
+operator new [] (size_t sz)
 { return (*_djvu_newArray_ptr)(sz); }
 STATIC_INLINE void
-operator delete [] (void *addr) delete_throw_spec
+operator delete [] (void *addr) noexcept
 { return (*_djvu_deleteArray_ptr)(addr); }
 #  endif /* NEED_DJVU_MEMORY_IMPLEMENTATION */
 
@@ -184,16 +160,16 @@ operator delete [] (void *addr) delete_throw_spec
 
 #  ifndef NEED_DJVU_MEMORY_IMPLEMENTATION
 STATIC_INLINE void *
-operator new(size_t sz) new_throw_spec
+operator new(size_t sz)
 { return _djvu_new(sz); }
 inline_as_macro void
-operator delete(void *addr) delete_throw_spec
+operator delete(void *addr) noexcept
 { return _djvu_delete(addr); }
 inline_as_macro void *
-operator new [] (size_t sz) new_throw_spec
+operator new [] (size_t sz)
 { return _djvu_new(sz); }
 inline_as_macro void
-operator delete [] (void *addr) delete_throw_spec
+operator delete [] (void *addr) noexcept
 { _djvu_deleteArray(addr); }
 #  endif /* !NEED_DJVU_MEMORY_IMPLEMENTATION */
 

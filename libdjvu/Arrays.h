@@ -891,9 +891,7 @@ public:
   // -- CONVERSION
   operator GP<TYPE>* ();
   
-#ifndef __MWERKS__ //MCW can't compile
   operator const GP<TYPE>* ();
-#endif 
  
   operator const GP<TYPE>* () const;
   // -- ALTERATION
@@ -939,13 +937,11 @@ inline DPArray<TYPE>::operator GP<TYPE>* ()
    return (GP<TYPE> *) DArray<GPBase>::operator GPBase*();
 }
 
-#ifndef __MWERKS__ //MCW can't compile
 template<class TYPE>
 inline DPArray<TYPE>::operator const GP<TYPE>* ()
 {
    return (const GP<TYPE> *) DArray<GPBase>::operator const GPBase*();
 }
-#endif
 
 template<class TYPE>
 inline DPArray<TYPE>::operator const GP<TYPE>* () const
