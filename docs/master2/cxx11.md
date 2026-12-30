@@ -28,7 +28,10 @@ installed headers would miss changes visible to an existing C++ binary.
   helpers disable optimization. The library still optimizes the members
   and ordinary callers.
 * LLVM-MinGW emits a different set of methods and constructors. The
-  compatibility unit also covers that set. The two translation-unit-local
+  compatibility unit also covers that set. The [codec refactoring](complexity.md#second-pass-at-90b442b)
+  inlined the remaining calls to `ZPCodec::decoder(BitContext &)` on all
+  three targets. A typed reference retains that overload in the DLL.
+  The two translation-unit-local
   pool types and string factory instantiations stay with their definitions
   in DataPool.cpp and GString.cpp. The helpers do not call into live
   document processing.
