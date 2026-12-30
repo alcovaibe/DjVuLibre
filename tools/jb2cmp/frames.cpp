@@ -129,6 +129,19 @@
 
 typedef unsigned char byte;
 
+/* Exactly two of the four direct neighbors are nonwhite.
+ * Opposite neighbors need the center to stay connected. Adjacent ones
+ * need it unless the shared corner already completes a 2x2 square.
+ */
+static int donut_two_neighbors(const byte *upper, const byte *lower,
+                               int left, int right, int up)
+{
+    if (left == right)
+        return 1;
+    const byte *side = up ? upper : lower;
+    return !side[left ? -1 : 1];
+}
+
 static int donut_connectivity_test(byte *upper, byte *row, byte *lower)/*{{{*/
 {
     /*(on the pictures below 0 is white, 1 is black or gray)
@@ -168,40 +181,8 @@ static int donut_connectivity_test(byte *upper, byte *row, byte *lower)/*{{{*/
             }
         }
         break;/*}}}*/
-        case 2:/*{{{*/
-        {
-            int s = l + r;
-            if (s & 1)
-            {
-                /*   A1.
-                 *   1 0 - should be !A (2x2 square extermination)
-                 *   .0.
-                 */
-                if (l)
-                {
-                    if (u)
-                        return upper[-1] ? 0 : 1;
-                    else
-                        return lower[-1] ? 0 : 1;
-                }
-                else /* r */
-                {
-                    if (u)
-                        return upper[1] ? 0 : 1;
-                    else
-                        return lower[1] ? 0 : 1;
-                }
-            }
-            else
-            {
-                /*   .0.
-                 *   1 1 - surely should be 1 to preserve connection
-                 *   .0.
-                 */
-                return 1;
-            }
-        }
-        break;/*}}}*/
+        case 2:
+            return donut_two_neighbors(upper, lower, l, r, u);
         case 0: case 4:
             return 1;
         case 1:

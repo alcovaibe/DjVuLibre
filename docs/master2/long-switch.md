@@ -43,3 +43,17 @@ uses a moving bar, mixed transitions, multiple strips and both polarities.
 ```sh
 python3 tests/master2/switch-mmr.py "$PREFIX"
 ```
+
+## Simplify the two-neighbor connectivity rule in JB2 smoothing
+
+[frames.cpp, line 152](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/jb2cmp/frames.cpp#L152)
+used 33 lines to handle two direct neighbors. The local rule preserves
+the center for opposite neighbors. With adjacent neighbors, the shared
+diagonal determines whether a filled two-by-two square can lose its
+center. The test exercises 5,832 three-color neighborhoods with exactly
+two direct neighbors and the in-place transformation of a 7×7 glyph.
+
+```sh
+c++ -std=c++98 -Wall -Wextra -Werror tests/master2/switch-frames.cpp -o "$BUILD/check-frames"
+"$BUILD/check-frames"
+```

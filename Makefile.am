@@ -69,6 +69,8 @@ EXTRA_DIST += docs/master2/long-switch.md tests/master2/switch-unicode.cpp
 
 EXTRA_DIST += tests/master2/switch-mmr.py
 
+EXTRA_DIST += tests/master2/switch-frames.cpp
+
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)
