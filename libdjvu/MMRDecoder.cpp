@@ -801,91 +801,88 @@ MMRDecoder::decode_header(
 static inline int MAX(int a, int b) { return a>b ? a : b; }
 static inline int MIN(int a, int b) { return a<b ? a : b; }
 
+namespace {
+// A scanline can span several tiles. Allocate a tile only when its first
+// black run arrives, omitting any blank rows above it.
+void paint_runs(GPArray<GBitmap> &blocks, int row, int width, int blocksize,
+                const unsigned short *runs, const unsigned short *end, bool black)
+{
+  int x = 0;
+  while (x < width)
+    {
+      if (runs > end)
+        G_THROW(invalid_mmr_data);
+      const int next = x + *runs++;
+      if (black)
+        do
+          {
+            const int index = x / blocksize;
+            const int left = index * blocksize;
+            const int right = MIN(left + blocksize, width);
+            GP<GBitmap> &tile = blocks[index];
+            if (!tile)
+              tile = GBitmap::create(row + 1, right - left);
+            unsigned char *pixels = (*tile)[row];
+            const int limit = MIN(next, right);
+            while (x < limit)
+              pixels[x++ - left] = 1;
+          }
+        while (x < next && x < width);
+      x = next;
+      black = !black;
+    }
+}
+
+void append_band(JB2Image &image, GPArray<GBitmap> &blocks, int bottom, int blocksize)
+{
+  for (int b = 0; b < blocks.size(); ++b)
+    if (blocks[b])
+      {
+        JB2Shape shape = {};
+        shape.bits = blocks[b];
+        shape.parent = -1;
+        shape.bits->compress();
+        JB2Blit blit;
+        blit.left = b * blocksize;
+        blit.bottom = bottom;
+        blit.shapeno = image.add_shape(shape);
+        image.add_blit(blit);
+      }
+}
+
+void decode_bands(MMRDecoder &decoder, JB2Image &image, bool invert)
+{
+  const int width = image.get_width(), height = image.get_height();
+  const int blocksize = MIN(500, MAX(64, MAX(width/17, height/22)));
+  const int count = (width + blocksize - 1) / blocksize;
+  // MMR scans top to bottom. JB2 places each tile by its lower left corner.
+  for (int top = height; top > 0; top -= blocksize)
+    {
+      const int bottom = MAX(0, top - blocksize);
+      GPArray<GBitmap> blocks(0, count - 1);
+      for (int row = top - bottom - 1; row >= 0; --row)
+        {
+          const unsigned short *end;
+          const unsigned short *runs = decoder.scanruns(&end);
+          if (runs)
+            paint_runs(blocks, row, width, blocksize, runs, end, invert);
+        }
+      append_band(image, blocks, bottom, blocksize);
+    }
+}
+} // namespace
+
 GP<JB2Image>
 MMRDecoder::decode(GP<ByteStream> gbs)
 {
-  ByteStream &inp=*gbs;
-  // Read header
   int width, height, invert;
-  const bool striped=decode_header(inp, width, height, invert);
-  // Prepare image
-  GP<JB2Image> jimg = JB2Image::create();
-  jimg->set_dimension(width, height);
-  // Choose pertinent blocksize
-  int blocksize = MIN(500,MAX(64,MAX(width/17,height/22)));
-  int blocksperline = (width+blocksize-1)/blocksize;
-  // Prepare decoder
-  GP<MMRDecoder> gdcd=MMRDecoder::create(gbs, width, height, striped);
-  MMRDecoder &dcd=*gdcd;
-  // Loop on JB2 bands
-  int line = height-1;
-  while (line >= 0)
-    {
-      int bandline = MIN(blocksize-1,line);
-      GPArray<GBitmap> blocks(0,blocksperline-1);
-      // Loop on scanlines
-      for(; bandline >= 0; bandline--,line--)
-      {
-        // Decode one scanline
-        const unsigned short *send;
-        const unsigned short *s = dcd.scanruns(&send);
-        if (s)
-        {
-	  // Loop on blocks
-          int x = 0;
-          int b = 0;
-          int firstx = 0;
-          bool c = !!invert;
-          while (x < width)
-            {
-              if (s > send)
-                G_THROW(invalid_mmr_data);
-              int xend = x + *s++;
-              while (b<blocksperline)
-                {
-                  int lastx = MIN(firstx+blocksize,width);
-                  if (c)
-                    {
-                      if (!blocks[b])
-                        blocks[b] = GBitmap::create(bandline+1, lastx-firstx);
-                      unsigned char *bptr = (*blocks[b])[bandline] - firstx;
-                      int x1 = MAX(x,firstx);
-                      int x2 = MIN(xend,lastx);
-                      while (x1 < x2)
-                        bptr[x1++] = 1;
-                    }
-                  if (xend < lastx)
-                    break;
-                  firstx = lastx;
-                  b ++;
-                }
-              x = xend;
-              c = !c; 
-            }
-	}
-      }
-      // Insert blocks into JB2Image
-      for (int b=0; b<blocksperline; b++)
-	{
-	  JB2Shape shape;
-	  shape.bits = blocks[b];
-	  if (shape.bits) 
-	    {
-	      shape.parent = -1;
-	      shape.bits->compress();
-	      JB2Blit blit;
-	      blit.left = b*blocksize;
-	      blit.bottom = line+1;
-	      blit.shapeno = jimg->add_shape(shape);
-	      jimg->add_blit(blit);
-	    }
-	}
-    }
-  // Return
-  return jimg;
+  const bool striped = decode_header(*gbs, width, height, invert);
+  GP<JB2Image> image = JB2Image::create();
+  image->set_dimension(width, height);
+  GP<MMRDecoder> decoder = create(gbs, width, height, striped);
+  decode_bands(*decoder, *image, invert != 0);
+  return image;
 }
-
-
 
 #ifdef HAVE_NAMESPACES
 }

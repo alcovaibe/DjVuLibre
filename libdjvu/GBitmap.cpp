@@ -779,21 +779,30 @@ GBitmap::read_pbm_text(ByteStream &bs)
     }
 }
 
-void 
+// PGM samples run from black to white, the opposite of a GBitmap.
+// Text is bounded by the stated maximum. Binary input reserves the full
+// sample range, mapping values above the maximum to white.
+template<class ReadSample>
+static void
+read_pgm_rows(GBitmap &bitmap, int maxval, int last, ReadSample sample)
+{
+  GTArray<unsigned char> ramp(0, last);
+  const int darkest = bitmap.get_grays() - 1;
+  for (int i = 0; i <= last; ++i)
+    ramp[i] = i < maxval ? (darkest * (maxval - i) + maxval/2) / maxval : 0;
+  for (int y = (int)bitmap.rows() - 1; y >= 0; --y)
+    {
+      unsigned char *row = bitmap[y];
+      for (unsigned int x = 0; x < bitmap.columns(); ++x)
+        row[x] = ramp[sample()];
+    }
+}
+
+void
 GBitmap::read_pgm_text(ByteStream &bs, int maxval)
 {
-  unsigned char *row = bytes_data + border;
-  row += (nrows-1) * bytes_per_row;
   char lookahead = '\n';
-  GTArray<unsigned char> ramp(0, maxval);
-  for (int i=0; i<=maxval; i++)
-    ramp[i] = (i<maxval ? ((grays-1)*(maxval-i) + maxval/2) / maxval : 0);
-  for (int n = nrows-1; n>=0; n--) 
-    {
-      for (int c = 0; c<ncolumns; c++)
-        row[c] = ramp[(int)read_integer(lookahead, bs)];
-      row -= bytes_per_row;
-    }
+  read_pgm_rows(*this, maxval, maxval, [&] { return (int)read_integer(lookahead, bs); });
 }
 
 void 
@@ -822,38 +831,21 @@ GBitmap::read_pbm_raw(ByteStream &bs)
     }
 }
 
-void 
+void
 GBitmap::read_pgm_raw(ByteStream &bs, int maxval)
 {
-  int maxbin = (maxval>255) ? 65536 : 256;
-  GTArray<unsigned char> ramp(0, maxbin-1);
-  for (int i=0; i<maxbin; i++)
-    ramp[i] = (i<maxval ? ((grays-1)*(maxval-i) + maxval/2) / maxval : 0);
-  unsigned char *bramp = ramp;
-  unsigned char *row = bytes_data + border;
-  row += (nrows-1) * bytes_per_row;
-  for (int n = nrows-1; n>=0; n--) 
-    {
-      if (maxbin > 256)
-        {
-          for (int c = 0; c<ncolumns; c++)
-            {
-              unsigned char x[2];
-              bs.read((void*)&x, 2);
-              row[c] = bramp[x[0]*256+x[1]];
-            }
-        }
-      else
-        {
-          for (int c = 0; c<ncolumns; c++)
-            {
-              unsigned char x;
-              bs.read((void*)&x, 1);
-              row[c] = bramp[x];
-            }
-        }
-      row -= bytes_per_row;
-    }
+  if (maxval > 255)
+    read_pgm_rows(*this, maxval, 65535, [&] {
+      unsigned char bytes[2];
+      bs.read(bytes, 2);
+      return bytes[0]*256 + bytes[1];
+    });
+  else
+    read_pgm_rows(*this, maxval, 255, [&] {
+      unsigned char sample;
+      bs.read(&sample, 1);
+      return sample;
+    });
 }
 
 void 
@@ -895,6 +887,30 @@ GBitmap::read_rle_raw(ByteStream &bs)
 
 // ------ save bitmaps
 
+static void
+write_bitmap_header(ByteStream &bs, const char *magic, int width, int height, int grays = 0)
+{
+  GUTF8String header;
+  if (grays)
+    header.format("%s\n%d %d\n%d\n", magic, width, height, grays-1);
+  else
+    header.format("%s\n%d %d\n", magic, width, height);
+  bs.writall((const char *)header, header.length());
+}
+
+static void
+write_pgm_text_row(ByteStream &bs, const unsigned char *row, int width, int grays)
+{
+  GUTF8String sample;
+  for (int x = 0; x < width; ++x)
+    {
+      sample.format("%d ", grays - 1 - row[x]);
+      bs.writall((const char *)sample, sample.length());
+      if (x + 1 == width || (x + 1) % 32 == 0)
+        bs.write("\n", 1);
+    }
+}
+
 void 
 GBitmap::save_pbm(ByteStream &bs, int raw)
 {
@@ -902,12 +918,7 @@ GBitmap::save_pbm(ByteStream &bs, int raw)
   if (grays > 2)
     G_THROW( ERR_MSG("GBitmap.cant_make_PBM") );
   GMonitorLock lock(monitor());
-  // header
-  {
-    GUTF8String head;
-    head.format("P%c\n%d %d\n", (raw ? '4' : '1'), ncolumns, nrows);
-    bs.writall((void*)(const char *)head, head.length());
-  }
+  write_bitmap_header(bs, raw ? "P4" : "P1", ncolumns, nrows);
   // body
   if(raw)
   {
@@ -955,10 +966,7 @@ GBitmap::save_pgm(ByteStream &bs, int raw)
   GMonitorLock lock(monitor());
   if (!bytes)
     uncompress();
-  // header
-  GUTF8String head;
-  head.format("P%c\n%d %d\n%d\n", (raw ? '5' : '2'), ncolumns, nrows, grays-1);
-  bs.writall((void*)(const char *)head, head.length());
+  write_bitmap_header(bs, raw ? "P5" : "P2", ncolumns, nrows, grays);
   // body
   const unsigned char *row = bytes + border;
   int n = nrows - 1;
@@ -973,18 +981,8 @@ GBitmap::save_pgm(ByteStream &bs, int raw)
               bs.write((void*)&x, 1);
             }
         }
-      else 
-        {
-          unsigned char eol='\n';
-          for (int c=0; c<ncolumns; )
-            {
-              head.format("%d ", grays - 1 - row[c]);
-              bs.writall((void*)(const char *)head, head.length());
-              c += 1;
-              if (c==ncolumns || (c&0x1f)==0) 
-                bs.write((void*)&eol, 1);          
-            }
-        }
+      else
+        write_pgm_text_row(bs, row, ncolumns, grays);
       row -= bytes_per_row;
       n -= 1;
     }
@@ -999,10 +997,7 @@ GBitmap::save_rle(ByteStream &bs)
   GMonitorLock lock(monitor());
   if (grays > 2)
     G_THROW( ERR_MSG("GBitmap.cant_make_PBM") );
-  // header
-  GUTF8String head;
-  head.format("R4\n%d %d\n", ncolumns, nrows);
-  bs.writall((void*)(const char *)head, head.length());
+  write_bitmap_header(bs, "R4", ncolumns, nrows);
   // body
   if (rle)
     {

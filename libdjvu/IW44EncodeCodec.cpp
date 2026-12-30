@@ -81,6 +81,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <type_traits>
 #include "MMX.h"
 #undef IWTRANSFORM_TIMER
 #ifdef IWTRANSFORM_TIMER
@@ -88,8 +89,6 @@
 #endif
 
 #include <assert.h>
-#include <string.h>
-#include <math.h>
 
 #ifndef NEED_DECODER_ONLY
 
@@ -252,6 +251,7 @@ public:
 class IW44Image::Codec::Encode : public IW44Image::Codec
 {
 public:
+  struct State;
   Encode(IW44Image::Map &map);
   // Coding
   int code_slice(ZPCodec &zp) override;
@@ -1175,52 +1175,123 @@ IWBitmap::Encode::~Encode()
   close_codec();
 }
 
-void
-IWBitmap::Encode::init(const GBitmap &bm, const GP<GBitmap> gmask)
+// A short-lived view of the maps and progressive counters in the image.
+// No map or counter is copied when another chunk is started.
+struct IW44Image::Codec::Encode::State
 {
-  // Free
-  close_codec();
-  delete ymap;
-  ymap = 0;
-  // Init
-  int i, j;
-  int w = bm.columns();
-  int h = bm.rows();
-  int g = bm.get_grays()-1;
+  explicit State(IW44Image &image)
+    : y(image.ymap), cb(image.cbmap), cr(image.crmap), slices(image.cslice),
+      serial(image.cserial), bytes(image.cbytes), db_frac(image.db_frac) {}
+
+  Map *&y, *&cb, *&cr;
+  int &slices, &serial, &bytes;
+  const float &db_frac;
+};
+
+namespace {
+using EncoderState = IW44Image::Codec::Encode::State;
+
+struct WaveletMask
+{
+  explicit WaveletMask(GBitmap *mask)
+    : pixels(mask ? reinterpret_cast<const signed char *>((*mask)[0]) : nullptr),
+      stride(mask ? mask->rowsize() : 0) {}
+
+  const signed char *pixels;
+  int stride;
+};
+
+// Publish each allocation to the owner before transforming its pixels.
+IW44Image::Map::Encode *create_plane(IW44Image::Map *&plane, int w, int h)
+{
+  auto *map = new IW44Image::Map::Encode(w, h);
+  plane = map;
+  return map;
+}
+
+void prepare_bitmap(IWBitmap &image, const GBitmap &bm, GBitmap *gmask)
+{
+  EncoderState state(image);
+  delete state.y;
+  state.y = nullptr;
+  const int w = bm.columns(), h = bm.rows();
+  const int g = bm.get_grays() - 1;
   signed char *buffer;
   size_t sz = w * h;
   if (sz == 0 || g <= 0 || sz / (size_t)w != (size_t)h)
     G_THROW("IW44Image: inconsistent image size (corrupted file?)");
-  GPBuffer<signed char> gbuffer(buffer,sz);
-  // Prepare gray level conversion table
-  signed char  bconv[256];
-  for (i=0; i<256; i++)
+  GPBuffer<signed char> gbuffer(buffer, sz);
+  signed char bconv[256];
+  for (int i=0; i<256; ++i)
     bconv[i] = max(0,min(255,i*255/g)) - 128;
-  // Perform decomposition
-  // Prepare mask information
-  const signed char *msk8 = 0;
-  int mskrowsize = 0;
-  GBitmap *mask=gmask;
-  if (gmask)
-  {
-    msk8 = (const signed char*)((*mask)[0]);
-    mskrowsize = mask->rowsize();
-  }
-  // Prepare a buffer of signed bytes
-  for (i=0; i<h; i++)
+  const WaveletMask mask(gmask);
+  for (int i=0; i<h; ++i)
     {
       signed char *bufrow = buffer + i*w;
       const unsigned char *bmrow = bm[i];
-      for (j=0; j<w; j++)
+      for (int j=0; j<w; ++j)
         bufrow[j] = bconv[bmrow[j]];
     }
-  // Create map
-  Map::Encode *eymap=new Map::Encode(w,h);
-  ymap = eymap;
-  eymap->create(buffer, w, msk8, mskrowsize);
+  create_plane(state.y, w, h)->create(buffer, w, mask.pixels, mask.stride);
 }
 
-void 
+void prepare_pixmap(IWPixmap &image, const GPixmap &pm, GBitmap *gmask,
+                    const int &crcb_delay, const int &crcb_half)
+{
+  EncoderState state(image);
+  delete state.y;
+  delete state.cb;
+  delete state.cr;
+  state.y = state.cb = state.cr = nullptr;
+  const int w = pm.columns(), h = pm.rows();
+  signed char *buffer;
+  GPBuffer<signed char> gbuffer(buffer, w*h);
+  auto *eymap = create_plane(state.y, w, h);
+  const WaveletMask mask(gmask);
+  // Fill buffer with luminance information
+  DJVU_PROGRESS_TASK(create,"initialize pixmap",3);
+  DJVU_PROGRESS_RUN(create,(crcb_delay>=0 ? 1 : 3));
+  IW44Image::Transform::Encode::RGB_to_Y(pm[0], w, h, pm.rowsize(), buffer, w);
+  if (crcb_delay < 0)
+    {
+      // Match the gray-level polarity used for luminance-only pixmaps.
+      signed char *e = buffer + w*h;
+      for (signed char *b=buffer; b<e; b++)
+        *b = 255 - *b;
+    }
+  eymap->create(buffer, w, mask.pixels, mask.stride);
+  // Create chrominance maps
+  if (crcb_delay >= 0)
+    {
+      auto *ecbmap = create_plane(state.cb, w, h);
+      auto *ecrmap = create_plane(state.cr, w, h);
+      // Process CB information
+      DJVU_PROGRESS_RUN(create,2);
+      IW44Image::Transform::Encode::RGB_to_Cb(pm[0], w, h, pm.rowsize(), buffer, w);
+      ecbmap->create(buffer, w, mask.pixels, mask.stride);
+      // Process CR information
+      DJVU_PROGRESS_RUN(create,3);
+      IW44Image::Transform::Encode::RGB_to_Cr(pm[0], w, h, pm.rowsize(), buffer, w);
+      ecrmap->create(buffer, w, mask.pixels, mask.stride);
+      // Perform chrominance reduction (CRCBhalf)
+      if (crcb_half)
+        {
+          ecbmap->slashres(2);
+          ecrmap->slashres(2);
+        }
+    }
+}
+
+} // namespace
+
+void
+IWBitmap::Encode::init(const GBitmap &bm, const GP<GBitmap> gmask)
+{
+  close_codec();
+  prepare_bitmap(*this, bm, gmask);
+}
+
+void
 IWBitmap::Encode::close_codec(void)
 {
   delete ycodec_enc;
@@ -1230,20 +1301,11 @@ IWBitmap::Encode::close_codec(void)
 
 namespace {
 
-// References keep the progressive counters in their original encoder.
-// In particular, account for headers before testing the byte target.
-struct ChunkPosition
-{
-  int &slices;
-  int &serial;
-  int &bytes;
-};
-
 // A pixmap may be encoded without chrominance (CRCBnone). It still uses
 // the pixmap progress labels and writes a PM44 form.
 struct ChromaEncoding
 {
-  IW44Image::Codec::Encode *cb, *cr;
+  IW44Image::Codec::Encode *&cb, *&cr;
   const int &delay;
   const int &half;
   bool has_maps;
@@ -1284,7 +1346,7 @@ write_chunk_headers(const GP<ByteStream> &out, int serial, int nslices,
 
 // Byte and slice limits are cumulative across progressive chunks.
 bool
-reached_chunk_limit(const IWEncoderParms &parm, const ChunkPosition &pos,
+reached_chunk_limit(const IWEncoderParms &parm, const EncoderState &pos,
                     ByteStream &payload, float estdb, int nslices)
 {
   return (parm.decibels > 0 && estdb >= parm.decibels) ||
@@ -1293,9 +1355,9 @@ reached_chunk_limit(const IWEncoderParms &parm, const ChunkPosition &pos,
 }
 
 int
-encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
-                     ChunkPosition pos, IW44Image::Codec::Encode &y,
-                     const float &db_frac, const ChromaEncoding *chroma)
+write_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
+                    EncoderState &pos, IW44Image::Codec::Encode &y,
+                    const ChromaEncoding *chroma)
 {
   pos.bytes += sizeof(IW44Image::PrimaryHeader);
   if (pos.serial == 0)
@@ -1318,7 +1380,7 @@ encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
         flag = y.code_slice(*zp);
         if (flag && parm.decibels>0 &&
             (y.curband==0 || estdb>=parm.decibels-DECIBEL_PRUNE))
-          estdb = y.estimate_decibel(db_frac);
+          estdb = y.estimate_decibel(pos.db_frac);
         if (chroma && chroma->cr && chroma->cb && pos.slices+nslices>=chroma->delay)
           {
             flag |= chroma->cb->code_slice(*zp);
@@ -1336,11 +1398,40 @@ encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
   return flag;
 }
 
-void
-encode_iw44_form(IW44Image &encoder, IFFByteStream &iff, int nchunks,
-                 const IWEncoderParms *parms, IW44Image::ImageType type)
+template<class Image>
+int
+encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
+                     Image &image, IW44Image::Codec::Encode *&codec,
+                     ChromaEncoding *chroma = nullptr)
 {
-  const bool pixmap = type == IW44Image::COLOR;
+  EncoderState pos(image);
+  if (parm.slices == 0 && parm.bytes == 0 && parm.decibels == 0)
+    G_THROW(chroma ? ERR_MSG("IW44Image.need_stop2") : ERR_MSG("IW44Image.need_stop"));
+  if (!pos.y)
+    G_THROW(chroma ? ERR_MSG("IW44Image.empty_object2") : ERR_MSG("IW44Image.empty_object"));
+  if (chroma)
+    chroma->has_maps = pos.cr && pos.cb;
+  if (!codec)
+    {
+      pos.slices = pos.serial = pos.bytes = 0;
+      codec = new IW44Image::Codec::Encode(*pos.y);
+      if (chroma && chroma->has_maps)
+        {
+          chroma->cb = new IW44Image::Codec::Encode(*pos.cb);
+          chroma->cr = new IW44Image::Codec::Encode(*pos.cr);
+        }
+    }
+  return write_wavelet_chunk(out, parm, pos, *codec, chroma);
+}
+
+template<class Image>
+void
+encode_iw44_form(Image &encoder, IFFByteStream &iff, int nchunks,
+                 const IWEncoderParms *parms, bool open)
+{
+  const bool pixmap = std::is_base_of<IWPixmap, Image>::value;
+  if (open)
+    G_THROW(pixmap ? ERR_MSG("IW44Image.left_open3") : ERR_MSG("IW44Image.left_open1"));
   iff.put_chunk(pixmap ? "FORM:PM44" : "FORM:BM44", 1);
   DJVU_PROGRESS_TASK(iff, pixmap ? "encode pixmap chunk" : "encode iff chunk", nchunks);
   int flag = 1;
@@ -1360,27 +1451,13 @@ encode_iw44_form(IW44Image &encoder, IFFByteStream &iff, int nchunks,
 int
 IWBitmap::Encode::encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parm)
 {
-  // Check
-  if (parm.slices==0 && parm.bytes==0 && parm.decibels==0)
-    G_THROW( ERR_MSG("IW44Image.need_stop") );
-  if (! ymap)
-    G_THROW( ERR_MSG("IW44Image.empty_object") );
-  // Open codec
-  if (!ycodec_enc)
-  {
-    cslice = cserial = cbytes = 0;
-    ycodec_enc = new Codec::Encode(*ymap);
-  }
-  const ChunkPosition pos = {cslice, cserial, cbytes};
-  return encode_wavelet_chunk(gbs, parm, pos, *ycodec_enc, db_frac, nullptr);
+  return encode_wavelet_chunk(gbs, parm, *this, ycodec_enc);
 }
 
 void
 IWBitmap::Encode::encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderParms *parms)
 {
-  if (ycodec_enc)
-    G_THROW( ERR_MSG("IW44Image.left_open1") );
-  encode_iw44_form(*this, iff, nchunks, parms, GRAY);
+  encode_iw44_form(*this, iff, nchunks, parms, ycodec_enc != nullptr);
 }
 
 GP<IW44Image>
@@ -1405,83 +1482,25 @@ IWPixmap::Encode::~Encode()
 void
 IWPixmap::Encode::init(const GPixmap &pm, const GP<GBitmap> gmask, CRCBMode crcbmode)
 {
-  /* Free */
   close_codec();
-  delete ymap;
-  delete cbmap;
-  delete crmap;
-  ymap = cbmap = crmap = 0;
-  /* Create */
-  int w = pm.columns();
-  int h = pm.rows();
-  signed char *buffer;
-  GPBuffer<signed char> gbuffer(buffer,w*h);
-  // Create maps
-  Map::Encode *eymap = new Map::Encode(w,h);
-  ymap = eymap;
   // Handle CRCB mode
-  switch (crcbmode) 
+  switch (crcbmode)
     {
     case CRCBnone:   crcb_half=1; crcb_delay=-1; break;
-    case CRCBhalf:   crcb_half=1; crcb_delay=10; break;        
+    case CRCBhalf:   crcb_half=1; crcb_delay=10; break;
     case CRCBnormal: crcb_half=0; crcb_delay=10; break;
     case CRCBfull:   crcb_half=0; crcb_delay= 0; break;
     }
-  // Prepare mask information
-  const signed char *msk8 = 0;
-  int mskrowsize = 0;
-  GBitmap *mask=gmask;
-  if (mask)
-  {
-    msk8 = (signed char const *)((*mask)[0]);
-    mskrowsize = mask->rowsize();
-  }
-  // Fill buffer with luminance information
-  DJVU_PROGRESS_TASK(create,"initialize pixmap",3);
-  DJVU_PROGRESS_RUN(create,(crcb_delay>=0 ? 1 : 3));
-  Transform::Encode::RGB_to_Y(pm[0], w, h, pm.rowsize(), buffer, w);
-  if (crcb_delay < 0)
-    {
-      // Stupid inversion for gray images
-      signed char *e = buffer + w*h;
-      for (signed char *b=buffer; b<e; b++)
-        *b = 255 - *b;
-    }
-  // Create YMAP
-  eymap->create(buffer, w, msk8, mskrowsize);
-  // Create chrominance maps
-  if (crcb_delay >= 0)
-    {
-      Map::Encode *ecbmap = new Map::Encode(w,h);
-      cbmap = ecbmap;
-      Map::Encode *ecrmap = new Map::Encode(w,h);
-      crmap = ecrmap;
-      // Process CB information
-      DJVU_PROGRESS_RUN(create,2);
-      Transform::Encode::RGB_to_Cb(pm[0], w, h, pm.rowsize(), buffer, w);
-      ecbmap->create(buffer, w, msk8, mskrowsize);
-      // Process CR information
-      DJVU_PROGRESS_RUN(create,3);
-      Transform::Encode::RGB_to_Cr(pm[0], w, h, pm.rowsize(), buffer, w); 
-      ecrmap->create(buffer, w, msk8, mskrowsize);
-      // Perform chrominance reduction (CRCBhalf)
-      if (crcb_half)
-        {
-          ecbmap->slashres(2);
-          ecrmap->slashres(2);
-        }
-    }
+  prepare_pixmap(*this, pm, gmask, crcb_delay, crcb_half);
 }
 
-void 
+void
 IWPixmap::Encode::encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderParms *parms)
 {
-  if (ycodec_enc)
-    G_THROW( ERR_MSG("IW44Image.left_open3") );
-  encode_iw44_form(*this, iff, nchunks, parms, COLOR);
+  encode_iw44_form(*this, iff, nchunks, parms, ycodec_enc != nullptr);
 }
 
-void 
+void
 IWPixmap::Encode::close_codec(void)
 {
   delete ycodec_enc;
@@ -1491,30 +1510,11 @@ IWPixmap::Encode::close_codec(void)
   IWPixmap::close_codec();
 }
 
-int  
+int
 IWPixmap::Encode::encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parm)
 {
-  // Check
-  if (parm.slices==0 && parm.bytes==0 && parm.decibels==0)
-    G_THROW( ERR_MSG("IW44Image.need_stop2") );
-  if (!ymap)
-    G_THROW( ERR_MSG("IW44Image.empty_object2") );
-  // Open
-  if (!ycodec_enc)
-  {
-    cslice = cserial = cbytes = 0;
-    ycodec_enc = new Codec::Encode(*ymap);
-    if (crmap && cbmap)
-    {
-      cbcodec_enc = new Codec::Encode(*cbmap);
-      crcodec_enc = new Codec::Encode(*crmap);
-    }
-  }
-
-  const ChunkPosition pos = {cslice, cserial, cbytes};
-  const ChromaEncoding chroma = {cbcodec_enc, crcodec_enc, crcb_delay,
-                                 crcb_half, crmap && cbmap};
-  return encode_wavelet_chunk(gbs, parm, pos, *ycodec_enc, db_frac, &chroma);
+  ChromaEncoding chroma = {cbcodec_enc, crcodec_enc, crcb_delay, crcb_half, false};
+  return encode_wavelet_chunk(gbs, parm, *this, ycodec_enc, &chroma);
 }
 
 // code_slice

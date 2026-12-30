@@ -96,38 +96,41 @@ JB2Dict::init()
   shapes.empty();
 }
 
+namespace {
+// An inherited prefix can itself contain another dictionary. Keep the
+// local array's const qualification when resolving either accessor.
+template<class Shapes>
+auto resolve_shape(Shapes &local, const GP<JB2Dict> &parent, int inherited, int index)
+  -> decltype(local[index])
+{
+  if (index >= inherited)
+    return local[index - inherited];
+  if (!parent)
+    G_THROW(ERR_MSG("JB2Image.bad_number"));
+  return parent->get_shape(index);
+}
+
+// Sharing includes the complete inherited chain. Compression and memory
+// accounting cover only the suffix owned by the current dictionary.
+template<class Visit>
+void visit_bitmaps(const JB2Dict &dict, int first, Visit visit)
+{
+  const int count = dict.get_shape_count();
+  for (int i = first; i < count; ++i)
+    visit(dict.get_shape(i).bits);
+}
+} // namespace
+
 JB2Shape &
 JB2Dict::get_shape(const int shapeno)
 {
-  JB2Shape *retval;
-  if(shapeno >= inherited_shapes)
-  {
-    retval=&shapes[shapeno - inherited_shapes];
-  }else if(inherited_dict)
-  {
-    retval=&(inherited_dict->get_shape(shapeno));
-  }else
-  {
-    G_THROW( ERR_MSG("JB2Image.bad_number") );
-  }
-  return *retval;
+  return resolve_shape(shapes, inherited_dict, inherited_shapes, shapeno);
 }
 
 const JB2Shape &
 JB2Dict::get_shape(const int shapeno) const
 {
-  const JB2Shape *retval;
-  if(shapeno >= inherited_shapes)
-  {
-    retval=&shapes[shapeno - inherited_shapes];
-  }else if(inherited_dict)
-  {
-    retval=&(inherited_dict->get_shape(shapeno));
-  }else
-  {
-    G_THROW( ERR_MSG("JB2Image.bad_number") );
-  }
-  return *retval;
+  return resolve_shape(shapes, inherited_dict, inherited_shapes, shapeno);
 }
 
 void 
@@ -139,29 +142,28 @@ JB2Dict::set_inherited_dict(const GP<JB2Dict> &dict)
     G_THROW( ERR_MSG("JB2Image.cant_change") );
   inherited_dict = dict; 
   inherited_shapes = dict->get_shape_count();
-  // Make sure that inherited bitmaps are marked as shared
-  for (int i=0; i<inherited_shapes; i++)
-    {
-      JB2Shape &jshp = dict->get_shape(i);
-      if (jshp.bits) jshp.bits->share();
-    }
+  visit_bitmaps(*dict, 0, [](const GP<GBitmap> &bits) {
+    if (bits)
+      bits->share();
+  });
 }
 
 void
 JB2Dict::compress()
 {
-  for (int i=shapes.lbound(); i<=shapes.hbound(); i++)
-    shapes[i].bits->compress();
+  visit_bitmaps(*this, inherited_shapes, [](const GP<GBitmap> &bits) {
+    bits->compress();
+  });
 }
 
 unsigned int
 JB2Dict::get_memory_usage() const
 {
-  unsigned int usage = sizeof(JB2Dict);
-  usage += sizeof(JB2Shape) * shapes.size();
-  for (int i=shapes.lbound(); i<=shapes.hbound(); i++)
-    if (shapes[i].bits)
-      usage += shapes[i].bits->get_memory_usage();
+  unsigned int usage = sizeof(JB2Dict) + sizeof(JB2Shape) * shapes.size();
+  visit_bitmaps(*this, inherited_shapes, [&](const GP<GBitmap> &bits) {
+    if (bits)
+      usage += bits->get_memory_usage();
+  });
   return usage;
 }
 
@@ -176,25 +178,40 @@ JB2Dict::add_shape(const JB2Shape &shape)
   return index + inherited_shapes;
 }
 
-void 
+namespace {
+// Both dictionaries and pages use the same stream and callback setup.
+// The static type selects the matching JB2Codec::code overload.
+template<class Image>
+void encode_jb2(const Image &image, const GP<ByteStream> &stream)
+{
+  JB2Dict::JB2Codec codec(true);
+  codec.init(stream);
+  codec.code(const_cast<Image *>(&image));
+}
+
+template<class Image>
+void decode_jb2(Image &image, const GP<ByteStream> &stream,
+                JB2DecoderCallback *callback, void *arg)
+{
+  image.init();
+  JB2Dict::JB2Codec codec(false);
+  codec.init(stream);
+  codec.set_dict_callback(callback, arg);
+  codec.code(&image);
+}
+} // namespace
+
+void
 JB2Dict::encode(const GP<ByteStream> &gbs) const
 {
-  JB2Codec codec(true);
-  codec.init(gbs);
-  codec.code(const_cast<JB2Dict *>(this));
+  encode_jb2(*this, gbs);
 }
 
-void 
+void
 JB2Dict::decode(const GP<ByteStream> &gbs, JB2DecoderCallback *cb, void *arg)
 {
-  init();
-  JB2Codec codec(false);
-  codec.init(gbs);
-  codec.set_dict_callback(cb,arg);
-  codec.code(this);
+  decode_jb2(*this, gbs, cb, arg);
 }
-
-
 
 ////////////////////////////////////////
 //// CLASS JB2IMAGE: IMPLEMENTATION
@@ -241,67 +258,53 @@ JB2Image::add_blit(const JB2Blit &blit)
   return index;
 }
 
+// Rectangle coordinates are in output pixels. Displacement and blit
+// coordinates remain in source pixels until the bitmap applies subsampling.
+static GP<GBitmap>
+render_blits(const JB2Image &image, const GRect *rect, int subsample, int align, int dispy)
+{
+  if (image.get_width() == 0 || image.get_height() == 0)
+    G_THROW(ERR_MSG("JB2Image.cant_create"));
+  const int width = rect ? rect->width() : (image.get_width() + subsample - 1) / subsample;
+  const int height = rect ? rect->height() : (image.get_height() + subsample - 1) / subsample;
+  const int x = rect ? rect->xmin * subsample : 0;
+  const int y = rect ? rect->ymin * subsample : 0;
+  const int border = ((width + align - 1) & ~(align - 1)) - width;
+  GP<GBitmap> bitmap = GBitmap::create(height, width, border);
+  bitmap->set_grays(1 + subsample * subsample);
+  for (int i = 0; i < image.get_blit_count(); ++i)
+    {
+      const JB2Blit &mark = *image.get_blit(i);
+      const JB2Shape &shape = image.get_shape(mark.shapeno);
+      if (shape.bits)
+        bitmap->blit(shape.bits, mark.left - x, mark.bottom - y + dispy, subsample);
+    }
+  return bitmap;
+}
+
 GP<GBitmap>
 JB2Image::get_bitmap(int subsample, int align) const
 {
-  if (width==0 || height==0)
-    G_THROW( ERR_MSG("JB2Image.cant_create") );
-  int swidth = (width + subsample - 1) / subsample;
-  int sheight = (height + subsample - 1) / subsample;
-  int border = ((swidth + align - 1) & ~(align - 1)) - swidth;
-  GP<GBitmap> bm = GBitmap::create(sheight, swidth, border);
-  bm->set_grays(1+subsample*subsample);
-  for (int blitno = 0; blitno < get_blit_count(); blitno++)
-    {
-      const JB2Blit *pblit = get_blit(blitno);
-      const JB2Shape  &pshape = get_shape(pblit->shapeno);
-      if (pshape.bits)
-        bm->blit(pshape.bits, pblit->left, pblit->bottom, subsample);
-    }
-  return bm;
+  return render_blits(*this, nullptr, subsample, align, 0);
 }
 
 GP<GBitmap>
 JB2Image::get_bitmap(const GRect &rect, int subsample, int align, int dispy) const
 {
-  if (width==0 || height==0)
-    G_THROW( ERR_MSG("JB2Image.cant_create") );
-  int rxmin = rect.xmin * subsample;
-  int rymin = rect.ymin * subsample;
-  int swidth = rect.width();
-  int sheight = rect.height();
-  int border = ((swidth + align - 1) & ~(align - 1)) - swidth;
-  GP<GBitmap> bm = GBitmap::create(sheight, swidth, border);
-  bm->set_grays(1+subsample*subsample);
-  for (int blitno = 0; blitno < get_blit_count(); blitno++)
-    {
-      const JB2Blit *pblit = get_blit(blitno);
-      const JB2Shape  &pshape = get_shape(pblit->shapeno);
-      if (pshape.bits)
-        bm->blit(pshape.bits, pblit->left-rxmin, pblit->bottom-rymin+dispy, subsample);
-    }
-  return bm;
+  return render_blits(*this, &rect, subsample, align, dispy);
 }
 
-void 
+void
 JB2Image::encode(const GP<ByteStream> &gbs) const
 {
-  JB2Codec codec(true);
-  codec.init(gbs);
-  codec.code(const_cast<JB2Image *>(this));
+  encode_jb2(*this, gbs);
 }
 
-void 
+void
 JB2Image::decode(const GP<ByteStream> &gbs, JB2DecoderCallback *cb, void *arg)
 {
-  init();
-  JB2Codec codec(false);
-  codec.init(gbs);
-  codec.set_dict_callback(cb,arg);
-  codec.code(this);
+  decode_jb2(*this, gbs, cb, arg);
 }
-
-
 
 ////////////////////////////////////////
 //// CLASS JB2CODEC : IMPLEMENTATION
@@ -461,7 +464,36 @@ struct NumberSearch
       }
   }
 };
+
+// Tree traversal is independent of the bit stream. The branch callback
+// selects the encoded or decoded bit only when both branches are legal.
+template<class Cells, class Branch>
+int traverse_number_tree(Cells &cells, int &next, unsigned int &root,
+                         const int *target, int low, int high, Branch branch)
+{
+  int value = target ? *target : 0;
+  NumberSearch search;
+  unsigned int *slot = &root;
+  unsigned int parent = 0;
+  bool right = false;
+  while (search.range != 1)
+    {
+      if (!*slot)
+        allocate_number_cell(cells, next, slot, parent, right);
+      // Forced choices still traverse the context tree.
+      int decision = value >= search.cutoff;
+      if (low < search.cutoff && high >= search.cutoff)
+        branch(decision, cells.bitcells[*slot]);
+      else if (!target)
+        decision = low >= search.cutoff;
+      parent = *slot;
+      right = decision;
+      slot = right ? &cells.rightcell[parent] : &cells.leftcell[parent];
+      search.advance(decision, value, low, high);
+    }
+  return search.negative ? -search.cutoff - 1 : search.cutoff;
 }
+} // namespace
 
 void
 JB2Dict::JB2Codec::CodeNum(int &num, int low, int high, NumContext &ctx)
@@ -472,32 +504,13 @@ JB2Dict::JB2Codec::CodeNum(int &num, int low, int high, NumContext &ctx)
   if (encoding)
     if (num < low || num > high)
       G_THROW( ERR_MSG("JB2Image.bad_number") );
-  int value = encoding ? num : 0;
-  NumberSearch search;
-  NumContext *pctx = &ctx;
-  NumContext parent = 0;
-  bool right = false;
-  while (search.range != 1)
-    {
-      if (!*pctx)
-        allocate_number_cell(cells, cur_ncell, pctx, parent, right);
-      // A forced choice still traverses the context tree, but consumes
-      // no bit from the stream.
-      int decision = value >= search.cutoff;
-      if (low < search.cutoff && high >= search.cutoff)
-        CodeBit(decision, cells.bitcells[*pctx]);
-      else if (!encoding)
-        decision = low >= search.cutoff;
-      parent = *pctx;
-      right = decision;
-      pctx = right ? &cells.rightcell[parent] : &cells.leftcell[parent];
-      search.advance(decision, value, low, high);
-    }
+  const int result = traverse_number_tree(cells, cur_ncell, ctx,
+    encoding ? &num : nullptr, low, high, [this](int &bit, BitContext &context) {
+      CodeBit(bit, context);
+    });
   if (!encoding)
-    num = search.negative ? -search.cutoff - 1 : search.cutoff;
+    num = result;
 }
-
-
 
 // CODE COMMENTS
 
@@ -1029,6 +1042,32 @@ JB2Dict::JB2Codec::code_record(
 }
 
 
+// The coding library numbers every shape, including the inherited prefix.
+// A dictionary caches only its own suffix. Manually added shapes have no
+// cached bounds and still use the bitmap's locked bounding-box calculation.
+template<class Bounds>
+static void
+cache_local_bounds(const JB2Dict &dict, const GTArray<Bounds> &library,
+                   GTArray<Bounds> &cache)
+{
+  const int first = dict.get_inherited_shape_count();
+  const int count = dict.get_shape_count() - first;
+  cache.resize(0, count - 1);
+  for (int i = 0; i < count; ++i)
+    cache[i] = library[first + i];
+}
+
+template<class Bounds>
+static void
+read_local_bounds(JB2Dict &dict, int index, const GTArray<Bounds> &cache, Bounds &dest)
+{
+  const int first = dict.get_inherited_shape_count();
+  if (index >= first && index < first + cache.size())
+    dest = cache[index - first];
+  else
+    dest.compute_bounding_box(*dict.get_shape(index).bits);
+}
+
 // CODE JB2DICT
 
 void 
@@ -1093,13 +1132,7 @@ JB2Dict::JB2Codec::code(const GP<JB2Dict> &gjim)
       } while(rectype != END_OF_DATA);
       if (!record.gotstartrecordp)
         G_THROW( ERR_MSG("JB2Image.no_start") );
-      // cache bounding boxes
-      int nshapes = jim.get_shape_count();
-      int ishapes = jim.get_inherited_shape_count();
-      jim.boxes.resize(0, nshapes-ishapes-1);
-      for (int i = ishapes; i < nshapes; i++)
-        jim.boxes[i-ishapes] = libinfo[i];
-      // compress
+      cache_local_bounds(jim, libinfo, jim.boxes);
       jim.compress();
     }
 }
@@ -1477,19 +1510,9 @@ void
 JB2Dict::get_bounding_box(int shapeno, LibRect &dest)
 {
   if (shapeno < inherited_shapes && inherited_dict)
-    {
-      inherited_dict->get_bounding_box(shapeno, dest);
-    }
-  else if (shapeno >= inherited_shapes &&
-           shapeno < inherited_shapes + boxes.size())
-    {
-      dest = boxes[shapeno - inherited_shapes];
-    }
+    inherited_dict->get_bounding_box(shapeno, dest);
   else
-    {
-      JB2Shape &jshp = get_shape(shapeno);
-      dest.compute_bounding_box(*(jshp.bits));
-    }
+    read_local_bounds(*this, shapeno, boxes, dest);
 }
 
 

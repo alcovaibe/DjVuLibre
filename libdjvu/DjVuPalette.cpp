@@ -265,6 +265,84 @@ split_palette_box(GList<PBox> &boxes, GPosition p)
   boxes.insert_before(q, boxes, p);
 }
 
+using CompareChannel = int (CALLINGCONVENTION *)(const void *, const void *);
+
+// Paul Heckbert, "Color Image Quantization for Frame Buffer Display",
+// SIGGRAPH '82, p. 297. Boxes borrow consecutive ranges of the histogram
+// samples. Finish collecting all samples before creating those ranges.
+static void
+collect_samples(GMap<int,int> &hist, GTArray<PData> &samples, GList<PBox> &boxes)
+{
+  int sum = 0, count = 0;
+  for (GPosition p = hist; p; ++p)
+    {
+      samples.touch(count);
+      PData &data = samples[count++];
+      const int key = hist.key(p);
+      data.p[0] = (key>>16) & 0xff;
+      data.p[1] = (key>>8) & 0xff;
+      data.p[2] = key & 0xff;
+      data.w = hist[p];
+      sum += data.w;
+    }
+  const PBox initial = { samples, count, 256, sum };
+  boxes.append(initial);
+}
+
+static void
+partition_samples(GList<PBox> &boxes, int maxcolors, int minboxsize,
+                  const CompareChannel *compare)
+{
+  while (boxes.size() < maxcolors)
+    {
+      GPosition p;
+      for (p = boxes; p; ++p)
+        if (boxes[p].colors >= 2 && boxes[p].boxsize > minboxsize)
+          break;
+      if (!p)
+        break;
+      PBox &box = boxes[p];
+      const int channel = split_channel(box);
+      if (box.boxsize <= minboxsize)
+        continue;
+      qsort(box.data, box.colors, sizeof(PData), compare[channel]);
+      split_palette_box(boxes, p);
+    }
+}
+
+static void
+representative_color(const PBox &box, unsigned char *color)
+{
+  float bsum = 0, gsum = 0, rsum = 0;
+  for (int j = 0; j < box.colors; ++j)
+    {
+      const float weight = (float)box.data[j].w;
+      bsum += box.data[j].p[0] * weight;
+      gsum += box.data[j].p[1] * weight;
+      rsum += box.data[j].p[2] * weight;
+    }
+  color[0] = (unsigned char) fmin(255, bsum / box.sum);
+  color[1] = (unsigned char) fmin(255, gsum / box.sum);
+  color[2] = (unsigned char) fmin(255, rsum / box.sum);
+  color[3] = (color[0]*BMUL + color[1]*GMUL + color[2]*RMUL) / SMUL;
+}
+
+template<class Palette>
+static void
+median_cut(GMap<int,int> &hist, int maxcolors, int minboxsize,
+           const CompareChannel *compare, Palette &palette)
+{
+  GTArray<PData> samples;
+  GList<PBox> boxes;
+  collect_samples(hist, samples, boxes);
+  partition_samples(boxes, maxcolors, minboxsize, compare);
+  palette.empty();
+  palette.resize(0, boxes.size()-1);
+  int index = 0;
+  for (GPosition p = boxes; p; ++p)
+    representative_color(boxes[p], palette[index++].p);
+}
+
 int
 DjVuPalette::compute_palette(int maxcolors, int minboxsize)
 {
@@ -272,87 +350,12 @@ DjVuPalette::compute_palette(int maxcolors, int minboxsize)
     G_THROW( ERR_MSG("DjVuPalette.no_color") );
   if (maxcolors<1 || maxcolors>MAXPALETTESIZE)
     G_THROW( ERR_MSG("DjVuPalette.many_colors") );
-  
-  // Paul Heckbert: "Color Image Quantization for Frame Buffer Display", 
-  // SIGGRAPH '82 Proceedings, page 297.  (also in ppmquant)
-  
-  // Collect histogram colors
-  int sum = 0;
-  int ncolors = 0;
-  GTArray<PData> pdata;
-  { // extra nesting for windows
-    for (GPosition p = *hist; p; ++p)
-    {
-      pdata.touch(ncolors);
-      PData &data = pdata[ncolors++];
-      int k = hist->key(p);
-      data.p[0] = (k>>16) & 0xff;
-      data.p[1] = (k>>8) & 0xff;
-      data.p[2] = (k) & 0xff;
-      data.w = (*hist)[p];
-      sum += data.w;
-    }
-  }
-  // Create first box
-  GList<PBox> boxes;
-  PBox newbox;
-  newbox.data = pdata;
-  newbox.colors = ncolors;
-  newbox.boxsize = 256;
-  newbox.sum = sum;
-  boxes.append(newbox);
-  // Repeat spliting boxes
-  while (boxes.size() < maxcolors)
-    {
-      // Find suitable box
-      GPosition p;
-      for (p=boxes; p; ++p)
-        if (boxes[p].colors>=2 && boxes[p].boxsize>minboxsize) 
-          break;
-      if (! p)
-        break;
-      PBox &splitbox = boxes[p];
-      const int channel = split_channel(splitbox);
-      if (splitbox.boxsize <= minboxsize)
-        continue;
-      if (channel == 1)
-        qsort(splitbox.data, splitbox.colors, sizeof(PData), gcomp);
-      else if (channel == 2)
-        qsort(splitbox.data, splitbox.colors, sizeof(PData), rcomp);
-      else
-        qsort(splitbox.data, splitbox.colors, sizeof(PData), bcomp);
-      split_palette_box(boxes, p);
-    }
-  // Fill palette array
-  ncolors = 0;
-  palette.empty();
-  palette.resize(0,boxes.size()-1);
-  { // extra nesting for windows
-    for (GPosition p=boxes; p; ++p)
-    {
-      PBox &box = boxes[p];
-      // Compute box representative color
-      float bsum = 0;
-      float gsum = 0;
-      float rsum = 0;
-      for (int j=0; j<box.colors; j++)
-        {
-          float w = (float)box.data[j].w;
-          bsum += box.data[j].p[0] * w;
-          gsum += box.data[j].p[1] * w;
-          rsum += box.data[j].p[2] * w;
-        }
-      PColor &color = palette[ncolors++];
-      color.p[0] = (unsigned char) fmin(255, bsum/box.sum);
-      color.p[1] = (unsigned char) fmin(255, gsum/box.sum);
-      color.p[2] = (unsigned char) fmin(255, rsum/box.sum);
-      color.p[3] = ( color.p[0]*BMUL + color.p[1]*GMUL + color.p[2]*RMUL) / SMUL;
-    }
-  }
+  const CompareChannel compare[] = {bcomp, gcomp, rcomp};
+  median_cut(*hist, maxcolors, minboxsize, compare, palette);
   // Save dominant color
   PColor dcolor = palette[0];
   // Sort palette colors in luminance order
-  qsort((PColor*)palette, ncolors, sizeof(PColor), lcomp);
+  qsort((PColor*)palette, palette.size(), sizeof(PColor), lcomp);
   // Clear invalid data
   colordata.empty();
   delete pmap;
@@ -454,33 +457,32 @@ DjVuPalette::compute_palette_and_quantize(GPixmap &pm, int maxcolors, int minbox
   return result;
 }
 
-void 
+// The fourth byte belongs to palette ordering. Correct only the BGR samples.
+template<class Color>
+static void
+correct_colors(Color *entries, int count, double corr)
+{
+  GTArray<GPixel> pixels(0, count-1);
+  for (int i = 0; i < count; ++i)
+    {
+      pixels[i].b = entries[i].p[0];
+      pixels[i].g = entries[i].p[1];
+      pixels[i].r = entries[i].p[2];
+    }
+  GPixmap::color_correct(corr, pixels, count);
+  for (int i = 0; i < count; ++i)
+    {
+      entries[i].p[0] = pixels[i].b;
+      entries[i].p[1] = pixels[i].g;
+      entries[i].p[2] = pixels[i].r;
+    }
+}
+
+void
 DjVuPalette::color_correct(double corr)
 {
-  const int palettesize = palette.size();
-  if (palettesize > 0)
-    {
-      // Copy colors
-      int i;
-      GTArray<GPixel> pix(0,palettesize-1);
-      GPixel *r = pix;
-      PColor *q = palette;
-      for (i=0; i<palettesize; i++) 
-        {
-          r[i].b = q[i].p[0];
-          r[i].g = q[i].p[1];
-          r[i].r = q[i].p[2];
-        }
-      // Apply color correction
-      GPixmap::color_correct(corr, r, palettesize);
-      // Restore colors
-      for (i=0; i<palettesize; i++) 
-        {
-          q[i].p[0] = r[i].b;
-          q[i].p[1] = r[i].g;
-          q[i].p[2] = r[i].r;
-        }
-    }
+  if (palette.size() > 0)
+    correct_colors(&palette[0], palette.size(), corr);
 }
 
 #endif
@@ -506,6 +508,34 @@ DjVuPalette::encode_rgb_entries(ByteStream &bs) const
   }
 }
 
+// The index count is uncompressed. The following indices form a single
+// BZZ stream, flushed before returning to the enclosing chunk writer.
+static void
+write_indices(const GP<ByteStream> &output, const GTArray<short> &indices)
+{
+  output->write24(indices.size());
+  GP<ByteStream> compressed = BSByteStream::create(output, 50);
+  for (int i = 0; i < indices.size(); ++i)
+    compressed->write16(indices[i]);
+}
+
+static void
+read_indices(const GP<ByteStream> &input, int palettesize, GTArray<short> &indices)
+{
+  const int count = input->read24();
+  if (count < 0)
+    G_THROW(ERR_MSG("DjVuPalette.bad_palette"));
+  indices.resize(0, count-1);
+  GP<ByteStream> compressed = BSByteStream::create(input);
+  for (int i = 0; i < count; ++i)
+    {
+      const short index = compressed->read16();
+      if (index < 0 || index >= palettesize)
+        G_THROW(ERR_MSG("DjVuPalette.bad_palette"));
+      indices[i] = index;
+    }
+}
+
 void 
 DjVuPalette::encode(GP<ByteStream> gbs) const
 {
@@ -528,15 +558,8 @@ DjVuPalette::encode(GP<ByteStream> gbs) const
       bs.writall((const void*)p, 3);
     }
   }
-  // Code colordata
   if (datasize > 0)
-    {
-      bs.write24(datasize);
-      GP<ByteStream> gbsb=BSByteStream::create(gbs, 50);
-      ByteStream &bsb=*gbsb;
-      for (int d=0; d<datasize; d++)
-        bsb.write16(colordata[d]);
-    }
+    write_indices(gbs, colordata);
 }
 
 void 
@@ -586,29 +609,9 @@ DjVuPalette::decode(GP<ByteStream> gbs)
       palette[c].p[3] = (p[0]*BMUL+p[1]*GMUL+p[2]*RMUL)/SMUL;
     }
   }
-  // Code data
   if (version & 0x80)
-    {
-      int datasize = bs.read24();
-      if (datasize<0)
-        G_THROW( ERR_MSG("DjVuPalette.bad_palette") );
-      colordata.resize(0,datasize-1);
-      GP<ByteStream> gbsb=BSByteStream::create(gbs);
-      ByteStream &bsb=*gbsb;
-      { // extra nesting for windows
-        for (int d=0; d<datasize; d++)
-        {
-          short s = bsb.read16();
-          if (s<0 || s>=palettesize)
-            G_THROW( ERR_MSG("DjVuPalette.bad_palette") );        
-          colordata[d] = s;
-        }
-      }
-    }
+    read_indices(gbs, palettesize, colordata);
 }
-
-
-
 
 #ifdef HAVE_NAMESPACES
 }
