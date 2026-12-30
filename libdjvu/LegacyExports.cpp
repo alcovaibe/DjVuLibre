@@ -37,6 +37,7 @@ template void retain_destructor(JB2Dict::JB2Codec::NumberCells *);
 #include "DjVuFile.h"
 #include "JB2Image.h"
 #include "DjVuImage.h"
+#include "DjVuNavDir.h"
 #include "GMapAreas.h"
 #include "GIFFManager.h"
 #include "IFFByteStream.h"
@@ -68,6 +69,7 @@ template<class T, T Method> __attribute__((used)) static T retain_method()
 using Init = void (GIFFManager::*)(const GUTF8String &);
 using CodeDict = void (JB2Dict::JB2Codec::*)(JB2Dict *);
 using CodeImage = void (JB2Dict::JB2Codec::*)(JB2Image *);
+using NavDir = GP<DjVuNavDir> (*)(const GURL &);
 using Image = GP<DjVuImage> (*)(const GP<DjVuFile> &);
 using List = GListTemplate<lt_XMLContents, lt_XMLContents>;
 using Append = void (List::*)(const lt_XMLContents &);
@@ -75,6 +77,8 @@ using Copy = size_t (IFFByteStream::*)(ByteStream &, size_t);
 template Init retain_method<Init, &GIFFManager::init>();
 template CodeDict retain_method<CodeDict, &JB2Dict::JB2Codec::code>();
 template CodeImage retain_method<CodeImage, &JB2Dict::JB2Codec::code>();
+// The page decoder may now inline both uses of this factory.
+template NavDir retain_method<NavDir, &DjVuNavDir::create>();
 template Image retain_method<Image, &DjVuImage::create>();
 template Append retain_method<Append, &List::append>();
 template Copy retain_method<Copy, &IFFByteStream::copy>();

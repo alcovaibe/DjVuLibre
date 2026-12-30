@@ -586,6 +586,39 @@ read_include_name(ByteStream &str)
   return incl_str;
 }
 
+static GURL
+resolve_include(DjVuFile &parent, DjVuPortcaster &ports, const GUTF8String &name)
+{
+  if (strpbrk(name, "/\\:"))
+    G_THROW( ERR_MSG("DjVuFile.malformed") );
+  GURL url = ports.id_to_url(&parent, name);
+  if (url.is_empty())
+    url = GURL::UTF8(name, parent.get_url().base());
+  if (url == parent.get_url())
+    G_THROW( ERR_MSG("DjVuFile.malformed") );
+  return url;
+}
+
+// Both lookups run under the caller's include-list lock.
+static GPosition
+find_include(const GPList<DjVuFile> &files, const GURL &url)
+{
+  GPosition pos;
+  for (pos = files; pos; ++pos)
+    if (files[pos]->get_url().fname() == url.fname())
+      break;
+  return pos;
+}
+
+static void
+inherit_recovery(DjVuFile &file, DjVuPort::ErrorRecoveryAction action, bool verbose)
+{
+  if (action != DjVuPort::ABORT)
+    file.set_recover_errors(action);
+  if (verbose)
+    file.set_verbose_eof(verbose);
+}
+
 GP<DjVuFile>
 DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
 {
@@ -598,26 +631,12 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
   const GUTF8String incl_str = read_include_name(str);
   if (incl_str.length()>0)
   {
-    if (strchr(incl_str,'/') || strchr(incl_str,'\\') || strchr(incl_str,':'))
-      G_THROW( ERR_MSG("DjVuFile.malformed") );
-    
-    DEBUG_MSG("incl_str='" << incl_str << "'\n");
-    
-    GURL incl_url=pcaster->id_to_url(this, incl_str);
-    if (incl_url.is_empty())	// Fallback. Should never be used.
-      incl_url=GURL::UTF8(incl_str,state.source.url.base());
-    if (incl_url == state.source.url)        // Infinite loop avoidance
-      G_THROW( ERR_MSG("DjVuFile.malformed") );
-    
+    const GURL incl_url = resolve_include(*this, *pcaster, incl_str);
+
     // Now see if there is already a file with this *name* created
     {
       GCriticalSectionLock lock(&state.includes.lock);
-      GPosition pos;
-      for(pos=state.includes.files;pos;++pos)
-      {
-        if (state.includes.files[pos]->state.source.url.fname()==incl_url.fname())
-           break;
-      }
+      GPosition pos = find_include(state.includes.files, incl_url);
       if (pos)
         return state.includes.files[pos];
     }
@@ -666,10 +685,7 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
     {
       G_THROW( ERR_MSG("DjVuFile.no_create") "\t"+incl_str);
     }
-    if (state.recover_errors!=ABORT)
-      file->set_recover_errors(state.recover_errors);
-    if (state.verbose_eof)
-      file->set_verbose_eof(state.verbose_eof);
+    inherit_recovery(*file, state.recover_errors, state.verbose_eof);
     pcaster->add_route(file, this);
     
     // We may have been stopped. Make sure the child will be stopped too.
@@ -682,12 +698,7 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
     // added by someone else
     {
       GCriticalSectionLock lock(&state.includes.lock);
-      GPosition pos;
-      for(pos=state.includes.files;pos;++pos)
-      {
-        if (state.includes.files[pos]->state.source.url.fname()==incl_url.fname())
-          break;
-      }
+      GPosition pos = find_include(state.includes.files, incl_url);
       if (pos)
       {
         file=state.includes.files[pos];
@@ -977,6 +988,180 @@ append_component(const GUTF8String &id, ByteStream &input,
     }
 }
 
+static void
+decode_page_info(DjVuFile &page, ByteStream &input, bool shared, GUTF8String &desc)
+{
+  if (page.info)
+    G_THROW( ERR_MSG("DjVuFile.corrupt_dupl") );
+  if (shared)
+    G_THROW( ERR_MSG("DjVuFile.corrupt_INFO") );
+  GP<DjVuInfo> info = DjVuInfo::create();
+  info->decode(input);
+  page.info = info;
+  desc.format(ERR_MSG("DjVuFile.page_info"));
+  if (info->width < 0 || info->height < 0)
+    G_THROW( ERR_MSG("DjVuFile.corrupt_zero") );
+  if (info->version >= DJVUVERSION_TOO_NEW)
+    G_THROW( ERR_MSG("DjVuFile.new_version") "\t" STRINGIFY(DJVUVERSION_TOO_NEW) );
+}
+
+static void
+resume_inclusion(const GP<DjVuFile> &file, GUTF8String &desc)
+{
+  if (!file)
+    {
+      desc.format(ERR_MSG("DjVuFile.indir_chunk2"));
+      return;
+    }
+  bool started;
+  {
+    GMonitorLock lock(&file->get_safe_flags());
+    started = file->resume_decode();
+  }
+  // Replay completion outside the lock if decoding had already started.
+  if (!started)
+    {
+      DjVuPortcaster *ports = DjVuPort::get_portcaster();
+      if (file->is_decode_ok())
+        ports->notify_file_flags_changed(file, DjVuFile::DECODE_OK, 0);
+      else if (file->is_decode_failed())
+        ports->notify_file_flags_changed(file, DjVuFile::DECODE_FAILED, 0);
+    }
+  desc.format(ERR_MSG("DjVuFile.indir_chunk1") "\t%s", (const char *)file->get_url().fname());
+}
+
+static void
+decode_wavelet(DjVuFile &page, const GP<ByteStream> &input, bool standalone,
+               GUTF8String &desc)
+{
+  GP<IW44Image> image = page.bg44;
+  if (image)
+    {
+      image->decode_chunk(input);
+      desc.format(standalone ? ERR_MSG("DjVuFile.IW44_data2") "\t%d\t%d"
+                             : ERR_MSG("DjVuFile.IW44_bg2") "\t%d\t%d",
+                  image->get_serial(), layer_dpi(page.info, image->get_width(), image->get_height()));
+      return;
+    }
+  if (!standalone && page.bgpm)
+    G_THROW( ERR_MSG("DjVuFile.dupl_backgrnd") );
+  image = IW44Image::create_decode(IW44Image::COLOR);
+  image->decode_chunk(input);
+  const int width = image->get_width();
+  const int height = image->get_height();
+  // Standalone PM44 and BM44 have no INFO chunk.
+  if (standalone)
+    {
+      GP<DjVuInfo> info = DjVuInfo::create();
+      info->width = width;
+      info->height = height;
+      info->dpi = 100;
+      page.bg44 = image;
+      page.info = info;
+    }
+  else
+    page.bg44 = image;
+  desc.format(standalone ? ERR_MSG("DjVuFile.IW44_data1") "\t%d\t%d\t%d"
+                         : ERR_MSG("DjVuFile.IW44_bg1") "\t%d\t%d\t%d",
+              width, height, layer_dpi(page.info, width, height));
+}
+
+static bool
+decode_background(DjVuFile &page, const GUTF8String &id,
+                  const GP<ByteStream> &input, GUTF8String &desc)
+{
+  if (id == "BG44")
+    decode_wavelet(page, input, false, desc);
+  else if (id == "BG2k")
+    {
+      if (page.bg44)
+        G_THROW( ERR_MSG("DjVuFile.dupl_backgrnd") );
+      desc.format(ERR_MSG("DjVuFile.JPEG2K_bg"));
+    }
+  else if (id == "LINK" || id == "BGjp")
+    {
+      if (page.bg44 || page.bgpm)
+        G_THROW( ERR_MSG("DjVuFile.dupl_backgrnd") );
+      if (id == "BGjp")
+        {
+          page.set_can_compress(true);
+          decode_jpeg_layer(*input, page.bgpm, true, page.info, desc);
+        }
+      else if (djvu_decode_codec)
+        {
+          page.set_modified(true);
+          page.set_can_compress(true);
+          page.set_needs_compression(true);
+          page.bgpm = djvu_decode_codec(*input);
+          const int width = page.bgpm->columns(), height = page.bgpm->rows();
+          desc.format(ERR_MSG("DjVuFile.color_import1") "\t%d\t%d\t%d",
+                      width, height, layer_dpi(page.info, width, height));
+        }
+      else
+        desc.format(ERR_MSG("DjVuFile.color_import2"));
+    }
+  else
+    return false;
+  return true;
+}
+
+static bool
+decode_foreground(DjVuFile &page, const GUTF8String &id,
+                  const GP<ByteStream> &input, GUTF8String &desc)
+{
+  if (id != "FG44" && id != "FGjp" && id != "FGbz" && id != "FG2k")
+    return false;
+  if (page.fgpm || page.fgbc)
+    G_THROW( ERR_MSG("DjVuFile.dupl_foregrnd") );
+  if (id == "FG44")
+    {
+      GP<IW44Image> image = IW44Image::create_decode(IW44Image::COLOR);
+      image->decode_chunk(input);
+      page.fgpm = image->get_pixmap();
+      const int width = image->get_width(), height = image->get_height();
+      desc.format(ERR_MSG("DjVuFile.IW44_fg") "\t%d\t%d\t%d",
+                  width, height, layer_dpi(page.info, width, height));
+    }
+  else if (id == "FGjp")
+    decode_jpeg_layer(*input, page.fgpm, false, page.info, desc);
+  else if (id == "FGbz")
+    decode_palette(input, page.fgbc, desc);
+  else
+    desc.format(ERR_MSG("DjVuFile.JPEG2K_fg"));
+  return true;
+}
+
+static bool
+decode_page_layer(DjVuFile &page, const GUTF8String &id, const GP<ByteStream> &input,
+                  bool shared, bool standalone, JB2DecoderCallback *dictionary,
+                  GUTF8String &desc)
+{
+  if (standalone)
+    {
+      if (id != "PM44" && id != "BM44")
+        return false;
+      decode_wavelet(page, input, true, desc);
+      return true;
+    }
+  if (is_info(id))
+    decode_page_info(page, *input, shared, desc);
+  else if (id == "Djbz")
+    {
+      if (page.fgjd)
+        G_THROW( ERR_MSG("DjVuFile.dupl_Dxxx") );
+      GP<JB2Dict> dict = JB2Dict::create();
+      dict->decode(input);
+      page.fgjd = dict;
+      desc.format(ERR_MSG("DjVuFile.shape_dict") "\t%d", dict->get_shape_count());
+    }
+  else if (id == "Sjbz" || id == "Smmr")
+    decode_mask(page, input, id == "Smmr", dictionary, desc);
+  else
+    return decode_background(page, id, input, desc) ||
+           decode_foreground(page, id, input, desc);
+  return true;
+}
+
 GUTF8String
 DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
   bool djvi, bool djvu, bool iw44)
@@ -993,231 +1178,35 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
     G_THROW( DataPool::Stop );
   
   GUTF8String desc = ERR_MSG("DjVuFile.unrecog_chunk");
-  GUTF8String chkid = id;
   DEBUG_MSG("DjVuFile::decode_chunk() : decoding " << id << "\n");
   
-  // INFO  (information chunk for djvu page)
-  if (is_info(chkid) && (djvu || djvi))
-  {
-    if (info)
-      G_THROW( ERR_MSG("DjVuFile.corrupt_dupl") );
-    if (djvi)
-      G_THROW( ERR_MSG("DjVuFile.corrupt_INFO") );
-    // DjVuInfo::decode no longer throws version exceptions
-    GP<DjVuInfo> xinfo=DjVuInfo::create();
-    xinfo->decode(bs);
-    info = xinfo;
-    desc.format( ERR_MSG("DjVuFile.page_info") );
-    // Consistency checks (previously in DjVuInfo::decode)
-    if (info->width<0 || info->height<0)
-      G_THROW( ERR_MSG("DjVuFile.corrupt_zero") );
-    if (info->version >= DJVUVERSION_TOO_NEW)
-      G_THROW( ERR_MSG("DjVuFile.new_version") "\t" 
-               STRINGIFY(DJVUVERSION_TOO_NEW) );
-  }
-  
-  // INCL (inclusion chunk)
-  else if (chkid == "INCL" && (djvi || djvu || iw44))
-  {
-    GP<DjVuFile> file=process_incl_chunk(bs);
-    if (file)
+  const bool supported = djvi || djvu || iw44;
+  if (supported && id == "INCL")
+    resume_inclusion(process_incl_chunk(bs), desc);
+  else if (supported && decode_page_layer(*this, id, gbs, djvi, iw44, static_get_fgjd, desc))
+    return desc;
+  else if (id == "NDIR")
     {
-      int decode_was_already_started = 1;
-      {
-        GMonitorLock lock(&file->state.flags);
-          // Start decoding
-        if(file->resume_decode())
-        {
-          decode_was_already_started = 0;
-        }
-      }
-      // Send file notifications if previously started
-      if (decode_was_already_started)
-      {
-        // May send duplicate notifications...
-        if (file->is_decode_ok())
-          get_portcaster()->notify_file_flags_changed(file, DECODE_OK, 0);
-        else if (file->is_decode_failed())
-          get_portcaster()->notify_file_flags_changed(file, DECODE_FAILED, 0);
-      }
-      desc.format( ERR_MSG("DjVuFile.indir_chunk1") "\t%s",
-                   (const char *)file->get_url().fname() );
-    } else
-      desc.format( ERR_MSG("DjVuFile.indir_chunk2") );
-  }
-  
-  // Djbz (JB2 Dictionary)
-  else if (chkid == "Djbz" && (djvu || djvi))
-  {
-    if (this->fgjd)
-      G_THROW( ERR_MSG("DjVuFile.dupl_Dxxx") );
-    if (this->fgjd)
-      G_THROW( ERR_MSG("DjVuFile.Dxxx_after_Sxxx") );
-    GP<JB2Dict> fgjd = JB2Dict::create();
-    fgjd->decode(gbs);
-    this->fgjd = fgjd;
-    desc.format( ERR_MSG("DjVuFile.shape_dict") "\t%d", fgjd->get_shape_count() );
-  } 
-  
-  // JB2 and MMR-G4 masks share placement and resolution checks.
-  else if ((chkid=="Sjbz" || chkid=="Smmr") && (djvu || djvi))
-    decode_mask(*this, gbs, chkid=="Smmr", static_get_fgjd, desc);
-
-  // BG44 (background wavelets)
-  else if (chkid == "BG44" && (djvu || djvi))
-  {
-    if (!bg44)
-    {
-      if (bgpm)
-        G_THROW( ERR_MSG("DjVuFile.dupl_backgrnd") );
-      // First chunk
-      GP<IW44Image> bg44=IW44Image::create_decode(IW44Image::COLOR);
-      bg44->decode_chunk(gbs);
-      this->bg44 = bg44;
-      desc.format( ERR_MSG("DjVuFile.IW44_bg1") "\t%d\t%d\t%d",
-		      bg44->get_width(), bg44->get_height(),
-          get_dpi(bg44->get_width(), bg44->get_height()));
-    } 
-    else
-    {
-      // Refinement chunks
-      GP<IW44Image> bg44 = this->bg44;
-      bg44->decode_chunk(gbs);
-      desc.format( ERR_MSG("DjVuFile.IW44_bg2") "\t%d\t%d",
-		      bg44->get_serial(), get_dpi(bg44->get_width(), bg44->get_height()));
+      GP<DjVuNavDir> nav = DjVuNavDir::create(state.source.url);
+      nav->decode(bs);
+      dir = nav;
+      desc.format(ERR_MSG("DjVuFile.nav_dir"));
     }
-  }
-  
-  // FG44 (foreground wavelets)
-  else if (chkid == "FG44" && (djvu || djvi))
-  {
-    if (fgpm || fgbc)
-      G_THROW( ERR_MSG("DjVuFile.dupl_foregrnd") );
-    GP<IW44Image> gfg44=IW44Image::create_decode(IW44Image::COLOR);
-    IW44Image &fg44=*gfg44;
-    fg44.decode_chunk(gbs);
-    fgpm=fg44.get_pixmap();
-    desc.format( ERR_MSG("DjVuFile.IW44_fg") "\t%d\t%d\t%d",
-      fg44.get_width(), fg44.get_height(),
-      get_dpi(fg44.get_width(), fg44.get_height()));
-  } 
-  
-  // LINK (background LINK)
-  else if (chkid == "LINK" && (djvu || djvi))
-  {
-    if (bg44 || bgpm)
-      G_THROW( ERR_MSG("DjVuFile.dupl_backgrnd") );
-    if(djvu_decode_codec)
-    {
-      set_modified(true);
-      set_can_compress(true);
-      set_needs_compression(true);
-      this->bgpm = djvu_decode_codec(bs);
-      desc.format( ERR_MSG("DjVuFile.color_import1") "\t%d\t%d\t%d",
-        bgpm->columns(), bgpm->rows(),
-        get_dpi(bgpm->columns(), bgpm->rows()));
-    }else
-    {
-      desc.format( ERR_MSG("DjVuFile.color_import2") );
-    }
-  } 
-  
-  // JPEG layers support the same decoder, with different duplicate rules.
-  else if (chkid == "BGjp" && (djvu || djvi))
-  {
-    if (bg44 || bgpm)
-      G_THROW( ERR_MSG("DjVuFile.dupl_backgrnd") );
-    set_can_compress(true);
-    decode_jpeg_layer(bs, bgpm, true, info, desc);
-  }
-  else if (chkid == "FGjp" && (djvu || djvi))
-  {
-    if (fgpm || fgbc)
-      G_THROW( ERR_MSG("DjVuFile.dupl_foregrnd") );
-    decode_jpeg_layer(bs, fgpm, false, info, desc);
-  }
-
-  // BG2k (background JPEG-2000) Note: JPEG2K bitstream not finalized.
-  else if (chkid == "BG2k" && (djvu || djvi))
-  {
-    if (bg44)
-      G_THROW( ERR_MSG("DjVuFile.dupl_backgrnd") );
-    desc.format( ERR_MSG("DjVuFile.JPEG2K_bg") );
-  } 
-  
-  // FG2k (foreground JPEG-2000) Note: JPEG2K bitstream not finalized.
-  else if (chkid == "FG2k" && (djvu || djvi))
-  {
-    if (fgpm || fgbc)
-      G_THROW( ERR_MSG("DjVuFile.dupl_foregrnd") );
-    desc.format( ERR_MSG("DjVuFile.JPEG2K_fg") );
-  } 
-  
-  // FGbz (foreground color vector)
-  else if (chkid == "FGbz" && (djvu || djvi))
-  {
-    if (fgpm || fgbc)
-      G_THROW( ERR_MSG("DjVuFile.dupl_foregrnd") );
-    decode_palette(gbs, fgbc, desc);
-  }
-
-  // BM44/PM44 (IW44 data)
-  else if ((chkid == "PM44" || chkid=="BM44") && iw44)
-  {
-    if (!bg44)
-    {
-      // First chunk
-      GP<IW44Image> bg44 = IW44Image::create_decode(IW44Image::COLOR);
-      bg44->decode_chunk(gbs);
-      GP<DjVuInfo> info = DjVuInfo::create();
-      info->width = bg44->get_width();
-      info->height = bg44->get_height();
-      info->dpi = 100;
-      this->bg44 = bg44;
-      this->info = info;
-      desc.format( ERR_MSG("DjVuFile.IW44_data1") "\t%d\t%d\t%d",
-                   bg44->get_width(), bg44->get_height(),
-                   get_dpi(bg44->get_width(), bg44->get_height()));
-    } 
-    else
-    {
-      // Refinement chunks
-      GP<IW44Image> bg44 = this->bg44;
-      bg44->decode_chunk(gbs);
-      desc.format( ERR_MSG("DjVuFile.IW44_data2") "\t%d\t%d",
-                   bg44->get_serial(),
-                   get_dpi(bg44->get_width(), bg44->get_height()));
-    }
-  }
-  
-  // NDIR (obsolete navigation chunk)
-  else if (chkid == "NDIR")
-  {
-    GP<DjVuNavDir> dir=DjVuNavDir::create(state.source.url);
-    dir->decode(bs);
-    this->dir=dir;
-    desc.format( ERR_MSG("DjVuFile.nav_dir") );
-  }
-  
-  else if (is_annotation(chkid))
+  else if (is_annotation(id))
     {
       append_component(id, bs, anno, state.anno_lock);
-      desc.format(chkid == "FORM:ANNO" ? ERR_MSG("DjVuFile.anno1")
-                                       : ERR_MSG("DjVuFile.anno2"));
+      desc.format(id == "FORM:ANNO" ? ERR_MSG("DjVuFile.anno1")
+                                    : ERR_MSG("DjVuFile.anno2"));
     }
-  else if (is_text(chkid))
+  else if (is_text(id))
     {
       append_component(id, bs, text, state.text_lock);
       desc.format(ERR_MSG("DjVuFile.text"));
     }
-  else if (is_meta(chkid))
+  else if (is_meta(id))
     append_component(id, bs, meta, state.meta_lock);
-  else if (chkid == "CELX" || chkid == "SINF")
-    {
-      G_THROW( ERR_MSG("DjVuFile.securedjvu") );
-    }
-  
-  // Return description
+  else if (id == "CELX" || id == "SINF")
+    G_THROW( ERR_MSG("DjVuFile.securedjvu") );
   return desc;
 }
 
@@ -1225,6 +1214,49 @@ void
 DjVuFile::set_decode_codec(GP<GPixmap> (*codec)(ByteStream &bs))
 {
   djvu_decode_codec=codec;
+}
+
+static void
+report_chunk_error(DjVuFile &page, const GException &ex, int &count,
+                   DjVuPort::ErrorRecoveryAction action, int chunks, int last_chunk)
+{
+  if (ex.cmp_cause(ByteStream::EndOfFile))
+    {
+      page.report_error(ex, true);
+      return;
+    }
+  if (count < 0)
+    count = action > DjVuPort::SKIP_CHUNKS ? chunks : last_chunk;
+  page.report_error(ex, action <= DjVuPort::SKIP_PAGES);
+}
+
+static void
+complete_description(DjVuFile &page, bool djvu, bool iw44)
+{
+  const GP<DjVuInfo> &info = page.info;
+  GUTF8String &description = page.description;
+  const int file_size = page.file_size;
+  // Complete description
+  if (djvu && !info)
+    G_THROW( ERR_MSG("DjVuFile.corrupt_missing_info") );
+  if (iw44 && !info)
+    G_THROW( ERR_MSG("DjVuFile.corrupt_missing_IW44") );
+  if (info)
+  {
+    GUTF8String desc;
+    if (!iw44)
+      desc.format( ERR_MSG("DjVuFile.djvu_header") "\t%d\t%d\t%d\t%d",
+        info->width, info->height,
+        info->dpi, info->version);
+    else
+      desc.format( ERR_MSG("DjVuFile.IW44_header") "\t%d\t%d\t%d",
+        info->width, info->height, info->dpi);
+    description=desc + "\n" + description;
+    int rawsize=info->width*info->height*3;
+    desc.format( ERR_MSG("DjVuFile.ratio") "\t%0.1f\t%0.1f",
+      (double)rawsize/file_size, file_size/1024.0 );
+    description=description+desc;
+  }
 }
 
 void
@@ -1283,15 +1315,7 @@ DjVuFile::decode(const GP<ByteStream> &gbs)
   }
   G_CATCH(ex)
   {
-    if(!ex.cmp_cause(ByteStream::EndOfFile))
-    {
-      if (state.chunks_number < 0)
-        state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-      report_error(ex,(state.recover_errors <= SKIP_PAGES));
-    }else
-    {
-      report_error(ex,true);
-    }
+    report_chunk_error(*this, ex, state.chunks_number, state.recover_errors, chunks, last_chunk);
   }
   G_ENDCATCH;
   
@@ -1303,27 +1327,7 @@ DjVuFile::decode(const GP<ByteStream> &gbs)
   if (bg44) 
     bg44->close_codec();
   
-  // Complete description
-  if (djvu && !info)
-    G_THROW( ERR_MSG("DjVuFile.corrupt_missing_info") );
-  if (iw44 && !info)
-    G_THROW( ERR_MSG("DjVuFile.corrupt_missing_IW44") );
-  if (info)
-  {
-    GUTF8String desc;
-    if (djvu || djvi)
-      desc.format( ERR_MSG("DjVuFile.djvu_header") "\t%d\t%d\t%d\t%d", 
-        info->width, info->height,
-        info->dpi, info->version);
-    else if (iw44)
-      desc.format( ERR_MSG("DjVuFile.IW44_header") "\t%d\t%d\t%d", 
-        info->width, info->height, info->dpi);
-    description=desc + "\n" + description;
-    int rawsize=info->width*info->height*3;
-    desc.format( ERR_MSG("DjVuFile.ratio") "\t%0.1f\t%0.1f",
-      (double)rawsize/file_size, file_size/1024.0 );
-    description=description+desc;
-  }
+  complete_description(*this, djvu, iw44);
 }
 
 void
@@ -1510,6 +1514,16 @@ DjVuFile::find_ndir(void)
   return find_ndir(map);
 }
 
+#ifndef SLOW_BUT_EXACT_DETECTION_OF_NDIR
+// On a partial stream without inclusions, avoid blocking for the rest
+// of the page after the first three chunks.
+static bool
+defer_navigation(int chunks, bool included, const GP<DataPool> &pool)
+{
+  return chunks > 2 && !included && !pool->is_eof();
+}
+#endif
+
 GP<DjVuNavDir>
 DjVuFile::decode_ndir(GMap<GURL, void *> & map)
 {
@@ -1552,7 +1566,7 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
 #ifndef SLOW_BUT_EXACT_DETECTION_OF_NDIR
         if (chkid=="INCL")
           found_incl = 1;
-        if (chunks>2 && !found_incl && !state.source.data_pool->is_eof())
+        if (defer_navigation(chunks, found_incl, state.source.data_pool))
           return 0;
 #endif
         iff.seek_close_chunk();
@@ -1561,15 +1575,7 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
     }
     G_CATCH(ex)
     {
-       if(!ex.cmp_cause(ByteStream::EndOfFile))
-       {
-          if (state.chunks_number < 0)
-             state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-          report_error(ex,(state.recover_errors<=SKIP_PAGES));
-       }else
-       {
-          report_error(ex,true);
-       }
+      report_chunk_error(*this, ex, state.chunks_number, state.recover_errors, chunks, last_chunk);
     }
     G_ENDCATCH;
     
@@ -2076,8 +2082,72 @@ copy_chunks(const GP<ByteStream> &from, IFFByteStream &ostr)
 }
 
 
+namespace {
+// A merged component replaces the first matching chunk. If there is no
+// original chunk, append it after the rest of the form.
+struct SavedComponent
+{
+  const GP<ByteStream> &data;
+  GCriticalSection &mutex;
+  bool written;
+
+  bool emit(IFFByteStream &out)
+  {
+    if (!data || !data->size())
+      return false;
+    if (!written)
+      {
+        written = true;
+        GCriticalSectionLock lock(&mutex);
+        copy_chunks(data, out);
+      }
+    return true;
+  }
+};
+
+struct PageComponents
+{
+  SavedComponent annotations, text, metadata;
+
+  bool replace(const GUTF8String &id, IFFByteStream &out)
+  {
+    if (is_annotation(id))
+      return annotations.emit(out);
+    if (is_text(id))
+      return text.emit(out);
+    if (is_meta(id))
+      return metadata.emit(out);
+    return false;
+  }
+
+  void finish(IFFByteStream &out)
+  {
+    if (!annotations.written)
+      annotations.emit(out);
+    if (!text.written)
+      text.emit(out);
+    if (!metadata.written)
+      metadata.emit(out);
+  }
+};
+}
+
+static void
+save_page_chunk(IFFByteStream &out, IFFByteStream &input, const GUTF8String &id,
+                const GP<DjVuInfo> &info, PageComponents &components, bool skip_ndir)
+{
+  if (components.replace(id, out) || (id == "NDIR" && skip_ndir))
+    return;
+  out.put_chunk(id);
+  if (is_info(id) && info)
+    info->encode(*out.get_bytestream());
+  else
+    out.copy(*input.get_bytestream());
+  out.close_chunk();
+}
+
 void
-DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
+DjVuFile::add_djvu_data(IFFByteStream &ostr, GMap<GURL, void *> &map,
                         const bool included_too, const bool no_ndir)
 {
   check();
@@ -2085,122 +2155,50 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
   if (visit == AlreadyVisited)
     return;
   const bool top_level = visit == RootFile;
-  bool processed_annotation = false;
-  bool processed_text = false;
-  bool processed_meta = false;
-  
+  PageComponents components = {{anno, state.anno_lock, false},
+                               {text, state.text_lock, false},
+                               {meta, state.meta_lock, false}};
   const GP<ByteStream> str(state.source.data_pool->get_stream());
-  GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
-  IFFByteStream &iff=*giff;
-  if (!iff.get_chunk(chkid)) 
+  IFFByteStream &iff = *giff;
+  GUTF8String id;
+  if (!iff.get_chunk(id))
     REPORT_EOF(true)
-    
-    // Open toplevel form
-    if (top_level) 
-      ostr.put_chunk(chkid);
-    // Process chunks
-    int chunks=0;
-    int last_chunk=0;
-    G_TRY
-    {
-      int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
-      int chksize;
-      for(;(chunks_left--)&&(chksize = iff.get_chunk(chkid));last_chunk=chunks)
-      {
-        chunks++;
-        if (is_info(chkid) && info)
-        {
-          ostr.put_chunk(chkid);
-          info->encode(*ostr.get_bytestream());
-          ostr.close_chunk();
-        }
-        else if (chkid=="INCL" && included_too)
-        {
-          GP<DjVuFile> file = process_incl_chunk(*iff.get_bytestream());
-          if (file)
-          {
-            if(state.recover_errors!=ABORT)
-              file->set_recover_errors(state.recover_errors);
-            if(state.verbose_eof)
-              file->set_verbose_eof(state.verbose_eof);
-            file->add_djvu_data(ostr, map, included_too, no_ndir);
-          }
-        } 
-        else if (is_annotation(chkid) && anno && anno->size())
-        {
-          if (!processed_annotation)
-          {
-            processed_annotation = true;
-            GCriticalSectionLock lock(&state.anno_lock);
-            copy_chunks(anno, ostr);
-          }
-        }
-        else if (is_text(chkid) && text && text->size())
-        {
-          if (!processed_text)
-          {
-            processed_text = true;
-            GCriticalSectionLock lock(&state.text_lock);
-            copy_chunks(text, ostr);
-          }
-        }
-        else if (is_meta(chkid) && meta && meta->size())
-        {
-          if (!processed_meta)
-          {
-            processed_meta = true;
-            GCriticalSectionLock lock(&state.meta_lock);
-            copy_chunks(meta, ostr);
-          }
-        }
-        else if (chkid!="NDIR"||!(no_ndir || dir))
-        {  // Copy NDIR chunks, but never generate new ones.
-          ostr.put_chunk(chkid);
-          ostr.copy(*iff.get_bytestream());
-          ostr.close_chunk();
-        }
-        iff.seek_close_chunk();
-      }
-      if (state.chunks_number < 0) state.chunks_number=last_chunk;
-    }
-    G_CATCH(ex)
-    {
-      if(!ex.cmp_cause(ByteStream::EndOfFile))
-      {
-        if (state.chunks_number < 0)
-          state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-        report_error(ex,(state.recover_errors<=SKIP_PAGES));
-      }else
-      {
-        report_error(ex,true);
-      }
-    }
-    G_ENDCATCH;
-    
-    // Otherwise, writes annotation at the end (annotations could be big)
-    if (!processed_annotation && anno && anno->size())
-    {
-      processed_annotation = true;
-      GCriticalSectionLock lock(&state.anno_lock);
-      copy_chunks(anno, ostr);
-    }
-    if (!processed_text && text && text->size())
-    {
-      processed_text = true;
-      GCriticalSectionLock lock(&state.text_lock);
-      copy_chunks(text, ostr);
-    }
-    if (!processed_meta && meta && meta->size())
-    {
-      processed_meta = true;
-      GCriticalSectionLock lock(&state.meta_lock);
-      copy_chunks(meta, ostr);
-    }
-    // Close iff
-    if (top_level) 
-      ostr.close_chunk();
+  if (top_level)
+    ostr.put_chunk(id);
 
+  int chunks = 0, last_chunk = 0;
+  G_TRY
+  {
+    int left = state.recover_errors > SKIP_PAGES ? state.chunks_number : -1;
+    while (left-- && iff.get_chunk(id))
+      {
+        ++chunks;
+        if (included_too && id == "INCL")
+          {
+            GP<DjVuFile> file = process_incl_chunk(*iff.get_bytestream());
+            if (file)
+              {
+                inherit_recovery(*file, state.recover_errors, state.verbose_eof);
+                file->add_djvu_data(ostr, map, included_too, no_ndir);
+              }
+          }
+        else
+          save_page_chunk(ostr, iff, id, info, components, no_ndir || dir);
+        iff.seek_close_chunk();
+        last_chunk = chunks;
+      }
+    if (state.chunks_number < 0)
+      state.chunks_number = last_chunk;
+  }
+  G_CATCH(ex)
+  {
+    report_chunk_error(*this, ex, state.chunks_number, state.recover_errors, chunks, last_chunk);
+  }
+  G_ENDCATCH;
+  components.finish(ostr);
+  if (top_level)
+    ostr.close_chunk();
   state.source.data_pool->clear_stream();
 }
 

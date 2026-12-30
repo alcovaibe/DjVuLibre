@@ -9,6 +9,11 @@
 #include "DjVuInfo.h"
 #include "DjVuToPS.h"
 #include "GRect.h"
+#include "GURL.h"
+#include "GOS.h"
+#include "GPixmap.h"
+#include "GBitmap.h"
+#include "IW44Image.h"
 #include "IFFByteStream.h"
 #include <stdio.h>
 
@@ -18,7 +23,7 @@ static void check(bool ok, const char *why)
     G_THROW(why);
 }
 
-static GP<ByteStream> page_stream()
+static GP<ByteStream> page_stream(bool extra = false)
 {
   GP<ByteStream> bytes = ByteStream::create();
   GP<IFFByteStream> iff = IFFByteStream::create(bytes);
@@ -35,10 +40,97 @@ static GP<ByteStream> page_stream()
   iff->put_chunk("ANTa");
   iff->get_bytestream()->writestring(GUTF8String("(zoom page)"));
   iff->close_chunk();
+  if (extra)
+    {
+      iff->put_chunk("TXTa");
+      iff->get_bytestream()->write24(3);
+      iff->get_bytestream()->writestring(GUTF8String("abc"));
+      iff->close_chunk();
+      iff->put_chunk("TEST");
+      iff->get_bytestream()->writestring(GUTF8String("xyz"));
+      iff->close_chunk();
+      iff->put_chunk("ANTa");
+      iff->get_bytestream()->writestring(GUTF8String("(mode color)"));
+      iff->close_chunk();
+    }
   iff->close_chunk();
   iff->flush();
   bytes->seek(0);
   return bytes;
+}
+
+static void layer_round_trip()
+{
+  GP<DjVuDocument> doc = DjVuDocument::create(page_stream(true));
+  doc->wait_for_complete_init();
+  GP<DjVuImage> image = doc->get_page(0, true);
+  check(image && image->get_text() && image->get_meta() && image->get_anno(),
+        "Decoded page components");
+  GP<DjVuFile> file = image->get_djvu_file();
+  check(file && file->description.search("INFO") >= 0 &&
+        file->description.search("TEST") > file->description.search("TXTa"),
+        "Decoded chunk descriptions");
+  GP<IFFByteStream> iff = IFFByteStream::create(file->get_djvu_bytestream(false));
+  GUTF8String id;
+  check(iff->get_chunk(id) && id == "FORM:DJVU", "Saved page form");
+  // The merged annotations replace their first occurrence exactly once.
+  const char *order[] = {"INFO", "METa", "ANTa", "ANTa", "TXTa", "TEST"};
+  for (const char *expected : order)
+    {
+      check(iff->get_chunk(id) && id == expected, "Saved page layer order");
+      if (id == "TEST")
+        check(iff->get_bytestream()->read24() == 0x78797a, "Unknown chunk payload");
+      iff->seek_close_chunk();
+    }
+  check(!iff->get_chunk(id), "Extra saved layer");
+  iff->close_chunk();
+  puts("PASS page layer descriptions, annotation merge and unknown data");
+}
+
+static void standalone_wavelet()
+{
+  GP<GPixmap> pixels = GPixmap::create(31, 53, &GPixel::RED);
+  IWEncoderParms params[2];
+  params[0].slices = 50;
+  params[1].slices = 70;
+  GP<ByteStream> bytes = ByteStream::create();
+  GP<IFFByteStream> iff = IFFByteStream::create(bytes);
+  IW44Image::create_encode(*pixels)->encode_iff(*iff, 2, params);
+  iff->flush();
+  bytes->seek(0);
+  const GURL url = GURL::UTF8("internal://test/image.iw44");
+  GP<DjVuMemoryPort> source = new DjVuMemoryPort;
+  source->add_data(url, DataPool::create(bytes));
+  GP<DjVuFile> file = DjVuFile::create(url, (DjVuMemoryPort *)source);
+  file->resume_decode(true);
+  check(file->is_decode_ok() && file->info && file->bg44 &&
+        file->info->width == 53 && file->info->height == 31 && file->info->dpi == 100 &&
+        file->mimetype == "image/x-iw44", "Standalone PM44 geometry");
+  check(file->get_chunks_number() == 2 && file->description.search("PM44") >= 0,
+        "Standalone PM44 refinement");
+  puts("PASS standalone PM44 header and refinement chunks");
+}
+
+static void file_paths()
+{
+  const GUTF8String raw("two words/%?#");
+  check(GURL::decode_reserved(GURL::encode_reserved(raw)) == raw,
+        "Reserved character round trip");
+#if defined(UNIX)
+  check(GURL::expand_name("a/./b/../c", "/tmp") == "/tmp/a/c" &&
+        GURL::expand_name("../../a", "/") == "/a" &&
+        GURL::expand_name("/a//b/", "/tmp") == "/a/b", "Unix path components");
+  const GUTF8String home = GOS::getenv("HOME");
+  if (home.length() && home[0] == '/')
+    check(GURL::expand_name("~/docs/../page") == GURL::expand_name("page", home),
+          "Home directory expansion");
+  check(GURL::UTF8("file://localhost/tmp/a%20b").UTF8Filename() == "/tmp/a b",
+        "Local file authority");
+#elif defined(_WIN32)
+  check(GURL::expand_name("a/./b/../c", "C:\\tmp") == "C:\\tmp\\a\\c",
+        "Windows path components");
+#endif
+  puts("PASS file URL conversion and path expansion");
 }
 
 static bool rejects_index(DjVuFile &file, int index)
@@ -218,6 +310,9 @@ int main(int argc, char **argv)
     {
       initialization(argv[1]);
       chunks();
+      layer_round_trip();
+      file_paths();
+      standalone_wavelet();
       image_updates();
       print_order(argv[1]);
     }

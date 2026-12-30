@@ -253,6 +253,65 @@ collapse(char * ptr, const int chars)
      EMPTY_LOOP;
 }
 
+#if defined(_WIN32) || defined(OS2)
+static void
+normalize_drive(const GUTF8String &url, char *&buffer, GPBuffer<char> &storage, char *&start)
+{
+  if (url.cmp(filespec, sizeof(filespec)-1))
+    return;
+  int offset = 1;
+  if (start[0] == slash && !url.cmp("file:////", sizeof("file:////")-1))
+    {
+      collapse(start, 1);
+      offset = 0;
+    }
+  for (char *ptr = start + offset; (ptr = strchr(ptr, slash)); )
+    {
+      ++ptr;
+      if (isalpha((unsigned char)ptr[0]) && ptr[1] == colon && ptr[2] == slash)
+        {
+          GUTF8String drive_path(ptr);
+          storage.resize(strlen(ptr) + sizeof(localhost));
+          strcpy(buffer, localhost);
+          strcat(buffer, drive_path);
+          start = buffer + sizeof(localhost);
+          ptr = start + 1;
+        }
+    }
+}
+#endif
+
+static char *
+previous_separator(char *start, char *end)
+{
+  while (end > start)
+    if (*--end == slash)
+      return end;
+  return 0;
+}
+
+static void
+resolve_url_parents(char *start)
+{
+  char *ptr;
+  while ((ptr = strstr(start, "/../")) && ptr > start)
+    {
+      char *parent = previous_separator(start, ptr);
+      if (!parent)
+        break;
+      collapse(parent, ptr - parent + 3);
+    }
+  size_t len = strlen(start);
+  if (len >= 2 && !strcmp(start + len - 2, "/."))
+    start[--len] = 0;
+  if (len >= 3 && !strcmp(start + len - 3, "/.."))
+    {
+      char *parent = previous_separator(start, start + len - 3);
+      if (parent)
+        parent[1] = 0;
+    }
+}
+
 GUTF8String
 GURL::beautify_path(GUTF8String xurl)
 {
@@ -289,65 +348,9 @@ GURL::beautify_path(GUTF8String xurl)
   for(;(ptr=strstr(start, "/./"));collapse(ptr, 2))
     EMPTY_LOOP;
 #if defined(_WIN32) || defined(OS2)
-  if(!xurl.cmp(filespec,sizeof(filespec)-1))
-  {
-	int offset=1;
-	if(start&&(start[0] == '/')&& 
-           !xurl.cmp("file:////",sizeof("file:////")-1))
-	{
-	  collapse(start, 1);
-	  offset=0;
-	}
-    for(ptr=start+offset;(ptr=strchr(ptr, '/'));)
-	{
-	  if(isalpha((unsigned char)((++ptr)[0])))
-	  {
-	    if((ptr[1] == ':')&&(ptr[2]=='/'))
-		{
-		  char *buffer2;
-                  GPBuffer<char> gbuffer2(buffer2,strlen(ptr)+1);
-		  strcpy(buffer2,ptr);
-		  gbuffer.resize(strlen(ptr)+sizeof(localhost));
-		  strcpy(buffer,localhost);
-		  strcat(buffer,buffer2);
-		  ptr=(start=buffer+sizeof(localhost))+1;
-		}
-	  }
-	}
-  }
+  normalize_drive(xurl, buffer, gbuffer, start);
 #endif
-  // Process /../
-  while((ptr=strstr(start, "/../")) && (ptr > start))
-  {
-    for(char * ptr1=ptr-1;(ptr1>=start);ptr1--)
-    {
-      if (*ptr1==slash)
-      {
-        collapse(ptr1, ptr-ptr1+3);
-        break;
-      }
-    }
-  }
-
-  // Remove trailing /.
-  ptr=start+strlen(start)-2;
-  if((ptr>=start)&& (ptr == GUTF8String("/.")))
-  {
-    ptr[1]=0;
-  }
-  // Eat trailing /..
-  ptr=start+strlen(start)-3;
-  if((ptr >= start) && (ptr == GUTF8String("/..")))
-  {
-    for(char * ptr1=ptr-1;(ptr1>=start);ptr1--)
-    {
-      if (*ptr1==slash)
-      {
-        ptr1[1]=0;
-        break;
-      }
-    }
-  }
+  resolve_url_parents(start);
 
   // Done. Copy the buffer back into the URL and add arguments.
   xurl=buffer;
@@ -1058,6 +1061,13 @@ GURL::decode_reserved(const GUTF8String &gurl)
   return retval;
 }
 
+static bool
+is_unreserved_octet(unsigned char c)
+{
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || strchr("$-_.+!*'(),~:=", c);
+}
+
 GUTF8String
 GURL::encode_reserved(const GUTF8String &gs)
 {
@@ -1096,10 +1106,7 @@ GURL::encode_reserved(const GUTF8String &gs)
     //   url_to_filename()
     //   filename_to_url()
     // unreserved characters
-    if ( (ss>='a' && ss<='z') ||
-         (ss>='A' && ss<='Z') ||
-         (ss>='0' && ss<='9') ||
-         (strchr("$-_.+!*'(),~:=", ss)) ) 
+    if (is_unreserved_octet(ss))
     {
       *d = ss;
       continue;
@@ -1277,6 +1284,40 @@ GURL::Filename::Filename(const GUTF8String &gfilename)
 GURL::Filename::UTF8::UTF8(const GUTF8String &gfilename)
 : GURL::Filename(gfilename) {}
 
+#if !defined(macintosh)
+static bool
+has_drive_authority(const char *path)
+{
+  // file://C:/path and the older file://C|/path spelling.
+  return strlen(path) > 4 && path[0] == slash && path[1] == slash &&
+         isalpha((unsigned char)path[2]) && (path[3] == colon || path[3] == '|') &&
+         path[4] == slash;
+}
+#endif
+
+static const char *
+local_file_path(const char *path)
+{
+#if defined(macintosh)
+  while (*path == slash)
+    ++path;
+  if (!GStringRep::cmp(localhost, path, sizeof(localhost)-1))
+    path += sizeof(localhost)-1;
+  while (*path == slash)
+    ++path;
+#else
+  if (!GStringRep::cmp(localhostspec1, path, sizeof(localhostspec1)-1))
+    return path + sizeof(localhostspec1)-1;
+  if (!GStringRep::cmp(localhostspec2, path, sizeof(localhostspec2)-1))
+    return path + sizeof(localhostspec2)-1;
+  if (has_drive_authority(path))
+    return path + 2;
+  if (strlen(path) > 2 && path[0] == slash && path[1] != slash)
+    return path + 1;
+#endif
+  return path;
+}
+
 // filename --
 // -- Applies heuristic rules to convert a url into a valid file name.  
 //    Returns a simple basename in case of failure.
@@ -1303,36 +1344,7 @@ GURL::UTF8Filename(void) const
       return GOS::basename(url_ptr);
     url_ptr += sizeof(filespec)-1;
   
-#if defined(macintosh)
-    //remove all leading slashes
-    for(;*url_ptr==slash;url_ptr++)
-      EMPTY_LOOP;
-    // Remove possible localhost spec
-    if ( !GStringRep::cmp(localhost, url_ptr, sizeof(localhost)-1) )
-      url_ptr += sizeof(localhost)-1;
-    //remove all leading slashes
-    while(*url_ptr==slash)
-      url_ptr++;
-#else
-    // Remove possible localhost spec
-    if ( !GStringRep::cmp(localhostspec1, url_ptr, sizeof(localhostspec1)-1) )
-      // RFC 1738 local host form
-      url_ptr += sizeof(localhostspec1)-1;
-    else if ( !GStringRep::cmp(localhostspec2, url_ptr, sizeof(localhostspec2)-1 ) )
-      // RFC 1738 local host form
-      url_ptr += sizeof(localhostspec2)-1;
-    else if ( (strlen(url_ptr) > 4)         // "file://<letter>:/<path>"
-              && (url_ptr[0] == slash)      // "file://<letter>|/<path>"
-              && (url_ptr[1] == slash)
-              && isalpha((unsigned char)(url_ptr[2]))
-              && ( url_ptr[3] == colon || url_ptr[3] == '|' )
-              && (url_ptr[4] == slash) )
-      url_ptr += 2;
-    else if ( (strlen(url_ptr)) > 2 // "file:/<path>"
-              && (url_ptr[0] == slash)
-              && (url_ptr[1] != slash) )
-      url_ptr++;
-#endif
+    url_ptr = local_file_path(url_ptr);
 
     // Check if we are finished
 #if defined(macintosh)
@@ -1650,25 +1662,15 @@ GURL::renameto(const GURL &newurl) const
   return -1;
 }
 
-// expand_name(filename[, fromdirname])
-// -- returns the full path name of filename interpreted
-//    relative to fromdirname.  Use current working dir when
-//    fromdirname is null.
-GUTF8String 
-GURL::expand_name(const GUTF8String &xfname, const char *from)
-{
-  const char *fname=xfname;
-  GUTF8String retval;
-  const size_t maxlen=xfname.length()*9+MAXPATHLEN+10;
-  char * const string_buffer = retval.getbuf(maxlen);
-  // UNIX implementation
 #if defined(UNIX)
-  // Perform tilde expansion
-  GUTF8String senv;
+// Keep the home directory alive until the caller has resolved the base.
+static void
+expand_home(const char *&fname, const char *&from, GUTF8String &senv)
+{
   if (fname && fname[0]==tilde)
   {
     int n;
-    for(n=1;fname[n] && fname[n]!= slash;n++) 
+    for(n=1;fname[n] && fname[n]!= slash;n++)
       EMPTY_LOOP;
     struct passwd *pw=0;
     if (n!=1)
@@ -1695,171 +1697,166 @@ GURL::expand_name(const GUTF8String &xfname, const char *from)
     for(;fname[0] == slash; fname++)
       EMPTY_LOOP;
   }
-  // Process absolute vs. relative path
-  if (fname && fname[0]== slash)
-  {
-    string_buffer[0]=slash;
-    string_buffer[1]=0;
-  }else if (from)
-  {
-    strcpy(string_buffer, expand_name(from));
-  }else
-  {
-    strcpy(string_buffer, GOS::cwd());
-  }
-  char *s = string_buffer + strlen(string_buffer);
-  if(fname)
-  {
-    for(;fname[0]== slash;fname++)
-      EMPTY_LOOP;
-    // Process path components
-    while(fname[0])
+}
+
+static char *
+unix_parent(char *base, char *end)
+{
+  while (end > base + 1 && end[-1] == slash)
+    --end;
+  while (end > base + 1 && end[-1] != slash)
+    --end;
+  return end;
+}
+
+static void
+append_unix_path(char *base, size_t maxlen, const char *name)
+{
+  char *end = base + strlen(base);
+  while (name && *name)
     {
-      if (fname[0] == dot )
-      {
-        if (!fname[1] || fname[1]== slash)
+      while (*name == slash)
+        ++name;
+      const size_t size = strcspn(name, "/");
+      const char *part = name;
+      name += size;
+      if (!size || (size == 1 && part[0] == dot))
+        continue;
+      if (size == 2 && part[0] == dot && part[1] == dot)
         {
-          fname++;
-          continue;
-        }else if (fname[1]== dot && (fname[2]== slash || !fname[2]))
-        {
-          fname +=2;
-          for(;s>string_buffer+1 && *(s-1)== slash; s--)
-            EMPTY_LOOP;
-          for(;s>string_buffer+1 && *(s-1)!= slash; s--)
-            EMPTY_LOOP;
+          end = unix_parent(base, end);
           continue;
         }
-      }
-      if ((s==string_buffer)||(*(s-1)!= slash))
-      {
-        *s = slash;
-        s++;
-      }
-      while (*fname &&(*fname!= slash))
-      {
-        *s = *fname++;
-        if ((size_t)((++s)-string_buffer) > maxlen)
-        {
-          G_THROW( ERR_MSG("GURL.big_name") );
-        }
-      }
-      *s = 0;
-      for(;fname[0]== slash;fname++)
-        EMPTY_LOOP;
+      if (end == base || end[-1] != slash)
+        *end++ = slash;
+      if (size_t(end - base) + size > maxlen)
+        G_THROW( ERR_MSG("GURL.big_name") );
+      memcpy(end, part, size);
+      end += size;
     }
-  }
-  if (!fname || !fname[0])
-  {
-    for(;s>string_buffer+1 && *(s-1) == slash; s--)
-      EMPTY_LOOP;
-    *s = 0;
-  }
-#elif defined(_WIN32) // WIN32 implementation
-  // Handle base
-  strcpy(string_buffer, (char const *)(from ? expand_name(from) : GOS::cwd()));
-  //  GNativeString native;
+  while (end > base + 1 && end[-1] == slash)
+    --end;
+  *end = 0;
+}
+#elif defined(_WIN32)
+static bool
+windows_separator(char c)
+{
+  return c == slash || c == backslash;
+}
+
+// Leave the relative suffix for append_windows_path. A single leading
+// separator resets the current drive, two introduce a network path.
+static const char *
+windows_root(char *base, size_t maxlen, const char *name)
+{
+  if (windows_separator(name[0]))
+    {
+      if (windows_separator(name[1]))
+        {
+          base[0] = base[1] = backslash;
+          base[2] = 0;
+          return name;
+        }
+      base[3] = 0;
+      return name + 1;
+    }
+  if (!name[0] || name[1] != colon)
+    return name;
+  if (!windows_separator(name[2]))
+    {
+      if (toupper((unsigned char)base[0]) != toupper((unsigned char)name[0]) || base[1] != colon)
+        {
+          char drive[] = {name[0], colon, dot, 0};
+          char *leaf;
+          GetFullPathName(drive, maxlen, base, &leaf);
+          strcpy(base, (const char *)GUTF8String(base).getNative2UTF8());
+        }
+      return name + 2;
+    }
+  if (windows_separator(name[3]))
+    {
+      base[0] = base[1] = backslash;
+      base[2] = 0;
+      return name + 4;
+    }
+  base[0] = toupper((unsigned char)name[0]);
+  base[1] = colon;
+  base[2] = backslash;
+  base[3] = 0;
+  return name + 3;
+}
+
+static void
+windows_parent(char *base)
+{
+  char *back = _tcsrchr(base, backslash);
+  char *forward = _tcsrchr(base, slash);
+  if (back && (!forward || back > forward))
+    *back = 0;
+  else if (forward)
+    *forward = 0;
+}
+
+static void
+append_windows_path(char *base, size_t maxlen, const char *name)
+{
+  char *end = base + strlen(base);
+  while (*name)
+    {
+      while (windows_separator(*name))
+        ++name;
+      if (name[0] == dot && (!name[1] || windows_separator(name[1])))
+        {
+          ++name;
+          continue;
+        }
+      if (name[0] == dot && name[1] == dot && (!name[2] || windows_separator(name[2])))
+        {
+          name += 2;
+          windows_parent(base);
+          end = base + strlen(base);
+          continue;
+        }
+      if (end > base && !windows_separator(end[-1]))
+        *end++ = backslash;
+      while (*name && !windows_separator(*name))
+        {
+          if (end > base + maxlen)
+            G_THROW( ERR_MSG("GURL.big_name") );
+          *end++ = *name++;
+        }
+      *end = 0;
+    }
+}
+#endif
+
+// expand_name(filename[, fromdirname])
+// -- returns the full path name of filename interpreted
+//    relative to fromdirname.  Use current working dir when
+//    fromdirname is null.
+GUTF8String
+GURL::expand_name(const GUTF8String &xfname, const char *from)
+{
+  const char *fname=xfname;
+  GUTF8String retval;
+  const size_t maxlen=xfname.length()*9+MAXPATHLEN+10;
+  char * const string_buffer = retval.getbuf(maxlen);
+#if defined(UNIX)
+  GUTF8String home;
+  expand_home(fname, from, home);
+  if (fname && fname[0] == slash)
+    strcpy(string_buffer, root);
+  else
+    strcpy(string_buffer, from ? expand_name(from) : GOS::cwd());
+  append_unix_path(string_buffer, maxlen, fname);
+#elif defined(_WIN32)
+  strcpy(string_buffer, from ? expand_name(from) : GOS::cwd());
   if (fname)
-  {
-    char *s = string_buffer;
-    char  drv[4];
-    // Handle absolute part of fname
-    //      Put absolute part of the file name in string_buffer, and
-    //      the relative part pointed to by fname.
-    if (fname[0]== slash || fname[0]== backslash)
-    {
-      if (fname[1]== slash || fname[1]== backslash)
-      {       // Case "//abcd"
-        s[0]=s[1]= backslash; s[2]=0;
-      }
-      else
-      {       // Case "/abcd" or "/"
-              //    File is at the root of the current drive. Delete the
-              //    slash at the beginning of the filename and leave
-              //    an explicit identification of the root of the drive in
-              //    string_buffer.
-        fname++;
-        s[3] = '\0';
-      }
-    }
-    else if (fname[0] && fname[1]==colon)
-    {
-      if (fname[2]!= slash && fname[2]!= backslash)
-      {       // Case "x:abcd"
-        if ( toupper((unsigned char)s[0]) != toupper((unsigned char)fname[0])
-          || s[1]!=colon)
-        {
-          drv[0]=fname[0];
-          drv[1]=colon;
-          drv[2]= dot ;
-          drv[3]=0;
-          GetFullPathName(drv, maxlen, string_buffer, &s);
-          strcpy(string_buffer,(const char *)GUTF8String(string_buffer).getNative2UTF8());
-          s = string_buffer;
-        }
-        fname += 2;
-      }
-      else if (fname[3]!= slash && fname[3]!= backslash)
-      {       // Case "x:/abcd"
-        s[0]=toupper((unsigned char)fname[0]);
-        s[1]=colon;
-        s[2]=backslash;
-        s[3]=0;
-        fname += 3;
-      }
-      else
-      {       // Case "x://abcd"
-        s[0]=s[1]=backslash;
-        s[2]=0;
-        fname += 4;
-      }
-    }
-    // Process path components
-    while(*fname)
-    {
-      for(;*fname== slash || *fname==backslash;fname++)
-        EMPTY_LOOP;
-      if (fname[0]== dot )
-      {
-        if (fname[1]== slash || fname[1]==backslash || !fname[1])
-        {
-          fname++;
-          continue;
-        }
-		else if ((fname[1] == dot)
-                 && (fname[2]== slash || fname[2]==backslash || !fname[2]))
-        {
-          fname += 2;
-          char *back=_tcsrchr(string_buffer,backslash);
-          char *forward=_tcsrchr(string_buffer,slash);
-          if(back>forward)
-          {
-            *back=0;
-          }else if(forward)
-          {
-            *forward=0;
-          }
-          s = string_buffer;
-          continue;
-        }
-      }
-      char* s2=s;//MBCS DBCS
-      for(;*s;s++) 
-        EMPTY_LOOP;
-      if (s > string_buffer && s[-1] != slash && s[-1] != backslash)
-        *s++ = backslash;
-      while (*fname && (*fname!= slash) && (*fname!=backslash))
-      {
-        if (s > string_buffer + maxlen)
-          G_THROW( ERR_MSG("GURL.big_name") );
-        *s++ = *fname++;
-      }
-      *s = 0;
-    }
-  }
+    append_windows_path(string_buffer, maxlen, windows_root(string_buffer, maxlen, fname));
 #else
 # error "Define something here for your operating system"
-#endif  
+#endif
   return retval;
 }
 
