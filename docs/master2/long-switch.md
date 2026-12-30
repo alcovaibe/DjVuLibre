@@ -133,3 +133,26 @@ retaining the tile writer's existing compression call and write-result
 check. Run the same converter test on a 39×25 RGB page made of six
 16×16 tiles. It checks full tiles and clipped right, bottom and corner
 tiles by decoding each JPEG and reading its PDF dimensions.
+
+## Isolate JPEG frame copying and restart interval calculation
+
+[tiff2pdf.c, line 3687](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/tiff2pdf.c#L3687)
+used a 42-line case for start-of-frame markers. The new helper copies
+the first strip's frame, computes the restart interval from the original
+sampling factors and dimensions, and substitutes the full page height.
+The three-strip test checks the height, restart interval and two restart
+markers. The generated PDF was byte-identical to 46a91b3.
+
+**Separate pixel failure.** On a 48×41 YCbCr TIFF with strips of 16, 16
+and 9 rows, both converters produced incorrect pixels in the last two
+strips. Decoding the embedded JPEG failed the sample checks at rows 16,
+31, 32 and 40. The test reports this specific mismatch as XFAIL. Other
+mismatches and any PDF byte difference against the reference fail the
+comparison. To reproduce the pixel failure as a nonzero exit, run
+
+```sh
+python3 tests/master2/switch-tiff.py "$BUILD" --baseline "$BASE" --strict-pixels
+```
+
+This format-preserving change leaves the separate scan concatenation
+path unchanged. It does not claim successful multi-strip pixel recovery.

@@ -3541,6 +3541,53 @@ int t2p_process_ojpeg_tables(T2P* t2p, TIFF* input){
 #endif
 
 #ifdef JPEG_SUPPORT
+/* Use the strip dimensions for the restart interval, then substitute
+ * the full image height in the frame that will be written to the PDF. */
+static int
+t2p_copy_jpeg_frame(const unsigned char *src, tsize_t length,
+	unsigned char *buffer, tsize_t size, tsize_t *offset, uint32 height)
+{
+	unsigned char *frame;
+	uint16 h_samp = 1, v_samp = 1, interval;
+	int j, components;
+
+	if (*offset + length + 6 > size)
+		return 0;
+	frame = buffer + *offset;
+	_TIFFmemcpy(frame, src, length);
+	if (*offset + 9 >= size)
+		return 0;
+	components = frame[9];
+	if (components < 1 || components > 4)
+		return 0;
+	if (*offset + 11 + 3 * (components - 1) >= size)
+		return 0;
+
+	for (j = 0; j < components; ++j) {
+		uint16 samp = frame[11 + 3 * j];
+		if ((samp >> 4) > h_samp)
+			h_samp = samp >> 4;
+		if ((samp & 0x0f) > v_samp)
+			v_samp = samp & 0x0f;
+	}
+	v_samp *= 8;
+	h_samp *= 8;
+	interval = (((frame[5] << 8) | frame[6]) + v_samp - 1) / v_samp;
+	interval *= (((frame[7] << 8) | frame[8]) + h_samp - 1) / h_samp;
+	frame[5] = (unsigned char)((height >> 8) & 0xff);
+	frame[6] = (unsigned char)(height & 0xff);
+	*offset += length;
+
+	/* Define Restart Interval (DRI) for the concatenated strips. */
+	buffer[(*offset)++] = 0xff;
+	buffer[(*offset)++] = 0xdd;
+	buffer[(*offset)++] = 0x00;
+	buffer[(*offset)++] = 0x04;
+	buffer[(*offset)++] = (interval >> 8) & 0xff;
+	buffer[(*offset)++] = interval & 0xff;
+	return 1;
+}
+
 static
 int t2p_process_jpeg_strip(
 	unsigned char* strip, 
@@ -3555,11 +3602,6 @@ int t2p_process_jpeg_strip(
 
 	while (i < *striplength) {
 		tsize_t datalen;
-		uint16 ri;
-		uint16 v_samp;
-		uint16 h_samp;
-		int j;
-		int ncomp;
 
 		/* marker header: one or more FFs */
 		if (strip[i] != 0xff)
@@ -3593,47 +3635,9 @@ int t2p_process_jpeg_strip(
 			case 0xc3:	/* SOF3 */
 			case 0xc9:	/* SOF9 */
 			case 0xca:	/* SOF10 */
-				if(no==0){
-                    if( *bufferoffset + datalen + 2 + 6 > buffersize )
-                        return(0);
-					_TIFFmemcpy(&(buffer[*bufferoffset]), &(strip[i-1]), datalen+2);
-                    if( *bufferoffset + 9 >= buffersize )
-                        return(0);
-					ncomp = buffer[*bufferoffset+9];
-					if (ncomp < 1 || ncomp > 4)
-						return(0);
-					v_samp=1;
-					h_samp=1;
-                    if( *bufferoffset + 11 + 3*(ncomp-1) >= buffersize )
-                        return(0);
-					for(j=0;j<ncomp;j++){
-						uint16 samp = buffer[*bufferoffset+11+(3*j)];
-						if( (samp>>4) > h_samp) 
-							h_samp = (samp>>4);
-						if( (samp & 0x0f) > v_samp) 
-							v_samp = (samp & 0x0f);
-					}
-					v_samp*=8;
-					h_samp*=8;
-					ri=((( ((uint16)(buffer[*bufferoffset+5])<<8) | 
-					(uint16)(buffer[*bufferoffset+6]) )+v_samp-1)/ 
-					v_samp);
-					ri*=((( ((uint16)(buffer[*bufferoffset+7])<<8) | 
-					(uint16)(buffer[*bufferoffset+8]) )+h_samp-1)/ 
-					h_samp);
-					buffer[*bufferoffset+5]=
-                                          (unsigned char) ((height>>8) & 0xff);
-					buffer[*bufferoffset+6]=
-                                            (unsigned char) (height & 0xff);
-					*bufferoffset+=datalen+2;
-					/* insert a DRI marker */
-					buffer[(*bufferoffset)++]=0xff;
-					buffer[(*bufferoffset)++]=0xdd;
-					buffer[(*bufferoffset)++]=0x00;
-					buffer[(*bufferoffset)++]=0x04;
-					buffer[(*bufferoffset)++]=(ri >> 8) & 0xff;
-					buffer[(*bufferoffset)++]= ri & 0xff;
-				}
+				if (no == 0 && !t2p_copy_jpeg_frame(strip + i - 1, datalen + 2,
+						buffer, buffersize, bufferoffset, height))
+					return 0;
 				break;
 			case 0xc4: /* DHT */
 			case 0xdb: /* DQT */

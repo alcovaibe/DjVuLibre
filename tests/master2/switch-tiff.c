@@ -49,6 +49,32 @@ static int rgb_tiles(const char *file)
     return !ok;
 }
 
+static int jpeg_strips(const char *file)
+{
+    unsigned char row[48 * 3];
+    int i, ok = 1;
+    TIFF *image = TIFFOpen(file, "w");
+    if (!image)
+        return 1;
+    TIFFSetField(image, TIFFTAG_IMAGEWIDTH, 48);
+    TIFFSetField(image, TIFFTAG_IMAGELENGTH, 41);
+    TIFFSetField(image, TIFFTAG_ROWSPERSTRIP, 16);
+    TIFFSetField(image, TIFFTAG_BITSPERSAMPLE, 8);
+    TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, 3);
+    TIFFSetField(image, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(image, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR);
+    TIFFSetField(image, TIFFTAG_YCBCRSUBSAMPLING, 2, 2);
+    TIFFSetField(image, TIFFTAG_COMPRESSION, COMPRESSION_JPEG);
+    TIFFSetField(image, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
+    for (i = 0; i < 41; ++i) {
+        memset(row, 40 + 80 * (i / 16), sizeof(row));
+        if (TIFFWriteScanline(image, row, i, 0) < 0)
+            ok = 0;
+    }
+    TIFFClose(image);
+    return !ok;
+}
+
 int main(int argc, char **argv)
 {
     TIFF *input;
@@ -60,6 +86,8 @@ int main(int argc, char **argv)
         return associate_alpha(argv[2]);
     if (strcmp(argv[1], "--rgb-tiles") == 0)
         return rgb_tiles(argv[2]);
+    if (strcmp(argv[1], "--jpeg-strips") == 0)
+        return jpeg_strips(argv[2]);
     input = TIFFOpen(argv[1], "r");
     if (!input)
         return 1;

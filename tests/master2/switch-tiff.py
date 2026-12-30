@@ -83,10 +83,34 @@ def jpeg_tiles():
     print("PASS JPEG tile encoding, full, right, bottom and corner tiles")
 
 
+def jpeg_frame():
+    subprocess.run(["./current", "--jpeg-strips", "multi.tif"], check=True)
+    obj, = convert("multi.tif")
+    assert obj["/Filter"] == "/DCTDecode"
+    jpeg = obj.get_data()
+    # Each 48 x 16 strip covers three 16 x 16 minimum coded units.
+    assert jpeg.count(b"\xff\xdd\x00\x04\x00\x03") == 1
+    assert b"\xff\xd0" in jpeg and b"\xff\xd1" in jpeg
+    with Image.open(io.BytesIO(jpeg)) as decoded:
+        assert decoded.size == (48, 41)
+        print("PASS JPEG frame height, restart interval and two restart markers")
+        rows = [(0, 40), (15, 40), (16, 120), (31, 120), (32, 200), (40, 200)]
+        mismatches = [y for y, value in rows
+                      if any(abs(n - value) > 2 for n in decoded.getpixel((11, y)))]
+        if mismatches:
+            if args.strict_pixels or mismatches != [16, 31, 32, 40]:
+                raise AssertionError(f"Joined JPEG differs on rows {mismatches}")
+            print("XFAIL 46a91b3 also loses pixels after the first JPEG strip (rows 16, 31, 32, 40)")
+        else:
+            print("PASS JPEG strip boundary pixels")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path, help="directory containing config.h")
     parser.add_argument("--baseline", type=Path, help="reference source tree with matching configuration")
+    parser.add_argument("--strict-pixels", action="store_true",
+                        help="also fail on the known 46a91b3 multi-strip pixel mismatch")
     args = parser.parse_args()
     build = args.build.resolve()
     with tempfile.TemporaryDirectory() as work:
@@ -97,3 +121,4 @@ if __name__ == "__main__":
         colors()
         jpeg_strips()
         jpeg_tiles()
+        jpeg_frame()
