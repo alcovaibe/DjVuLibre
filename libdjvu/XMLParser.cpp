@@ -102,6 +102,23 @@ static const char pagecolumntag[]="PAGECOLUMN";
 static const char hiddentexttag[]="HIDDENTEXT";
 static const char metadatatag[]="METADATA";
 
+namespace {
+// Keep the two URL indexes together. A document can supply many files,
+// and several OBJECT elements can update the same file before save().
+struct XMLDocumentCache
+{
+  GMap<GUTF8String,GP<DjVuFile> > files;
+  GMap<GUTF8String,GP<DjVuDocument> > docs;
+};
+
+struct XMLImportSession
+{
+  XMLDocumentCache cache;
+  GURL codebase;
+  GCriticalSection lock;
+};
+}
+
 class lt_XMLParser::Impl : public lt_XMLParser
 {
 public:
@@ -115,40 +132,8 @@ public:
   virtual void save(void);
   /// erase.
   virtual void empty(void);
-protected:
-  GP<DjVuFile> get_file(const GURL &url,GUTF8String page);
-
-  void parse_anno(const int width, const int height,
-    const lt_XMLTags &GObject,
-    GMap<GUTF8String,GP<lt_XMLTags> > &Maps, DjVuFile &dfile);
-
-  void parse_text(const int width, const int height,
-    const lt_XMLTags &GObject, DjVuFile &dfile);
-
-  void parse_meta(const lt_XMLTags &GObject, DjVuFile &dfile);
-
-  void ChangeAnno( const int width, const int height,
-    DjVuFile &dfile, const lt_XMLTags &map);
-
-  void ChangeInfo(DjVuFile &dfile,const int dpi,const double gamma);
-
-  void ChangeText( const int width, const int height,
-    DjVuFile &dfile, const lt_XMLTags &map);
-
-  void ChangeMeta( DjVuFile &dfile, const lt_XMLTags &map);
-
-  void ChangeTextOCR( const GUTF8String &value, 
-    const int width, const int height,
-    const GP<DjVuFile> &dfile);
-
-  // we may want to make these list of modified file static so
-  // they only needed to be loaded and saved once.
-
-  GMap<GUTF8String,GP<DjVuFile> > m_files;
-  GMap<GUTF8String,GP<DjVuDocument> > m_docs;
-
-  GURL m_codebase; 
-  GCriticalSection xmlparser_lock;
+private:
+  XMLImportSession session;
 };
 
 static GP<ByteStream>
@@ -195,27 +180,41 @@ intList(GUTF8String coords, GList<int> &retval)
   }
 }
 
-void 
-lt_XMLParser::Impl::empty(void)
+// The caller holds the session lock across each complete cache operation.
+static void
+clear_documents(XMLDocumentCache &cache)
 {
-  GCriticalSectionLock lock(&xmlparser_lock);
-  m_files.empty();
-  m_docs.empty();
+  cache.files.empty();
+  cache.docs.empty();
 }
 
-void 
-lt_XMLParser::Impl::save(void)
+static void
+save_documents(XMLDocumentCache &cache)
 {
-  GCriticalSectionLock lock(&xmlparser_lock);
-  for(GPosition pos=m_docs;pos;++pos)
+  for(GPosition pos=cache.docs;pos;++pos)
   {
-    const GP<DjVuDocument> doc(m_docs[pos]);
+    const GP<DjVuDocument> doc(cache.docs[pos]);
     const GURL url=doc->get_init_url();
     
     DEBUG_MSG("Saving "<<(const char *)url<<" with new text and annotations\n");
     const bool bundle=doc->is_bundled()||(doc->get_doc_type()==DjVuDocument::SINGLE_PAGE);
     doc->save_as(url,bundle);
   }
+}
+
+void
+lt_XMLParser::Impl::empty(void)
+{
+  GCriticalSectionLock lock(&session.lock);
+  clear_documents(session.cache);
+}
+
+void
+lt_XMLParser::Impl::save(void)
+{
+  GCriticalSectionLock lock(&session.lock);
+  save_documents(session.cache);
+  // Keep the cache available for retry if a write throws.
   empty();
 }
 
@@ -263,8 +262,8 @@ convertToColor(const GUTF8String &s)
   return retval;
 }
 
-void
-lt_XMLParser::Impl::ChangeInfo(DjVuFile &dfile,const int dpi,const double gamma)
+static void
+update_info(DjVuFile &dfile, int dpi, double gamma)
 {
   GP<DjVuInfo> info;
   if(dpi >= 5 && dpi <= 4800)
@@ -438,6 +437,7 @@ replace_map_areas(DjVuANT &ant, const GPList<lt_XMLTags> &areas,
 static void
 merge_annotation_map(DjVuFile &dfile, const lt_XMLTags &map, int width, int height)
 {
+  dfile.resume_decode(true);
   const GP<DjVuInfo> info(dfile.info);
   const GP<DjVuAnno> ganno(DjVuAnno::create());
   DjVuAnno &anno=*ganno;
@@ -461,15 +461,6 @@ merge_annotation_map(DjVuFile &dfile, const lt_XMLTags &map, int width, int heig
   dfile.set_modified(true);
   dfile.anno=ByteStream::create();
   anno.encode(dfile.anno);
-}
-
-void
-lt_XMLParser::Impl::ChangeAnno(
-  const int width, const int height,
-  DjVuFile &dfile, const lt_XMLTags &map)
-{
-  dfile.resume_decode(true);
-  merge_annotation_map(dfile,map,width,height);
 }
 
 static void
@@ -503,17 +494,18 @@ resolve_page_id(DjVuDocument &doc, GUTF8String &id)
   }
 }
 
-GP<DjVuFile>
-lt_XMLParser::Impl::get_file(const GURL &url,GUTF8String id)
+static GP<DjVuFile>
+get_file(XMLImportSession &session, const GURL &url, GUTF8String id)
 {
   GP<DjVuFile> dfile;
   GP<DjVuDocument> doc;
-  GCriticalSectionLock lock(&xmlparser_lock);
+  GCriticalSectionLock lock(&session.lock);
+  XMLDocumentCache &cache=session.cache;
   {
-    GPosition pos=m_docs.contains(url.get_string());
+    GPosition pos=cache.docs.contains(url.get_string());
     if(pos)
     {
-      doc=m_docs[pos];
+      doc=cache.docs[pos];
     }else
     {
       doc=DjVuDocument::create_wait(url);
@@ -521,12 +513,12 @@ lt_XMLParser::Impl::get_file(const GURL &url,GUTF8String id)
       {
         G_THROW(( ERR_MSG("XMLAnno.fail_init") "\t")+url.get_string() );
       }
-      m_docs[url.get_string()]=doc;
+      cache.docs[url.get_string()]=doc;
     }
     resolve_page_id(*doc,id);
   }
   const GURL fileurl(doc->id_to_url(id));
-  GPosition dpos(m_files.contains(fileurl.get_string()));
+  GPosition dpos(cache.files.contains(fileurl.get_string()));
   if(!dpos)
   {
     dfile=doc->get_djvu_file(id,false);
@@ -534,10 +526,10 @@ lt_XMLParser::Impl::get_file(const GURL &url,GUTF8String id)
     {
       G_THROW( ERR_MSG("XMLAnno.bad_page") );
     }
-    m_files[fileurl.get_string()]=dfile;
+    cache.files[fileurl.get_string()]=dfile;
   }else
   {
-    dfile=m_files[dpos];
+    dfile=cache.files[dpos];
   }
   return dfile;
 }
@@ -614,48 +606,6 @@ read_object_params(const lt_XMLTags &object, const GURL &base,
   return true;
 }
 
-void
-lt_XMLParser::Impl::parse(const lt_XMLTags &tags, GURL *pdjvufile)
-{
-  const GPList<lt_XMLTags> Body(tags.get_Tags(bodytag));
-  GPosition pos=Body;
- 
-  if(!pos || (pos != Body.lastpos()))
-  {
-    G_THROW( ERR_MSG("XMLAnno.extra_body") );
-  }
-  const GP<lt_XMLTags> GBody(Body[pos]);
-  if(!GBody)
-  {
-    G_THROW( ERR_MSG("XMLAnno.no_body") );
-  }
-
-  GMap<GUTF8String,GP<lt_XMLTags> > Maps;
-  lt_XMLTags::get_Maps(maptag,"name",Body,Maps);
-
-  const GPList<lt_XMLTags> Objects(GBody->get_Tags(objecttag));
-  lt_XMLTags::get_Maps(maptag,"name",Objects,Maps);
-
-  for(GPosition Objpos=Objects;Objpos;++Objpos)
-  {
-    lt_XMLTags &GObject=*Objects[Objpos];
-    ObjectParams params;
-    if (read_object_params(GObject,m_codebase,pdjvufile,params))
-    {
-      const GP<DjVuFile> dfile(get_file(params.url,params.page));
-      if(params.dpi.is_int() || params.gamma.is_float())
-      {
-        int pos=0;
-        ChangeInfo(*dfile,params.dpi.toInt(),params.gamma.toDouble(pos,pos));
-      }
-      parse_anno(params.width,params.height,GObject,Maps,*dfile);
-      parse_meta(GObject,*dfile);
-      parse_text(params.width,params.height,GObject,*dfile);
-      ChangeTextOCR(params.do_ocr,params.width,params.height,dfile);
-    }
-  }
-}
-
 static GP<lt_XMLTags>
 lookup_map(const lt_XMLTags &object, GMap<GUTF8String,GP<lt_XMLTags> > &maps)
 {
@@ -668,16 +618,6 @@ lookup_map(const lt_XMLTags &object, GMap<GUTF8String,GP<lt_XMLTags> > &maps)
   if (!entry)
     G_THROW((ERR_MSG("XMLAnno.map_find") "\t")+name);
   return maps[entry];
-}
-
-void
-lt_XMLParser::Impl::parse_anno(
-  const int width, const int height, const lt_XMLTags &object,
-  GMap<GUTF8String,GP<lt_XMLTags> > &maps, DjVuFile &dfile)
-{
-  GP<lt_XMLTags> map=lookup_map(object,maps);
-  if (map)
-    ChangeAnno(width,height,dfile,*map);
 }
 
 #ifdef max
@@ -892,30 +832,16 @@ make_child_layer(
 static GP<lt_XMLTags>
 ocr_text_tags(const GUTF8String &value, const GP<DjVuFile> &file)
 {
+  if (!value.length() || value.downcase() == "false")
+    return 0;
   const GP<ByteStream> bs=OCRcallback(value,DjVuImage::create(file));
   if (bs && bs->size())
     return lt_XMLTags::create(bs);
   return 0;
 }
 
-void
-lt_XMLParser::Impl::ChangeTextOCR(
-  const GUTF8String &value,
-  const int width,
-  const int height,
-  const GP<DjVuFile> &dfile)
-{
-  if (value.length() && value.downcase() != "false")
-  {
-    const GP<lt_XMLTags> tags=ocr_text_tags(value,dfile);
-    if (tags)
-      ChangeText(width,height,*dfile,*tags);
-  }
-}
-
-void 
-lt_XMLParser::Impl::ChangeMeta(
-  DjVuFile &dfile, const lt_XMLTags &tags )
+static void
+replace_metadata(DjVuFile &dfile, const lt_XMLTags &tags)
 {
   dfile.resume_decode(true);
   GP<ByteStream> gbs(ByteStream::create());
@@ -935,6 +861,7 @@ lt_XMLParser::Impl::ChangeMeta(
 static void
 replace_hidden_text(DjVuFile &dfile, const lt_XMLTags &tags, int width, int height)
 {
+  dfile.resume_decode(true);
   GP<DjVuText> text = DjVuText::create();
   GP<DjVuTXT> txt = text->txt = DjVuTXT::create();
 
@@ -972,47 +899,72 @@ replace_hidden_text(DjVuFile &dfile, const lt_XMLTags &tags, int width, int heig
   }
 }
 
-void
-lt_XMLParser::Impl::ChangeText(
-  const int width, const int height,
-  DjVuFile &dfile, const lt_XMLTags &tags )
+// METADATA and HIDDENTEXT use the first matching child, even if the
+// input contains several. Missing children leave existing layers intact.
+static GP<lt_XMLTags>
+first_child(const lt_XMLTags &object, const char *name)
 {
-  dfile.resume_decode(true);
-  replace_hidden_text(dfile,tags,width,height);
+  GPosition entry=object.contains(name);
+  if (!entry)
+    return 0;
+  const GPList<lt_XMLTags> &children=object[entry];
+  GPosition first=children;
+  return children[first];
 }
 
-void
-lt_XMLParser::Impl::parse_text(
-  const int width,
-  const int height,
-  const lt_XMLTags &GObject,
-  DjVuFile &dfile )
+static void
+apply_object(const lt_XMLTags &object, const ObjectParams &params,
+             GMap<GUTF8String,GP<lt_XMLTags> > &maps, const GP<DjVuFile> &file)
 {
-  GPosition textPos = GObject.contains(hiddentexttag);
-  if(textPos)
+  if (params.dpi.is_int() || params.gamma.is_float())
   {
-    // loop through the hidden text - there should only be one 
-    // if there are more ??only the last one will be saved??
-    GPList<lt_XMLTags> textTags = GObject[textPos];
-    GPosition pos = textTags;
-    ChangeText(width,height,dfile,*textTags[pos]);
+    int pos=0;
+    update_info(*file,params.dpi.toInt(),params.gamma.toDouble(pos,pos));
+  }
+  const int width=params.width, height=params.height;
+  if (GP<lt_XMLTags> map=lookup_map(object,maps))
+    merge_annotation_map(*file,*map,width,height);
+  if (GP<lt_XMLTags> meta=first_child(object,metadatatag))
+    replace_metadata(*file,*meta);
+  if (GP<lt_XMLTags> text=first_child(object,hiddentexttag))
+    replace_hidden_text(*file,*text,width,height);
+  // A successful OCR callback replaces any explicit hidden text.
+  if (GP<lt_XMLTags> text=ocr_text_tags(params.do_ocr,file))
+    replace_hidden_text(*file,*text,width,height);
+}
+
+static void
+import_objects(XMLImportSession &session, const lt_XMLTags &tags, const GURL *url)
+{
+  const GPList<lt_XMLTags> bodies(tags.get_Tags(bodytag));
+  GPosition pos=bodies;
+  if (!pos || pos != bodies.lastpos())
+    G_THROW(ERR_MSG("XMLAnno.extra_body"));
+  const GP<lt_XMLTags> body(bodies[pos]);
+  if (!body)
+    G_THROW(ERR_MSG("XMLAnno.no_body"));
+
+  GMap<GUTF8String,GP<lt_XMLTags> > maps;
+  lt_XMLTags::get_Maps(maptag,"name",bodies,maps);
+  const GPList<lt_XMLTags> objects(body->get_Tags(objecttag));
+  lt_XMLTags::get_Maps(maptag,"name",objects,maps);
+
+  for (GPosition p=objects; p; ++p)
+  {
+    const lt_XMLTags &object=*objects[p];
+    ObjectParams params;
+    if (read_object_params(object,session.codebase,url,params))
+    {
+      const GP<DjVuFile> file=get_file(session,params.url,params.page);
+      apply_object(object,params,maps,file);
+    }
   }
 }
 
 void
-lt_XMLParser::Impl::parse_meta(
-  const lt_XMLTags &GObject,
-  DjVuFile &dfile )
+lt_XMLParser::Impl::parse(const lt_XMLTags &tags, GURL *pdjvufile)
 {
-  GPosition metaPos = GObject.contains(metadatatag);
-  if(metaPos)
-  {
-    // loop through the hidden text - there should only be one 
-    // if there are more ??only the last one will be saved??
-    GPList<lt_XMLTags> metaTags = GObject[metaPos];
-    GPosition pos = metaTags;
-    ChangeMeta(dfile,*metaTags[pos]);
-  }
+  import_objects(session,tags,pdjvufile);
 }
 
 static GP<ByteStream>

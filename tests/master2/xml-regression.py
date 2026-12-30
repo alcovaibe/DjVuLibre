@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Check DjVu XML round trips in temporary copies. Run with PREFIX SOURCE."""
+"""Check DjVu XML round trips. Use PREFIX SOURCE --build BUILD for the C++ test."""
 import argparse
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -38,6 +39,37 @@ class XMLRoundTrip(unittest.TestCase):
     def set_text(self, name, script):
         (self.work / "ocr.sed").write_text(script, encoding="utf-8")
         self.tool("djvused", "-s", "-f", "ocr.sed", name)
+
+    def test_parser_session(self):
+        """One parser can discard edits and then update two documents before saving."""
+        if build is None:
+            self.skipTest("Pass --build with the build directory containing config.h")
+        self.assertTrue((build / "config.h").is_file(), "Missing build config.h")
+        lib = prefix / "lib"
+        if (lib / "libdjvulibre.so").is_file():
+            link = [f"-L{lib}", "-ldjvulibre"]
+        else:
+            self.assertTrue((lib / "libdjvulibre.a").is_file(), "Missing installed library")
+            flags = subprocess.check_output(["pkg-config", "--static", "--libs",
+                                             lib / "pkgconfig/ddjvuapi.pc"], text=True)
+            link = shlex.split(flags)
+        client = self.work / "xml-session"
+        compiler = shlex.split(os.environ.get("CXX", "c++"))
+        subprocess.run([*compiler, "-std=c++98", "-Wall", "-pthread", "-DHAVE_CONFIG_H",
+                        f"-I{build}", f"-I{source / 'libdjvu'}", source / "tests/master2/xml-session.cpp",
+                        *link, "-o", client], cwd=self.work, env=self.env, check=True, timeout=90)
+        self.blank("blank.djvu")
+        original = (self.work / "blank.djvu").read_bytes()
+        replace, retain, discard = [self.work / f"{name}.djvu" for name in ("replace", "retain", "discard")]
+        for path in (replace, retain, discard):
+            path.write_bytes(original)
+        subprocess.run([client, replace, retain, discard], cwd=self.work, env=self.env,
+                       check=True, timeout=45)
+        self.assertEqual(discard.read_bytes(), original)
+        for path, expected in ((replace, b"recognized"), (retain, b"first")):
+            self.assertEqual(self.tool("djvutxt", path).strip(), expected)
+            titles = self.export(path).findall(".//METADATA/TITLE")
+            self.assertEqual([title.text for title in titles], ["one"])
 
     def test_map_references_and_preservation(self):
         """#4. Restore the exported layers and preserve the omitted ones."""
@@ -189,6 +221,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path)
     parser.add_argument("source", type=Path)
+    parser.add_argument("--build", type=Path, help="directory with the matching config.h")
     args = parser.parse_args()
     prefix, source = args.prefix.resolve(), args.source.resolve()
+    build = args.build.resolve() if args.build else None
+    if build is None and (source / "config.h").is_file():
+        build = source
     unittest.main(argv=[__file__], verbosity=2)
