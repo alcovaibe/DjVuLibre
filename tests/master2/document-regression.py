@@ -24,7 +24,7 @@ def test(prefix, source, work):
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(lib), env.get("LD_LIBRARY_PATH"))))
 
     def run(tool, *args, language="en", reject=False):
-        program = work / tool if tool == "save-pages" else prefix / "bin" / tool
+        program = work / tool if tool in ("save-pages", "save-job") else prefix / "bin" / tool
         result = subprocess.run([program, *args], cwd=work, env=dict(env, LANGUAGE=language),
                                 capture_output=True, timeout=40)
         expected = 1 if reject else 0
@@ -43,17 +43,18 @@ def test(prefix, source, work):
         return run("djvused", "-u", "-e", "print-outline", path).decode("utf-8").strip()
 
     check((prefix / "include/libdjvu/ddjvuapi.h").is_file(), "Missing installed ddjvuapi.h")
-    subprocess.run(["cc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-pthread",
-                    f"-I{prefix / 'include'}", "-c", source / "tests/master2/save-pages.c",
-                    "-o", "save-pages.o"], cwd=work, check=True)
-    if (lib / "libdjvulibre.so").is_file():
-        link = ["cc", "save-pages.o", f"-L{lib}", "-ldjvulibre"]
-    else:
-        check((lib / "libdjvulibre.a").is_file(), "Missing installed library")
-        flags = subprocess.check_output(["pkg-config", "--static", "--libs",
-                                         lib / "pkgconfig/ddjvuapi.pc"], text=True)
-        link = ["c++", "save-pages.o", *shlex.split(flags)]
-    subprocess.run([*link, "-o", "save-pages"], cwd=work, check=True)
+    for name in ("save-pages", "save-job"):
+        subprocess.run(["cc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-pthread",
+                        f"-I{prefix / 'include'}", "-c", source / "tests/master2" / (name + ".c"),
+                        "-o", name + ".o"], cwd=work, check=True)
+        if (lib / "libdjvulibre.so").is_file():
+            link = ["cc", name + ".o", f"-L{lib}", "-ldjvulibre"]
+        else:
+            check((lib / "libdjvulibre.a").is_file(), "Missing installed library")
+            flags = subprocess.check_output(["pkg-config", "--static", "--libs",
+                                             lib / "pkgconfig/ddjvuapi.pc"], text=True)
+            link = ["c++", name + ".o", *shlex.split(flags)]
+        subprocess.run([*link, "-o", name], cwd=work, check=True)
     check((config / "languages.xml").is_file(), "Missing languages.xml")
     for lang in ("en", "cs", "de", "fr", "ja", "zh"):
         check((config / lang / "messages.xml").is_file(), f"Missing {lang} messages")
@@ -121,6 +122,20 @@ def test(prefix, source, work):
     check(run("djvutxt", selection) == run("djvutxt", subset), "Selection OCR mismatch")
     for page in (1, 2, 3):
         check(render(selection, page, "-1") == render(subset, page, "-1"), "Pixel mismatch")
+    target = work / "expanded"
+    target.mkdir()
+    target_index = target / "index.djvu"
+    run("save-job", copy, f"-indirect={target_index}")
+    complete = work / "complete.djvu"
+    check(run("djvused", "-e", "n", complete).strip() == b"48", "Incomplete whole document")
+    check(outline(complete) == outline(copy), "Whole-document outline changed")
+    check(run("djvutxt", complete) == run("djvutxt", copy), "Whole-document OCR changed")
+    check(outline(target_index) == outline(selection), "Indirect output outline changed")
+    check(run("djvutxt", target_index) == run("djvutxt", selection), "Indirect output OCR changed")
+    for page in (1, 2, 3):
+        check(render(target_index, page, "-1") == render(selection, page, "-1"),
+              f"Indirect output pixels changed on page {page}")
+    print("PASS whole and indirect save jobs on one document")
     saved = selection.read_bytes()
     for path in (selection, copy):
         run("djvm", "-s", copy, path, "1", reject=True)

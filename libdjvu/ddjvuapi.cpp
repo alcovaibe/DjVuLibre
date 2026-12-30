@@ -3176,16 +3176,31 @@ ddjvu_document_print(ddjvu_document_t *document, FILE *output,
 // ----------------------------------------
 // Saving
 
+namespace {
+// The request is set up before the worker starts. Only the worker changes
+// the component table, indexed in directory order (including non-page files).
+struct SaveRequest
+{
+  GP<ByteStream> output;
+  GURL directory;
+  GUTF8String filename;
+  GUTF8String pages;
+  bool bookmarks;
+};
+
+struct SaveComponents
+{
+  enum State { skipped, wanted, requested, available };
+  GTArray<char> state;
+  GArray<GUTF8String> ids;
+  GPArray<DjVuFile> files;
+};
+}
+
 struct DJVUNS ddjvu_savejob_s : public ddjvu_runnablejob_s
 {
-  GP<ByteStream> obs;
-  GURL           odir;  
-  GUTF8String    oname;
-  GUTF8String    pages;
-  bool           bookmarks;
-  GTArray<char>       comp_flags;
-  GArray<GUTF8String> comp_ids;
-  GPArray<DjVuFile>   comp_files;
+  SaveRequest request;
+  SaveComponents components;
   GMonitor monitor;
   // thread routine
   virtual ddjvu_status_t run();
@@ -3284,14 +3299,14 @@ ddjvu_savejob_s::parse_pagespec(const char *s, int npages, bool *flags)
   return true;
 }
 
-void 
-ddjvu_savejob_s::mark_included_files(DjVuFile *file)
+static void
+include_dependencies(DjVuFile *file, SaveComponents &components)
 {
   GP<DataPool> pool = file->get_init_data_pool();
   GP<ByteStream> str(pool->get_stream());
   GP<IFFByteStream> iff(IFFByteStream::create(str));
   GUTF8String chkid;
-  if (!iff->get_chunk(chkid)) 
+  if (!iff->get_chunk(chkid))
     return;
   while (iff->get_chunk(chkid))
     {
@@ -3303,14 +3318,21 @@ ddjvu_savejob_s::mark_included_files(DjVuFile *file)
           int length;
           while((length=incl->read(buffer, 1024)))
             fileid += GUTF8String(buffer, length);
-          for (int i=0; i<comp_ids.size(); i++)
-            if (fileid == comp_ids[i] && !comp_flags[i])
-              comp_flags[i] = 1;
+          for (int i=0; i<components.ids.size(); i++)
+            if (fileid == components.ids[i] &&
+                components.state[i] == SaveComponents::skipped)
+              components.state[i] = SaveComponents::wanted;
         }
       iff->close_chunk();
     }
   iff->close_chunk();
   pool->clear_stream();
+}
+
+void
+ddjvu_savejob_s::mark_included_files(DjVuFile *file)
+{
+  include_dependencies(file, components);
 }
 
 // Copy in preorder. Retain a parent as a heading only when a child
@@ -3377,19 +3399,30 @@ subset_outline(DjVuDocument *doc, const bool *selected, int pages)
   return result;
 }
 
-ddjvu_status_t 
-ddjvu_savejob_s::run()
+namespace {
+// Page numbers and component indexes are different in documents with
+// shared dictionaries. Keep the page selection alive for outline remapping.
+// The job retains mydoc throughout run(), so the document here is borrowed.
+struct SavePlan
 {
-  DjVuDocument *doc = mydoc->doc;
-  doc->wait_for_complete_init();
+  DjVuDocument *doc;
+  GTArray<bool> selected;
+};
+}
 
-  // Determine which pages to save
-  int npages = doc->get_pages_num();
-  GTArray<bool> page_flags(0, npages-1);
+static void
+select_save_pages(ddjvu_savejob_s &job, SavePlan &plan)
+{
+  DjVuDocument *doc = job.mydoc->doc;
+  doc->wait_for_complete_init();
+  plan.doc = doc;
+  const int npages = doc->get_pages_num();
+  plan.selected.resize(npages-1);
+  const GUTF8String &pages = job.request.pages;
   if (!pages)
     {
       for (int pageno=0; pageno<npages; pageno++)
-        page_flags[pageno] = true;
+        plan.selected[pageno] = true;
     }
   else
     {
@@ -3397,130 +3430,168 @@ ddjvu_savejob_s::run()
       while (*s && *s!='=')
         s += 1;
       for (int pageno=0; pageno<npages; pageno++)
-        page_flags[pageno] = false;
-      if ((*s != '=') || !parse_pagespec(s+1, npages, (bool*)page_flags))
+        plan.selected[pageno] = false;
+      if ((*s != '=') || !job.parse_pagespec(s+1, npages, (bool*)plan.selected))
         complain(pages,"Illegal page specification");
       if (doc->get_doc_type()==DjVuDocument::OLD_BUNDLED ||
           doc->get_doc_type()==DjVuDocument::OLD_INDEXED )
         complain(pages,"Saving subsets of obsolete formats is not supported");
     }
-  
-  // Determine which component files to save
+}
+
+static void
+select_save_components(const SavePlan &plan, SaveComponents &components)
+{
+  DjVuDocument *doc = plan.doc;
   int ncomps;
   if (doc->get_doc_type()==DjVuDocument::BUNDLED ||
       doc->get_doc_type()==DjVuDocument::INDIRECT)
     {
       GP<DjVmDir> dir = doc->get_djvm_dir();
       ncomps = dir->get_files_num();
-      comp_ids.resize(ncomps - 1);
-      comp_flags.resize(ncomps - 1);
-      comp_files.resize(ncomps - 1);
+      components.ids.resize(ncomps - 1);
+      components.state.resize(ncomps - 1);
+      components.files.resize(ncomps - 1);
       int pageno = 0;
       GPList<DjVmDir::File> flist = dir->get_files_list();
       GPosition pos=flist;
       for (int comp=0; comp<ncomps; ++pos, ++comp)
         {
           DjVmDir::File *file = flist[pos];
-          comp_ids[comp] = file->get_load_name();
-          comp_flags[comp] = 0;
-          if (file->is_page() && page_flags[pageno++])
-            comp_flags[comp] = 1;
+          components.ids[comp] = file->get_load_name();
+          components.state[comp] = SaveComponents::skipped;
+          if (file->is_page() && plan.selected[pageno++])
+            components.state[comp] = SaveComponents::wanted;
         }
     }
   else
     {
-      ncomps = npages;
-      comp_flags.resize(ncomps - 1);
-      comp_files.resize(ncomps - 1);
+      ncomps = plan.selected.size();
+      components.state.resize(ncomps - 1);
+      components.files.resize(ncomps - 1);
       for (int comp=0; comp<ncomps; ++comp)
-        comp_flags[comp] = page_flags[comp];
+        components.state[comp] = plan.selected[comp] ?
+          SaveComponents::wanted : SaveComponents::skipped;
     }
-  
-  // Download
-  get_portcaster()->add_route(doc, this);
-  while (!mystop)
+}
+
+// Count newly completed requests on the next pass. Scanning INCL chunks
+// can grow the set of wanted components, even earlier in directory order.
+static bool
+request_save_components(ddjvu_savejob_s &job, DjVuDocument *doc)
+{
+  SaveComponents &components = job.components;
+  const int count = components.state.size();
+  int loaded = 0;
+  int asked = 0;
+  for (int i=0; i<count; ++i)
     {
-      int comp;
-      int wanted = 0;
-      int loaded = 0;
-      int asked = 0;
-      for (comp=0; comp<ncomps; comp++)
+      if (components.state[i] == SaveComponents::available)
+        ++loaded;
+      else if (components.state[i] == SaveComponents::requested)
         {
-          int flags = comp_flags[comp];
-          if (flags > 2)
-            loaded += 1;
-          else if (flags < 2)
-            continue;
-          else if (!comp_files[comp]->is_data_present())
-            asked += 1;
-          else 
+          if (!components.files[i]->is_data_present())
+            ++asked;
+          else
             {
-              comp_flags[comp] += 1;
-              mark_included_files(comp_files[comp]);
-            } 
+              components.state[i] = SaveComponents::available;
+              job.mark_included_files(components.files[i]);
+            }
         }
-      for (comp=0; comp<ncomps; comp++)
-        if (comp_flags[comp] > 0)
-          wanted += 1;
-      progress(loaded * 100 / wanted);
-      if (wanted == loaded)
-        break;
-      for (comp=0; comp<ncomps && asked < 2; comp++)
-        if (comp_flags[comp] == 1)
+    }
+  int wanted = 0;
+  for (int i=0; i<count; ++i)
+    if (components.state[i] != SaveComponents::skipped)
+      ++wanted;
+  job.progress(loaded * 100 / wanted);
+  if (wanted == loaded)
+    return true;
+
+  // Allow at most two outstanding downloads.
+  for (int i=0; i<count && asked<2; ++i)
+    if (components.state[i] == SaveComponents::wanted)
+      {
+        if (components.ids.size() > 0)
+          components.files[i] = doc->get_djvu_file(components.ids[i]);
+        else
+          components.files[i] = doc->get_djvu_file(i);
+        components.state[i] = SaveComponents::requested;
+        if (!components.files[i]->is_data_present())
+          ++asked;
+      }
+  return false;
+}
+
+static void
+download_save_components(ddjvu_savejob_s &job, const SavePlan &plan)
+{
+  job.get_portcaster()->add_route(plan.doc, &job);
+  SaveComponents &components = job.components;
+  while (!job.mystop && !request_save_components(job, plan.doc))
+    {
+      // Recheck under the same monitor used by notify_file_flags_changed.
+      GMonitorLock lock(&job.monitor);
+      for (int i=0; i<components.state.size(); ++i)
+        if (components.state[i] == SaveComponents::requested &&
+            !components.files[i]->is_data_present())
           {
-            if (comp_ids.size() > 0)
-              comp_files[comp] = doc->get_djvu_file(comp_ids[comp]);
-            else
-              comp_files[comp] = doc->get_djvu_file(comp);
-            comp_flags[comp] += 1;
-            if (!comp_files[comp]->is_data_present())
-              asked += 1;
+            job.monitor.wait();
+            break;
           }
-      GMonitorLock lock(&monitor);
-      for (comp=0; comp<ncomps; comp++)
-        if (comp_flags[comp] == 2)
-          if (! comp_files[comp]->is_data_present())
-            {
-              monitor.wait();
-              break;
-            }
     }
-  if (mystop)
+  if (job.mystop)
     G_THROW(DataPool::Stop);
-  // Saving!
-  GP<DjVmDoc> djvm;
-  if (! pages)
+}
+
+static GP<DjVmDoc>
+assemble_save_subset(DjVuDocument *doc, SaveComponents &components)
+{
+  GP<DjVmDoc> djvm = DjVmDoc::create();
+  GP<DjVmDir> dir = doc->get_djvm_dir();
+  GPList<DjVmDir::File> flist = dir->get_files_list();
+  GPosition pos=flist;
+  int pageno = 0;
+  for (int comp=0; comp<components.state.size(); ++pos, ++comp)
     {
-      djvm = doc->get_djvm_doc();
-    }
-  else
-    {
-      djvm = DjVmDoc::create();
-      GP<DjVmDir> dir = doc->get_djvm_dir();
-      GPList<DjVmDir::File> flist = dir->get_files_list();
-      GPosition pos=flist;
-      int pageno = 0;
-      for (int comp=0; comp<ncomps; ++pos, ++comp)
+      if (flist[pos]->is_page())
+        pageno += 1;
+      if (components.state[comp] != SaveComponents::skipped)
         {
-          if (flist[pos]->is_page())
-            pageno += 1;
-          if (comp_flags[comp])
-            {
-              GP<DjVmDir::File> f = new DjVmDir::File(*flist[pos]);
-              if (f->is_page() && f->get_save_name()==f->get_title())
-                f->set_title(GUTF8String(pageno));
-              GP<DjVuFile> file = comp_files[comp];
-              GP<DataPool> data = file->get_init_data_pool();
-              djvm->insert_file(f, data);
-            }
+          GP<DjVmDir::File> f = new DjVmDir::File(*flist[pos]);
+          if (f->is_page() && f->get_save_name()==f->get_title())
+            f->set_title(GUTF8String(pageno));
+          GP<DjVuFile> file = components.files[comp];
+          GP<DataPool> data = file->get_init_data_pool();
+          djvm->insert_file(f, data);
         }
     }
-  if (pages.length() && bookmarks)
-    djvm->set_djvm_nav(subset_outline(doc, (bool*)page_flags, npages));
-  if (obs)
-    djvm->write(obs);
-  else if (odir.is_valid() && oname.length() > 0)
-    djvm->expand(odir, oname);
+  return djvm;
+}
+
+static void
+write_save_document(SavePlan &plan, SaveComponents &components, SaveRequest &request)
+{
+  GP<DjVmDoc> djvm;
+  if (!request.pages)
+    djvm = plan.doc->get_djvm_doc();
+  else
+    djvm = assemble_save_subset(plan.doc, components);
+  if (request.pages.length() && request.bookmarks)
+    djvm->set_djvm_nav(subset_outline(plan.doc, (bool*)plan.selected, plan.selected.size()));
+  if (request.output)
+    djvm->write(request.output);
+  else if (request.directory.is_valid() && request.filename.length() > 0)
+    djvm->expand(request.directory, request.filename);
+}
+
+ddjvu_status_t
+ddjvu_savejob_s::run()
+{
+  SavePlan plan;
+  select_save_pages(*this, plan);
+  select_save_components(plan, components);
+  download_save_components(*this, plan);
+  write_save_document(plan, components, request);
   return DDJVU_JOB_OK;
 }
 
@@ -3533,7 +3604,7 @@ ddjvu_document_save(ddjvu_document_t *document, FILE *output,
   G_TRY
     {
       job = new ddjvu_savejob_s;
-      job->bookmarks = false;
+      job->request.bookmarks = false;
       ref(job);
       job->myctx = document->myctx;
       job->mydoc = document;
@@ -3550,17 +3621,17 @@ ddjvu_document_save(ddjvu_document_t *document, FILE *output,
           if (!strncmp(s1, "page=", 5) ||
               !strncmp(s1, "pages=", 6) )
             {
-              if (job->pages.length())
+              if (job->request.pages.length())
                 complain(uarg,"multiple page specifications");
-              job->pages = uarg;
+              job->request.pages = uarg;
             }
           else if (!strcmp(s1, "bookmarks"))
-            job->bookmarks = true;
+            job->request.bookmarks = true;
           else if (!strncmp(s1, "indirect=", 9))
             {
               GURL oname = GURL::Filename::UTF8(s1 + 9);
-              job->odir = oname.base();
-              job->oname = oname.fname();
+              job->request.directory = oname.base();
+              job->request.filename = oname.fname();
               indirect = true;
             }
           else
@@ -3573,9 +3644,9 @@ ddjvu_document_save(ddjvu_document_t *document, FILE *output,
         }
       // go
       if (!indirect)
-        job->obs = ByteStream::create(output, "wb", false);
+        job->request.output = ByteStream::create(output, "wb", false);
       else 
-        job->obs = 0;
+        job->request.output = 0;
       job->start();
     }
   G_CATCH(ex)
