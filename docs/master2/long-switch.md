@@ -31,3 +31,15 @@ c++ -std=c++11 -DHAVE_CONFIG_H -I"$BUILD" -Ilibdjvu tests/master2/switch-unicode
   -L"$PREFIX/lib" -ldjvulibre -pthread -o "$BUILD/switch-unicode"
 LD_LIBRARY_PATH="$PREFIX/lib:${LD_LIBRARY_PATH:-}" "$BUILD/switch-unicode"
 ```
+
+## Separate MMR vertical offsets from reference run updates
+
+[MMRDecoder.cpp, line 596](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/libdjvu/MMRDecoder.cpp#L596)
+grouped seven vertical modes in a 41-line branch. `vertical_offset`
+maps them to signed displacements. Only a negative value backs up one
+reference run. Zero and positive values advance by one. The pixel test
+uses a moving bar, mixed transitions, multiple strips and both polarities.
+
+```sh
+python3 tests/master2/switch-mmr.py "$PREFIX"
+```

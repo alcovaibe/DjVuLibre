@@ -565,6 +565,22 @@ MMRDecoder::create( GP<ByteStream> gbs, const int width,
   return retval;
 }
 
+// Signed position of the new transition relative to the reference line.
+static inline int
+vertical_offset(int mode)
+{
+  switch (mode)
+    {
+    case VL3: return -3;
+    case VL2: return -2;
+    case VL1: return -1;
+    case VR1: return 1;
+    case VR2: return 2;
+    case VR3: return 3;
+    default:  return 0; // V0
+    }
+}
+
 const unsigned short *
 MMRDecoder::scanruns(const unsigned short **endptr)
 {
@@ -627,38 +643,12 @@ MMRDecoder::scanruns(const unsigned short **endptr)
         case VL2:
         case VL1:
         {
-          int inc=b1;
-          switch ( c )
-          {
-          case V0:
-            inc = b1;
-            b1 += *pr++;
-            break;
-          case VR3:
-            inc = b1+3;
-            b1 += *pr++;
-            break;
-          case VR2:
-            inc = b1+2;
-            b1 += *pr++;
-            break;
-          case VR1:
-            inc = b1+1;
-            b1 += *pr++;
-            break;
-          case VL3:
-            inc = b1-3;
+          const int offset = vertical_offset(c);
+          const int inc = b1 + offset;
+          if (offset < 0)
             b1 -= *--pr;
-            break;
-          case VL2:
-            inc = b1-2;
-            b1 -= *--pr;
-            break;
-          case VL1:
-            inc = b1-1;
-            b1 -= *--pr;
-            break;
-          }
+          else
+            b1 += *pr++;
           *xr = inc+rle-a0;
           xr++;
           a0 = inc;
