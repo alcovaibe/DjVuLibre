@@ -35,6 +35,8 @@ EXTRA_DIST += AGENTS.md .gitignore .github/README.md \
  tests/master2/palette-regression.py tests/master2/xml-regression.py \
  tests/master2/header-matrix.py tests/master2/read.c tests/master2/smoke.sh
 
+EXTRA_DIST += docs/master2/p2.md
+
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)

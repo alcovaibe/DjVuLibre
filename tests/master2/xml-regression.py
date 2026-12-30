@@ -101,6 +101,24 @@ class XMLRoundTrip(unittest.TestCase):
         self.tool("djvuxmlparser", "page.xml")
         self.assertEqual(self.export("line.djvu").findtext(".//LINE").strip(), expected)
 
+    def test_hyphenated_words(self):
+        """#12. Compare complete leaf words in consecutive lines before and after import."""
+        self.blank("words.djvu")
+        words = ["-leading", "a-b-c", "A--B", "x-", "a-&-b", "Север-Юг", "一-二", "5-6"]
+        lines = [f'(line 0 {2*i} 15 {2*i+1} (word 0 {2*i} 15 {2*i+1} "{word}"))'
+                 for i, word in enumerate(words)]
+        self.set_text("words.djvu", "select 1\nset-txt\n(page 0 0 16 16 "
+                      + " ".join(lines) + ")\n.\n")
+        original = self.export("words.djvu", "--with-text")
+        expected = [(node.text, node.get("coords")) for node in original.iter("WORD")]
+        self.assertEqual([text for text, _ in expected], words)
+        self.tool("djvused", "-s", "-e", "remove-txt", "words.djvu")
+        self.assertFalse(self.tool("djvutxt", "words.djvu").strip())
+        self.tool("djvuxmlparser", "page.xml")
+        restored = self.export("words.djvu")
+        self.assertEqual([(node.text, node.get("coords")) for node in restored.iter("WORD")],
+                         expected)
+
     def test_word_and_page_identity(self):
         """#12 and #25. Match hyphenated words to page IDs independently of map names."""
         pages = ["web1990gard_p173.djvu", "web1990gard_p174.djvu"]

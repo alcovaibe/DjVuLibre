@@ -30,12 +30,17 @@ For a new downstream problem, search [fork issues](https://github.com/alcovaibe/
 | guarded | Downstream resource limit tested on valid samples. Upstream status and release review remain independent |
 | upstream-change | An upstream change exists. Downstream verification is pending |
 | verified | A fix was tested on the commit recorded in the last column |
+| tested | Downstream implementation or regression case exercised within the scope of the linked work log |
+| documented | Reference material checked against the archive inventory |
+| cross-tested | Built and linked for the target architecture. Target OS execution is pending |
 | wine-tested | The downstream Windows scenario ran under Wine. Native Windows acceptance is still pending |
 
 P0 marks a release decision that needs resolution. P1 covers correctness, integration and packaging. P2 covers follow-up compatibility work. P3 covers longer-term requests. Priorities are local to this fork. A blank priority leaves a record outside the active queue.
 
 The [P1 work log](p1.md) records the current Windows integration tests
 and links to the regression checks for the four earlier changes.
+
+See the [P2 work log](p2.md) for reproduction steps and platform coverage.
 
 ## Stage 1. Build and packaging checks
 
