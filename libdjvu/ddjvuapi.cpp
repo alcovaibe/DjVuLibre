@@ -919,45 +919,46 @@ ddjvu_document_s::request_data(const DjVuPort *p, const GURL &url)
 }
 
 
+// Both DIRM and DIR0 describe byte ranges within stream zero. Avoid
+// callbacks for components that have already arrived.
+template<class Directory, class Lookup>
+static void
+watch_components(DataPool &pool, ddjvu_document_t *document,
+                 const GP<Directory> &dir, Lookup lookup)
+{
+  if (dir)
+    for (int i=0; i<dir->get_files_num(); ++i)
+      {
+        const auto file=lookup(*dir, i);
+        if (!pool.has_data(file->offset, file->size))
+          pool.add_trigger(file->offset, file->size, ddjvu_document_s::callback, document);
+      }
+}
+
 bool
 ddjvu_document_s::want_pageinfo()
 {
-  if (doc && docinfoflag && !pageinfoflag)
+  if (!doc || !docinfoflag || pageinfoflag)
+    return pageinfoflag;
+  pageinfoflag = true;
+  const int type = doc->get_doc_type();
+  if (type != DjVuDocument::BUNDLED && type != DjVuDocument::OLD_BUNDLED)
+    return pageinfoflag;
+
+  GP<DataPool> pool;
+  {
+    GMonitorLock lock(&monitor);
+    if (streams.contains(0))
+      pool = streams[0];
+  }
+  if (pool)
     {
-      pageinfoflag = true;
-      int doctype = doc->get_doc_type();
-      if (doctype == DjVuDocument::BUNDLED ||
-          doctype == DjVuDocument::OLD_BUNDLED )
-        {
-          GP<DataPool> pool;
-          {
-            GMonitorLock lock(&monitor);
-            if (streams.contains(0))
-              pool = streams[0];
-          }
-          if (pool && doctype == DjVuDocument::BUNDLED)
-            {
-              GP<DjVmDir> dir = doc->get_djvm_dir();
-              if (dir)
-                for (int i=0; i<dir->get_files_num(); i++)
-                  {
-                    GP<DjVmDir::File> f = dir->pos_to_file(i);
-                    if (! pool->has_data(f->offset, f->size))
-                      pool->add_trigger(f->offset, f->size, callback, (void*)this );
-                  }
-            }
-          else if (pool && doctype == DjVuDocument::OLD_BUNDLED)
-            {
-              GP<DjVmDir0> dir = doc->get_djvm_dir0();
-              if (dir)
-                for (int i=0; i<dir->get_files_num(); i++)
-                  {
-                    GP<DjVmDir0::FileRec> f = dir->get_file(i);
-                    if (! pool->has_data(f->offset, f->size))
-                      pool->add_trigger(f->offset, f->size, callback, (void*)this );
-                  }
-            }
-        }
+      if (type == DjVuDocument::BUNDLED)
+        watch_components(*pool, this, doc->get_djvm_dir(),
+                         [](DjVmDir &dir, int i) { return dir.pos_to_file(i); });
+      else
+        watch_components(*pool, this, doc->get_djvm_dir0(),
+                         [](DjVmDir0 &dir, int i) { return dir.get_file(i); });
     }
   return pageinfoflag;
 }
@@ -1235,6 +1236,27 @@ ddjvu_document_get_fileinfo(ddjvu_document_t *d, int f, ddjvu_fileinfo_t *i)
   return ddjvu_document_get_fileinfo_imp(d,f,i,sizeof(info17_s));
 }
 
+// Component names are borrowed from the document directory. Only pages
+// have a logical page number, even when other entries precede them.
+static void
+directory_file_info(DjVmDir &dir, int fileno, ddjvu_fileinfo_t &info)
+{
+  GP<DjVmDir::File> file = dir.pos_to_file(fileno, &info.pageno);
+  if (!file)
+    G_THROW("Illegal file number");
+  if (file->is_page())
+    info.type = 'P';
+  else
+    {
+      info.pageno = -1;
+      info.type = file->is_thumbnails() ? 'T' : file->is_shared_anno() ? 'S' : 'I';
+    }
+  info.size = file->size;
+  info.id = file->get_load_name();
+  info.name = file->get_save_name();
+  info.title = file->get_title();
+}
+
 ddjvu_status_t
 ddjvu_document_get_fileinfo_imp(ddjvu_document_t *document, int fileno, 
                                 ddjvu_fileinfo_t *info, 
@@ -1255,23 +1277,7 @@ ddjvu_document_get_fileinfo_imp(ddjvu_document_t *document, int fileno,
       if ( type == DjVuDocument::BUNDLED ||
            type == DjVuDocument::INDIRECT )
         {
-          GP<DjVmDir> dir = doc->get_djvm_dir();
-          GP<DjVmDir::File> file = dir->pos_to_file(fileno, &myinfo.pageno);
-          if (! file)
-            G_THROW("Illegal file number");
-          myinfo.type = 'I';
-          if (file->is_page())
-            myinfo.type = 'P';
-          else
-            myinfo.pageno = -1;
-          if (file->is_thumbnails())
-            myinfo.type = 'T';
-          if (file->is_shared_anno())
-            myinfo.type = 'S';
-          myinfo.size = file->size;
-          myinfo.id = file->get_load_name();
-          myinfo.name = file->get_save_name();
-          myinfo.title = file->get_title();
+          directory_file_info(*doc->get_djvm_dir(), fileno, myinfo);
           memcpy(info, &myinfo, infosz);
           return DDJVU_JOB_OK;
         }
@@ -3971,6 +3977,22 @@ anno_compat(const char *s)
 }
 
 
+// Compatibility reads return the leading backslash now and queue the
+// rest of the escape for subsequent reads. Preserve a literal backslash
+// before an unknown escape in the original annotation.
+static int
+anno_octal(anno_dat_s &data, int c, bool literal_backslash)
+{
+  char *digits = data.buf;
+  if (literal_backslash)
+    *digits++ = '\\';
+  *digits++ = '0' + ((c >> 6) & 7);
+  *digits++ = '0' + ((c >> 3) & 7);
+  *digits++ = '0' + (c & 7);
+  data.blen = digits - data.buf;
+  return '\\';
+}
+
 static int
 anno_fgetc(miniexp_io_t *io)
 {
@@ -4001,28 +4023,12 @@ anno_fgetc(miniexp_io_t *io)
           else if (c == '\\')
             anno_dat.state = '\\';
           else if (isascii(c) && !isprint(c))
-            {
-#if HAVE_SNPRINTF
-              snprintf(anno_dat.buf, sizeof(anno_dat.buf), "%03o", c);
-#else
-              sprintf(anno_dat.buf,"%03o", c);
-#endif
-              anno_dat.blen = strlen(anno_dat.buf);
-              c = '\\';
-            }
+            return anno_octal(anno_dat, c, false);
           break;
         case '\\':
           anno_dat.state = '\"';
           if (c != '\"')
-            {
-#if HAVE_SNPRINTF
-              snprintf(anno_dat.buf, sizeof(anno_dat.buf), "\\%03o", c);
-#else
-              sprintf(anno_dat.buf, "\\%03o", c);
-#endif
-              anno_dat.blen = strlen(anno_dat.buf);
-              c = '\\';
-            }
+            return anno_octal(anno_dat, c, true);
           break;
         }
     }

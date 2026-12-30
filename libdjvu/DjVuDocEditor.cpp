@@ -508,6 +508,25 @@ DjVuDocEditor::insert_file(const GURL &file_url, const GUTF8String &parent_id,
    return id;
 }
 
+// Index pages with an NDIR describe their children and must not be
+// inserted as ordinary pages. Reject other containers before scanning.
+static bool
+is_insertable_page(DataPool &pool, const GURL &url)
+{
+  GP<IFFByteStream> iff=IFFByteStream::create(pool.get_stream());
+  GUTF8String id;
+  iff->get_chunk(id);
+  if (id!="FORM:DJVI" && id!="FORM:DJVU" && id!="FORM:BM44" && id!="FORM:PM44")
+    G_THROW( ERR_MSG("DjVuDocEditor.not_1_page") "\t"+url.get_string());
+  while (iff->get_chunk(id))
+    {
+      if (id=="NDIR")
+        return false;
+      iff->close_chunk();
+    }
+  return true;
+}
+
       // First it will insert the 'file_url' at position 'file_pos'.
       //
       // Then it will process all the INCL chunks in the file and try to do
@@ -568,26 +587,8 @@ DjVuDocEditor::insert_file(const GURL &file_url, bool is_page,
                                          properties.can_compress);
   }
 
-  // Oh. It does exist... Check that it has IFF structure
-  {
-    const GP<IFFByteStream> giff(
-       IFFByteStream::create(file_pool->get_stream()));
-    IFFByteStream &iff=*giff;
-    GUTF8String chkid;
-    iff.get_chunk(chkid);
-    if (chkid!="FORM:DJVI" && chkid!="FORM:DJVU" &&
-        chkid!="FORM:BM44" && chkid!="FORM:PM44")
-      G_THROW( ERR_MSG("DjVuDocEditor.not_1_page") "\t"
-               + file_url.get_string());
-    // Wonderful. It's even a DjVu file. Scan for NDIR chunks.
-    // If NDIR chunk is found, ignore the file
-    while(iff.get_chunk(chkid))
-      {
-        if (chkid=="NDIR")
-          return false;
-        iff.close_chunk();
-      }
-  }
+  if (!is_insertable_page(*file_pool, file_url))
+    return false;
   return insert_file(file_pool,file_url,is_page,file_pos,name2id,source);
 }
 

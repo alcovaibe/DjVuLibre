@@ -418,6 +418,16 @@ read_legacy_directory(DocumentHeader &header, GP<DjVmDir0> &directory,
     G_THROW( ERR_MSG("DjVuDocument.no_page") );
 }
 
+// A legacy bundle resolves names under the bundle itself. A stand-alone
+// page uses the directory that contains it.
+static GP<DjVuNavDir>
+single_page_directory(const GURL &url, bool bundled, const GUTF8String &first_page)
+{
+  GP<DjVuNavDir> nav=DjVuNavDir::create(GURL::UTF8("directory", bundled ? url : url.base()));
+  nav->insert_page(-1, bundled ? first_page : url.fname());
+  return nav;
+}
+
 void
 DjVuDocument::init_thread(void)
 {
@@ -450,24 +460,10 @@ DjVuDocument::init_thread(void)
        if (ndir_file) legacy.navigation=ndir_file->decode_ndir();
        ndir_file=0;	// Otherwise ~DjVuDocument() will stop (=kill) it
        if (!legacy.navigation)
-         {
-           // Seems to be 1-page old-style document. Create dummy NDIR
-           if (properties.type==OLD_BUNDLED)
-             {
-               legacy.navigation=DjVuNavDir::create(GURL::UTF8("directory",init_url));
-               legacy.navigation->insert_page(-1, legacy.first_page_name);
-             } 
-           else
-             {
-               legacy.navigation=DjVuNavDir::create(GURL::UTF8("directory",init_url.base()));
-               legacy.navigation->insert_page(-1, init_url.fname());
-             }
-         } 
-       else
-         {
-           if (properties.type==SINGLE_PAGE)
-             properties.type=OLD_INDEXED;
-         }
+         legacy.navigation=single_page_directory(init_url, properties.type==OLD_BUNDLED,
+                                                 legacy.first_page_name);
+       else if (properties.type==SINGLE_PAGE)
+         properties.type=OLD_INDEXED;
        flags|=DOC_NDIR_KNOWN;
        pcaster->notify_doc_flags_changed(this, DOC_NDIR_KNOWN, 0);
        check_unnamed_files();
@@ -559,6 +555,22 @@ DjVuDocument::set_file_aliases(const DjVuFile * file)
    } else pcaster->add_alias(file, get_int_prefix()+file->get_url());
 }
 
+// The caller holds the pending list lock while connections are made.
+static void
+connect_pending_file(DjVuPortcaster &caster, DjVuDocument::UnnamedFile &pending,
+                     const GURL &url)
+{
+  if (pending.data_pool)
+    {
+      GP<DataPool> pool=caster.request_data(pending.file, url);
+      if (!pool)
+        G_THROW( ERR_MSG("DjVuDocument.fail_URL") "\t"+url.get_string());
+      pending.data_pool->connect(pool);
+    }
+  pending.file->set_name(url.fname());
+  pending.file->move(url.base());
+}
+
 void
 DjVuDocument::check_unnamed_files(void)
 {
@@ -641,22 +653,9 @@ DjVuDocument::check_unnamed_files(void)
      if (ufile && !new_url.is_empty())
        {
          DEBUG_MSG("Fixing file: '" << ufile->url << "'=>'" << new_url << "'\n");
-         // Now, once we know its real URL we can request a real DataPool and
-         // can connect the DataPool owned by DjVuFile to that real one
-         // Note, that now request_data() will not play fool because
-         // we have enough information
-         
          G_TRY
            {
-             if (ufile->data_pool)
-               {
-                 GP<DataPool> new_pool=pcaster->request_data(ufile->file, new_url);
-                 if(!new_pool)
-                   G_THROW( ERR_MSG("DjVuDocument.fail_URL") "\t"+new_url.get_string());
-                 ufile->data_pool->connect(new_pool);
-               }
-             ufile->file->set_name(new_url.fname());
-             ufile->file->move(new_url.base());
+             connect_pending_file(*pcaster, *ufile, new_url);
              set_file_aliases(ufile->file);
            }
          G_CATCH(exc)
@@ -1439,6 +1438,23 @@ check_indirect_component(const DjVmDir &directory, const GURL &url)
     G_THROW( ERR_MSG("DjVuDocument.URL_outside2") "\t"+url.get_string());
 }
 
+// A temporary URL belongs to an unresolved file. Keep its pool on the
+// pending record until the initialization thread can connect it.
+static GP<DataPool>
+pending_file_pool(GPList<DjVuDocument::UnnamedFile> &files, const GURL &url)
+{
+  for (GPosition pos=files; pos; ++pos)
+    {
+      GP<DjVuDocument::UnnamedFile> file=files[pos];
+      if (file->url==url)
+        {
+          file->data_pool=DataPool::create();
+          return file->data_pool;
+        }
+    }
+  return 0;
+}
+
 GP<DataPool>
 DjVuDocument::request_data(const DjVuPort * source, const GURL & url)
 {
@@ -1451,27 +1467,12 @@ DjVuDocument::request_data(const DjVuPort * source, const GURL & url)
    check();	// Don't put it before 'init_data_pool'
 
    {
-	 // See if there is a file in the "UnnamedFiles" list.
-	 // If it's there, then create an empty DataPool and store its
-	 // pointer in the list. The "init thread" will eventually
-	 // do smth with it.
       GCriticalSectionLock lock(&pending.files_lock);
-      for(GPosition pos=pending.files;pos;++pos)
-      {
-	 GP<UnnamedFile> f=pending.files[pos];
-	 if (f->url==url)
-	 {
-	    DEBUG_MSG("Found tmp unnamed DjVuFile. Return empty DataPool\n");
-	       // Remember the DataPool. We will connect it to the
-	       // actual data after the document structure becomes known
-	    f->data_pool=DataPool::create();
-	    return f->data_pool;
-	 }
-      }
+      GP<DataPool> pool=pending_file_pool(pending.files, url);
+      if (pool)
+        return pool;
    }
 
-      // Well, the url is not in the "UnnamedFiles" list, but it doesn't
-      // mean, that it's not "artificial". Stay alert!
    GP<DataPool> data_pool;
    if (flags & DOC_TYPE_KNOWN)
       switch(properties.type)

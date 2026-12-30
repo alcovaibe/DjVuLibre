@@ -682,11 +682,13 @@ DjVmDir::insert_file(const GP<File> & file, int pos_num)
             G_THROW( ERR_MSG("DjVmDir.multi_save2") );
    }
    
-      // Add the file to the list
-   int cnt;
-   GPosition pos;
-   for(pos=files_list, cnt=0;pos&&(cnt!=pos_num);++pos, cnt++)
-                   continue;
+   // Count pages while locating the physical insertion point. Includes,
+   // thumbnails and shared annotations only consume a file position.
+   GPosition pos=files_list;
+   int page_num=0;
+   for (int i=0; pos && i<pos_num; ++i, ++pos)
+     if (files_list[pos]->is_page())
+       ++page_num;
    if (pos)
      files_list.insert_before(pos, file);
    else
@@ -694,18 +696,6 @@ DjVmDir::insert_file(const GP<File> & file, int pos_num)
 
    if (file->is_page())
    {
-         // This file is also a page
-         // Count its number
-      int page_num=0;
-      for(pos=files_list;pos;++pos)
-      {
-         GP<File> &f=files_list[pos];
-         if (f==file)
-           break;
-         if (f->is_page())
-           page_num++;
-      }
-
       int i;
       page2file.resize(page2file.size());
       for(i=page2file.size()-1;i>page_num;i--)
