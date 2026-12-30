@@ -75,7 +75,13 @@ EXTRA_DIST += tests/master2/switch-ddjvu.py
 
 EXTRA_DIST += tests/master2/switch-tiff.py tests/master2/switch-tiff.c
 
-check_PROGRAMS = tests/master2/decoder-limits
+EXTRA_DIST += docs/master2/field-groups.md
+
+check_PROGRAMS = tests/master2/decoder-limits tests/master2/field-groups
+tests_master2_field_groups_SOURCES = tests/master2/field-groups.cpp
+tests_master2_field_groups_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_field_groups_LDADD = libdjvu/libdjvulibre.la
+
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)
 tests_master2_decoder_limits_LDADD = libdjvu/libdjvulibre.la $(JPEG_LIBS)
@@ -83,6 +89,7 @@ tests_master2_decoder_limits_LDADD = libdjvu/libdjvulibre.la $(JPEG_LIBS)
 check-local: $(check_PROGRAMS)
 	if test "x$(build)" = "x$(host)"; then \
 	  ./tests/master2/decoder-limits$(EXEEXT) || exit 1; \
+	  ./tests/master2/field-groups$(EXEEXT) || exit 1; \
 	  $(SHELL) "$(top_srcdir)/tests/master2/build-check.sh" \
 	    "$(abs_top_builddir)" "$(abs_top_srcdir)" "$(EXEEXT)"; \
 	else \

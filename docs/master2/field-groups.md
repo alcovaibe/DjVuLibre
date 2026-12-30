@@ -1,0 +1,26 @@
+# Grouping related fields on master2
+
+30 December 2026 · [Build guide](README.md) · [Starting revision ec464d8](https://github.com/alcovaibe/DjVuLibre/commit/ec464d858c42f09eee99ed77cb991b0e635c9014)
+
+CodeQL reported seven types with more than 15 direct fields in the
+full Linux build. The recommendations concern how state is organized.
+Most of these values are necessary. Group related data in place and
+keep the ownership and lifetime of the underlying objects unchanged.
+
+The installed headers are `ddjvuapi.h` and `miniexp.h`. The C++ headers
+in this review are internal to the source distribution. When testing
+an existing C++ client, compile it against the original headers and run
+the same executable with each shared library.
+
+On native builds `make check` runs the in-memory cases in
+[field-groups.cpp](../../tests/master2/field-groups.cpp). The examples
+below use a configured build directory `BUILD`, an unmodified source
+snapshot `BASE` of ec464d8 and the current source root as working directory.
+
+## PostScript booklet options · 17 to 13
+
+`DjVuToPS::Options` stores the booklet mode, sheet limit, alignment,
+fold and per-sheet adjustment together. The limit rounds up to four
+pages. The adjustment is in thousandths of a point. The test checks
+defaults, independent copies, signed alignment, ignored negative
+settings and rounding on either side of half a point.

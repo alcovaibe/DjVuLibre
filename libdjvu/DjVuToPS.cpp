@@ -111,12 +111,7 @@ Options(void)
   gamma((double)2.2), 
   copies(1), 
   frame(false),
-  cropmarks(false),
-  bookletmode(OFF),
-  bookletmax(0),
-  bookletalign(0),
-  bookletfold(18),
-  bookletxfold(200)
+  cropmarks(false)
 {}
 
 void
@@ -224,24 +219,24 @@ void
 DjVuToPS::Options::
 set_bookletmode(BookletMode m)
 {
-  bookletmode = m;
+  booklet.mode = m;
 }
 
 void 
 DjVuToPS::Options::
 set_bookletmax(int m)
 {
-  bookletmax = 0;
+  booklet.max_pages = 0;
   if (m > 0)
-    bookletmax = (m+3)/4;
-  bookletmax *= 4;
+    booklet.max_pages = (m+3)/4;
+  booklet.max_pages *= 4;
 }
 
 void 
 DjVuToPS::Options::
 set_bookletalign(int m)
 {
-  bookletalign = m;
+  booklet.alignment = m;
 }
 
 void 
@@ -249,9 +244,9 @@ DjVuToPS::Options::
 set_bookletfold(int fold, int xfold)
 {
   if (fold >= 0)
-    bookletfold = fold;
+    booklet.fold = fold;
   if (xfold >= 0)
-    bookletxfold = xfold;
+    booklet.fold_step = xfold;
 }
 
 

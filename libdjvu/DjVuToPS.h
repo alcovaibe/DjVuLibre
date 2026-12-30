@@ -155,11 +155,15 @@ public:
     int copies;
     bool frame;
     bool cropmarks;
-    BookletMode bookletmode;
-    int bookletmax;
-    int bookletalign;
-    int bookletfold;
-    int bookletxfold;
+    struct Booklet
+    {
+      BookletMode mode;
+      int max_pages;
+      int alignment;
+      int fold;        // points
+      int fold_step;   // thousandths of a point per sheet
+      Booklet() : mode(OFF), max_pages(0), alignment(0), fold(18), fold_step(200) {}
+    } booklet;
   public:
     /** Sets output image format to #PS# or #EPS# */
     void set_format(Format format);
@@ -185,7 +189,7 @@ public:
     void set_cropmarks(bool on);
     /** Specifies if a shadow text should be printed. */
     void set_text(bool on);
-    /** Specifies the bookletmode */
+    /** Specifies the booklet mode */
     void set_bookletmode(BookletMode m);
     /** Specifies the maximal number of pages in a booklet */
     void set_bookletmax(int m);
@@ -237,16 +241,16 @@ public:
       return text; }
     /** Returns the booklet mode */
     BookletMode get_bookletmode(void) const {
-      return bookletmode; }
+      return booklet.mode; }
     /** Returns the booklet max size */
     int get_bookletmax(void) {
-      return bookletmax; }
+      return booklet.max_pages; }
     /** Returns the booklet recto/verso offset */
     int get_bookletalign(void) {
-      return bookletalign; }
+      return booklet.alignment; }
     /** Returns the folding margin for sheet number #n#. */
     int get_bookletfold(int n=0) {
-      return bookletfold + (n*bookletxfold+500)/1000; }
+      return booklet.fold + (n * booklet.fold_step + 500) / 1000; }
     /* Constructor */
     Options(void);
   };
