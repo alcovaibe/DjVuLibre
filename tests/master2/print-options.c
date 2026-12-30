@@ -1,0 +1,194 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Exercise option parsing through the C API, bypassing djvups prevalidation. */
+#include <libdjvu/ddjvuapi.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+#define CHECK(test) do { if (!(test)) { \
+    fprintf(stderr, "print-options.c:%d: %s\n", __LINE__, #test); exit(1); \
+} } while (0)
+
+static void wait_for(ddjvu_context_t *ctx, ddjvu_job_t *job)
+{
+    CHECK(job);
+    do {
+        ddjvu_message_t *msg;
+        if (!ddjvu_job_done(job))
+            ddjvu_message_wait(ctx);
+        while ((msg = ddjvu_message_peek(ctx))) {
+            if (msg->m_any.tag == DDJVU_ERROR) {
+                fprintf(stderr, "Unexpected error: %s\n", msg->m_error.message);
+                exit(1);
+            }
+            ddjvu_message_pop(ctx);
+        }
+    } while (!ddjvu_job_done(job));
+    CHECK(!ddjvu_job_error(job));
+}
+
+static void check_rejected(ddjvu_context_t *ctx, ddjvu_document_t *doc)
+{
+    static const char *bad[] = {
+        "--format=pdf", "level=0", "-level=2x", "orientation=sideways",
+        "mode=red", "zoom=24", "zoom=2401", "--gamma=0.2", "gamma=5.1",
+        "copies=0", "copies=1000000", "color=on", "grayscale=yes", "srgb=off",
+        "frame=n", "cropmarks=1", "-text=maybe", "booklet=both",
+        "bookletmax=-1", "bookletalign=721", "bookletfold=2+721",
+        "bookletfold=3+4x", "---page=1", "unknown"
+    };
+    FILE *out = tmpfile();
+    CHECK(out);
+    for (size_t i = 0; i < COUNT(bad); ++i) {
+        const char *args[] = {"page=1", bad[i]};
+        ddjvu_message_t *msg;
+        int errors = 0;
+        CHECK(!ddjvu_document_print(doc, out, COUNT(args), args));
+        while ((msg = ddjvu_message_peek(ctx))) {
+            if (msg->m_any.tag == DDJVU_ERROR) {
+                CHECK(msg->m_any.document == doc);
+                CHECK(msg->m_error.message && strstr(msg->m_error.message, bad[i]));
+                ++errors;
+            }
+            ddjvu_message_pop(ctx);
+        }
+        CHECK(errors == 1 && ftell(out) == 0);
+    }
+    CHECK(!fclose(out));
+}
+
+static void check_print(ddjvu_context_t *ctx, ddjvu_document_t *doc)
+{
+    static const char *args[] = {
+        "--page=2", "pages=1", "format=ps", "level=2", "-orientation=p",
+        "mode=bw", "zoom=fit_page", "grayscale", "color=yes", "colormatch=no",
+        "gamma=2", "copies=3", "frame", "--cropmarks=no", "-text=no",
+        "-booklet=no", "bookletmax=4", "bookletalign=-720", "bookletfold=2+720"
+    };
+    static const char *markers[] = {
+        "%%LanguageLevel: 2", "%%Pages: 2", "%%BeginFeature: NumCopies 3",
+        "%%Page: 2 1", "%%Page: 1 2"
+    };
+    FILE *out = tmpfile();
+    CHECK(out);
+    ddjvu_job_t *job = ddjvu_document_print(doc, out, COUNT(args), args);
+    wait_for(ctx, job);
+    ddjvu_job_release(job);
+    rewind(out);
+    char line[256];
+    size_t i = 0;
+    while (i < COUNT(markers) && fgets(line, sizeof(line), out)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strcmp(line, markers[i]))
+            ++i;
+    }
+    CHECK(i == COUNT(markers) && !ferror(out));
+    CHECK(!fclose(out));
+}
+
+enum { WIDTH = 37, HEIGHT = 49, PIXELS = WIDTH * HEIGHT };
+
+static void render(ddjvu_page_t *page, ddjvu_format_style_t style, int count,
+                   unsigned int *args, int bytes, void *data)
+{
+    ddjvu_rect_t rect = {0, 0, WIDTH, HEIGHT};
+    ddjvu_format_t *fmt = ddjvu_format_create(style, count, args);
+    CHECK(fmt);
+    ddjvu_format_set_ditherbits(fmt, 32);
+    CHECK(ddjvu_page_render(page, DDJVU_RENDER_COLOR, &rect, &rect, fmt,
+                            WIDTH * bytes, (char *)data));
+    ddjvu_format_release(fmt);
+}
+
+/* Compare both bit orders to the corresponding grey row, including the
+   padding of a partial byte. The tile uses coordinates from the top left. */
+static void check_packed(ddjvu_page_t *page, ddjvu_render_mode_t mode)
+{
+    enum { W = 157, H = 211, X = 3, Y = 7, TW = 141, TH = 189, STRIDE = (TW+7)/8 };
+    ddjvu_rect_t all = {0, 0, W, H}, tile = {X, Y, TW, TH};
+    unsigned char grey[H][W], bits[TH][STRIDE];
+    ddjvu_format_t *fmt = ddjvu_format_create(DDJVU_FORMAT_GREY8, 0, NULL);
+    CHECK(fmt);
+    CHECK(ddjvu_page_render(page, mode, &all, &all, fmt, W, (char *)grey));
+    ddjvu_format_release(fmt);
+
+    for (int msb = 0; msb <= 1; ++msb) {
+        ddjvu_format_style_t style = msb ? DDJVU_FORMAT_MSBTOLSB : DDJVU_FORMAT_LSBTOMSB;
+        fmt = ddjvu_format_create(style, 0, NULL);
+        CHECK(fmt);
+        ddjvu_format_set_y_direction(fmt, 1);
+        memset(bits, 0xff, sizeof(bits));
+        CHECK(ddjvu_page_render(page, mode, &all, &tile, fmt, STRIDE, (char *)bits));
+        ddjvu_format_release(fmt);
+        int ink = 0;
+        for (int y = 0; y < TH; ++y) {
+            for (int x = 0; x < STRIDE * 8; ++x) {
+                int dark = x < TW && grey[H-Y-TH+y][X+x] < 192;
+                int shift = msb ? 7 - x%8 : x%8;
+                CHECK(((bits[y][x/8] >> shift) & 1) == dark);
+                ink += dark;
+            }
+        }
+        CHECK(ink > 0 && ink < TW*TH);
+    }
+}
+
+static void check_formats(ddjvu_context_t *ctx, ddjvu_document_t *doc)
+{
+    unsigned int mask16[] = {0xf800, 0x07e0, 0x001f};
+    unsigned int mask32[] = {0xff0000, 0xff00, 0xff, 0xa5000081};
+    unsigned int palette[216];
+    unsigned char rgb[PIXELS][3], indexed[PIXELS];
+    uint16_t rgb16[PIXELS];
+    uint32_t rgb32[PIXELS];
+    for (unsigned int i = 0; i < COUNT(palette); ++i)
+        palette[i] = 215 - i;
+
+    CHECK(!ddjvu_format_create(DDJVU_FORMAT_GREY8, 1, mask16));
+    CHECK(!ddjvu_format_create(DDJVU_FORMAT_PALETTE8, 215, palette));
+    CHECK(!ddjvu_format_create(DDJVU_FORMAT_PALETTE8, 216, NULL));
+    CHECK(!ddjvu_format_create(DDJVU_FORMAT_RGBMASK32, 2, mask32));
+    CHECK(!ddjvu_format_create(DDJVU_FORMAT_RGBMASK16, 3, NULL));
+    ddjvu_page_t *page = ddjvu_page_create_by_pageno(doc, 0);
+    CHECK(page);
+    wait_for(ctx, ddjvu_page_job(page));
+    render(page, DDJVU_FORMAT_RGB24, 0, NULL, 3, rgb);
+    render(page, DDJVU_FORMAT_RGBMASK16, 3, mask16, 2, rgb16);
+    render(page, DDJVU_FORMAT_RGBMASK32, 4, mask32, 4, rgb32);
+    render(page, DDJVU_FORMAT_PALETTE8, 216, palette, 1, indexed);
+    for (int i = 0; i < PIXELS; ++i) {
+        unsigned int r = rgb[i][0], g = rgb[i][1], b = rgb[i][2];
+        unsigned int index = (r+25)/51 * 36 + (g+25)/51 * 6 + (b+25)/51;
+        unsigned int expected = ((r*31+127)/255 << 11) |
+                                ((g*63+127)/255 << 5) | ((b*31+127)/255);
+        CHECK(rgb16[i] == expected);
+        CHECK(rgb32[i] == (((r << 16) | (g << 8) | b) ^ mask32[3]));
+        CHECK(indexed[i] == palette[index]);
+    }
+    check_packed(page, DDJVU_RENDER_COLORONLY);
+    check_packed(page, DDJVU_RENDER_MASKONLY);
+    ddjvu_page_release(page);
+    mask16[1] = 0;
+    CHECK(!ddjvu_format_create(DDJVU_FORMAT_RGBMASK16, 3, mask16));
+    mask32[2] = 0x55;
+    CHECK(!ddjvu_format_create(DDJVU_FORMAT_RGBMASK32, 4, mask32));
+}
+
+int main(int argc, char **argv)
+{
+    CHECK(argc == 2);
+    ddjvu_context_t *ctx = ddjvu_context_create("print-options");
+    CHECK(ctx);
+    ddjvu_document_t *doc = ddjvu_document_create_by_filename_utf8(ctx, argv[1], 0);
+    CHECK(doc);
+    wait_for(ctx, ddjvu_document_job(doc));
+    check_rejected(ctx, doc);
+    check_print(ctx, doc);
+    check_formats(ctx, doc);
+    ddjvu_document_release(doc);
+    ddjvu_context_release(ctx);
+    puts("PASS print options, page order, RGB masks, XOR, indexed color and packed tiles");
+    return 0;
+}

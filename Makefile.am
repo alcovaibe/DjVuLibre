@@ -84,7 +84,12 @@ EXTRA_DIST += docs/master2/cxx11.md tests/master2/abi-check.py tests/master2/rea
 
 check_PROGRAMS = tests/master2/cxx11 tests/master2/decoder-limits tests/master2/field-groups \
  tests/master2/page-operations tests/master2/override-dispatch \
- tests/master2/header-dispatch tests/master2/reading-order
+ tests/master2/header-dispatch tests/master2/reading-order tests/master2/print-options
+
+tests_master2_print_options_SOURCES = tests/master2/print-options.c
+tests_master2_print_options_CPPFLAGS = -I$(top_srcdir)
+tests_master2_print_options_LDADD = libdjvu/libdjvulibre.la
+tests_master2_print_options_LINK = $(CXXLINK)
 
 tests_master2_reading_order_SOURCES = tests/master2/reading-order.cpp
 tests_master2_reading_order_CPPFLAGS = -I$(top_srcdir)/libdjvu -I$(top_srcdir)/tools
@@ -140,6 +145,7 @@ endif
 	  ./tests/master2/decoder-limits$(EXEEXT) || exit 1; \
 	  ./tests/master2/field-groups$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  ./tests/master2/page-operations$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
+	  ./tests/master2/print-options$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  ./tests/master2/override-dispatch$(EXEEXT) || exit 1; \
 	  ./tests/master2/header-dispatch$(EXEEXT) || exit 1; \
 	  $(SHELL) "$(top_srcdir)/tests/master2/build-check.sh" \

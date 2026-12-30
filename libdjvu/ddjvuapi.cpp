@@ -2057,11 +2057,51 @@ struct DJVUNS ddjvu_format_s
   ddjvu_subpixel_t subpixel;
 };
 
-static ddjvu_format_t *
-fmt_error(ddjvu_format_t *fmt)
+static bool
+fmt_set_masks(ddjvu_format_t *fmt, int nargs, const unsigned int *args)
 {
-  delete fmt;
-  return 0;
+  if (sizeof(uint16_t)!=2 || sizeof(uint32_t)!=4)
+    return false;
+  if (!args || nargs<3 || nargs>4)
+    return false;
+  for (int j=0; j<3; ++j)
+    {
+      uint32_t mask = args[j];
+      if (!mask)
+        return false;
+      int shift = 0;
+      while (!(mask & 1))
+        {
+          mask >>= 1;
+          ++shift;
+        }
+      // A contiguous mask consists entirely of ones after this shift.
+      if (mask & (mask+1))
+        return false;
+      for (int i=0; i<256; ++i)
+        fmt->rgb[j][i] = (mask & ((int)((i*mask+127.0)/255.0))) << shift;
+    }
+  if (nargs == 4)
+    fmt->xorval = args[3];
+  return true;
+}
+
+static bool
+fmt_set_palette(ddjvu_format_t *fmt, int nargs, const unsigned int *args)
+{
+  if (nargs!=6*6*6 || !args)
+    return false;
+  for (int k=0; k<6*6*6; ++k)
+    fmt->palette[k] = args[k];
+  // Round each channel to the nearest of the six levels, 51 apart.
+  for (int j=0; j<256; ++j)
+    {
+      const int level = (j + 25) / 51;
+      fmt->rgb[0][j] = level * 6 * 6;
+      fmt->rgb[1][j] = level * 6;
+      fmt->rgb[2][j] = level;
+    }
+  return true;
 }
 
 ddjvu_format_t *
@@ -2070,77 +2110,38 @@ ddjvu_format_create(ddjvu_format_style_t style,
 {
   ddjvu_format_t *fmt = new ddjvu_format_s;
   memset(fmt, 0, sizeof(ddjvu_format_t));
-  fmt->style = style;  
-  fmt->rtoptobottom = false;
-  fmt->ytoptobottom = false;
+  fmt->style = style;
   fmt->subpixel = DDJVU_SUBPIXEL_NONE;
   fmt->gamma = 2.2;
   fmt->white = GPixel::WHITE;
-  // Ditherbits
   fmt->ditherbits = 32;
-  if (style==DDJVU_FORMAT_RGBMASK16)
-    fmt->ditherbits = 16;
-  else if (style==DDJVU_FORMAT_PALETTE8)
-    fmt->ditherbits = 8;
-  else if (style==DDJVU_FORMAT_MSBTOLSB || style==DDJVU_FORMAT_LSBTOMSB)
-    fmt->ditherbits = 1;
-  // Args
-  switch(style)
+  bool valid = false;
+  switch (style)
     {
     case DDJVU_FORMAT_RGBMASK16:
-    case DDJVU_FORMAT_RGBMASK32: 
-      {
-        if (sizeof(uint16_t)!=2 || sizeof(uint32_t)!=4)
-          return fmt_error(fmt);
-        if (!args || nargs<3 || nargs>4)
-          return fmt_error(fmt);
-        { // extra nesting for windows
-          for (int j=0; j<3; j++)
-          {
-            int shift = 0;
-            uint32_t mask = args[j];
-            for (shift=0; shift<32 && !(mask & 1); shift++)
-              mask >>= 1;
-            if ((shift>=32) || (mask&(mask+1)))
-              return fmt_error(fmt);
-            for (int i=0; i<256; i++)
-              fmt->rgb[j][i] = (mask & ((int)((i*mask+127.0)/255.0)))<<shift;
-          }
-        }
-        if (nargs >= 4)
-          fmt->xorval = args[3];
-        break;
-      }
+    case DDJVU_FORMAT_RGBMASK32:
+      fmt->ditherbits = style == DDJVU_FORMAT_RGBMASK16 ? 16 : 32;
+      valid = fmt_set_masks(fmt, nargs, args);
+      break;
     case DDJVU_FORMAT_PALETTE8:
-      {
-        if (nargs!=6*6*6 || !args)
-          return fmt_error(fmt);
-        { // extra nesting for windows
-          for (int k=0; k<6*6*6; k++)
-            fmt->palette[k] = args[k];
-        }
-        { // extra nesting for windows
-          int j=0;
-          for(int i=0; i<6; i++)
-            for(; j < (i+1)*0x33 - 0x19 && j<256; j++)
-            {
-              fmt->rgb[0][j] = i * 6 * 6;
-              fmt->rgb[1][j] = i * 6;
-              fmt->rgb[2][j] = i;
-            }
-        }
-        break;
-      }
+      fmt->ditherbits = 8;
+      valid = fmt_set_palette(fmt, nargs, args);
+      break;
+    case DDJVU_FORMAT_LSBTOMSB:
+    case DDJVU_FORMAT_MSBTOLSB:
+      fmt->ditherbits = 1;
+      valid = (nargs == 0);
+      break;
     case DDJVU_FORMAT_RGB24:
     case DDJVU_FORMAT_BGR24:
     case DDJVU_FORMAT_GREY8:
-    case DDJVU_FORMAT_LSBTOMSB:
-    case DDJVU_FORMAT_MSBTOLSB:
-      if (!nargs) 
-        break;
-      /* FALLTHRU */
-    default:
-      return fmt_error(fmt);
+      valid = (nargs == 0);
+      break;
+    }
+  if (!valid)
+    {
+      delete fmt;
+      return 0;
     }
   return fmt;
 }
@@ -2202,6 +2203,36 @@ ddjvu_format_release(ddjvu_format_t *format)
   delete format;
 }
 
+// Keep the full weighted sum for color pixels. Bitmap rows already
+// contain grey levels in the range [0,255], a factor of 16 smaller.
+static int
+fmt_threshold(const GPixel &white)
+{
+  return (5*white.r + 9*white.g + 2*white.b + 16) * 12 / 16;
+}
+
+template<class IsDark>
+static void
+fmt_pack_bits(int width, bool msb_first, char *buf, IsDark is_dark)
+{
+  const unsigned char first = msb_first ? 0x80 : 1;
+  unsigned char mask = first, packed = 0;
+  for (int i=0; i<width; ++i)
+    {
+      if (is_dark(i))
+        packed |= mask;
+      mask = msb_first ? mask >> 1 : mask << 1;
+      if (!mask)
+        {
+          *buf++ = packed;
+          mask = first;
+          packed = 0;
+        }
+    }
+  if (mask != first)
+    *buf = packed;
+}
+
 static void
 fmt_convert_row(const GPixel *p, int w, 
                 const ddjvu_format_t *fmt, char *buf)
@@ -2258,30 +2289,14 @@ fmt_convert_row(const GPixel *p, int w,
         }
         break;
       }
-    case DDJVU_FORMAT_MSBTOLSB: /* packed bits, msb on the left */
+    case DDJVU_FORMAT_MSBTOLSB:
+    case DDJVU_FORMAT_LSBTOMSB:
       {
-        int t = (5*fmt->white.r + 9*fmt->white.g + 2*fmt->white.b + 16);
-        t = t * 0xc / 0x10;
-        unsigned char s=0, m=0x80;
-        while (--w >= 0) {
-          if ( 5*p->r + 9*p->g + 2*p->b < t ) { s |= m; }
-          if (! (m >>= 1)) { *buf++ = s; s=0; m=0x80; }
-          p += 1;
-        }
-        if (m < 0x80) { *buf++ = s; }
-        break;
-      }
-    case DDJVU_FORMAT_LSBTOMSB: /* packed bits, lsb on the left */
-      {
-        int t = 5*fmt->white.r + 9*fmt->white.g + 2*fmt->white.b + 16;
-        t = t * 0xc / 0x10;
-        unsigned char s=0, m=0x1;
-        while (--w >= 0) {
-          if ( 5*p->r + 9*p->g + 2*p->b < t ) { s |= m; }
-          if (! (m <<= 1)) { *buf++ = s; s=0; m=0x1; }
-          p += 1;
-        }
-        if (m > 0x1) { *buf++ = s; }
+        const int t = fmt_threshold(fmt->white);
+        fmt_pack_bits(w, fmt->style == DDJVU_FORMAT_MSBTOLSB, buf,
+                      [p,t](int i) {
+                        return 5*p[i].r + 9*p[i].g + 2*p[i].b < t;
+                      });
         break;
       }
     }
@@ -2371,32 +2386,12 @@ fmt_convert_row(unsigned char *p, unsigned char g[256][4], int w,
         }
         break;
       }
-    case DDJVU_FORMAT_MSBTOLSB: /* packed bits, msb on the left */
+    case DDJVU_FORMAT_MSBTOLSB:
+    case DDJVU_FORMAT_LSBTOMSB:
       {
-        int t = 5*fmt->white.r + 9*fmt->white.g + 2*fmt->white.b + 16;
-        t = t * 0xc / 0x100;
-        unsigned char s=0, m=0x80;
-        while (--w >= 0) {
-          unsigned char x = *p;
-          if ( g[x][3] < t ) { s |= m; }
-          if (! (m >>= 1)) { *buf++ = s; s=0; m=0x80; }
-          p += 1;
-        }
-        if (m < 0x80) { *buf++ = s; }
-        break;
-      }
-    case DDJVU_FORMAT_LSBTOMSB: /* packed bits, lsb on the left */
-      {
-        int t = 5*fmt->white.r + 9*fmt->white.g + 2*fmt->white.b + 16;
-        t = t * 0xc / 0x100;
-        unsigned char s=0, m=0x1;
-        while (--w >= 0) {
-          unsigned char x = *p;
-          if ( g[x][3] < t ) { s |= m; }
-          if (! (m <<= 1)) { *buf++ = s; s=0; m=0x1; }
-          p += 1;
-        }
-        if (m > 0x1) { *buf++ = s; }
+        const int t = fmt_threshold(fmt->white) / 16;
+        fmt_pack_bits(w, fmt->style == DDJVU_FORMAT_MSBTOLSB, buf,
+                      [p,g,t](int i) { return g[p[i]][3] < t; });
         break;
       }
     }
@@ -2506,6 +2501,21 @@ fmt_dither(GPixmap *pm, const ddjvu_format_t *fmt, int x, int y)
 
 // ----------------------------------------
 
+static void
+render_rectangles(const ddjvu_rect_t *pagerect, const ddjvu_rect_t *renderrect,
+                  const ddjvu_format_t *format, GRect &prect, GRect &rrect)
+{
+  rect2grect(pagerect, prect);
+  rect2grect(renderrect, rrect);
+  if (format && format->ytoptobottom)
+    {
+      prect.ymin = renderrect->y + renderrect->h;
+      prect.ymax = prect.ymin + pagerect->h;
+      rrect.ymin = pagerect->y + pagerect->h;
+      rrect.ymax = rrect.ymin + renderrect->h;
+    }
+}
+
 int
 ddjvu_page_render(ddjvu_page_t *page,
                   const ddjvu_render_mode_t mode,
@@ -2521,15 +2531,7 @@ ddjvu_page_render(ddjvu_page_t *page,
       GP<GBitmap> bm;
       int subpixel_offset = -1;
       GRect prect, rrect;
-      rect2grect(pagerect, prect);
-      rect2grect(renderrect, rrect);
-      if (format && format->ytoptobottom)
-        {
-          prect.ymin = renderrect->y + renderrect->h;
-          prect.ymax = prect.ymin + pagerect->h;
-          rrect.ymin = pagerect->y + pagerect->h;
-          rrect.ymax = rrect.ymin + renderrect->h;
-        }
+      render_rectangles(pagerect, renderrect, format, prect, rrect);
 
       DjVuImage *img = page->img;
       if (img) 
@@ -2947,6 +2949,206 @@ complain(GUTF8String opt, const char *msg)
   G_RETHROW(GException((const char*)message));
 }
 
+namespace {
+using PrintOptions = DjVuToPS::Options;
+
+// Keep the user's spelling for diagnostics. As in djvups, zero, one or
+// two leading dashes are accepted and only the first '=' splits the value.
+struct PrintArgument
+{
+  GUTF8String original;
+  GUTF8String name;
+  GUTF8String value;
+
+  explicit PrintArgument(const char *text)
+  {
+    GNativeString native(text);
+    original = native;
+    const char *start = native;
+    if (*start == '-') ++start;
+    if (*start == '-') ++start;
+    const char *end = start;
+    while (*end && *end != '=') ++end;
+    name = GUTF8String(start, end - start);
+    value = *end ? end + 1 : "";
+  }
+
+  int number(int low, int high, const char *message = "Invalid argument.") const
+  {
+    int end;
+    int n = value.toLong(0, end);
+    if (end != (int)value.length() || n < low || n > high)
+      complain(original, message);
+    return n;
+  }
+
+  bool flag() const
+  {
+    if (value == "yes" || value == "")
+      return true;
+    if (value != "no")
+      complain(original, "Invalid argument. Use \"yes\" or \"no\".");
+    return false;
+  }
+};
+
+static void
+print_orientation(PrintOptions &options, const PrintArgument &arg)
+{
+  const GUTF8String &s = arg.value;
+  if (s == "a" || s == "auto")
+    options.set_orientation(PrintOptions::AUTO);
+  else if (s == "l" || s == "landscape")
+    options.set_orientation(PrintOptions::LANDSCAPE);
+  else if (s == "p" || s == "portrait")
+    options.set_orientation(PrintOptions::PORTRAIT);
+  else
+    complain(arg.original,"Invalid orientation. Use \"auto\", "
+             "\"landscape\" or \"portrait\".");
+}
+
+static void
+print_mode(PrintOptions &options, const PrintArgument &arg)
+{
+  const GUTF8String &s = arg.value;
+  if (s == "c" || s == "color")
+    options.set_mode(PrintOptions::COLOR);
+  else if (s == "black" || s == "bw")
+    options.set_mode(PrintOptions::BW);
+  else if (s == "fore" || s == "foreground")
+    options.set_mode(PrintOptions::FORE);
+  else if (s == "back" || s == "background")
+    options.set_mode(PrintOptions::BACK);
+  else
+    complain(arg.original,"Invalid mode. Use \"color\", \"bw\", "
+             "\"foreground\", or \"background\".");
+}
+
+static void
+print_zoom(PrintOptions &options, const PrintArgument &arg)
+{
+  const GUTF8String &s = arg.value;
+  if (s == "auto" || s == "fit" || s == "fit_page")
+    options.set_zoom(0);
+  else if (s == "1to1" || s == "onetoone")
+    options.set_zoom(100);
+  else
+    options.set_zoom(arg.number(25, 2400, "Invalid zoom factor."));
+}
+
+static void
+print_booklet_mode(PrintOptions &options, const PrintArgument &arg)
+{
+  const GUTF8String &s = arg.value;
+  if (s == "no")
+    options.set_bookletmode(PrintOptions::OFF);
+  else if (s == "recto")
+    options.set_bookletmode(PrintOptions::RECTO);
+  else if (s == "verso")
+    options.set_bookletmode(PrintOptions::VERSO);
+  else if (s == "rectoverso" || s == "yes" || s == "")
+    options.set_bookletmode(PrintOptions::RECTOVERSO);
+  else
+    complain(arg.original,"Invalid argument."
+             "Use \"no\", \"yes\", \"recto\", or \"verso\".");
+}
+
+static void
+print_booklet_fold(PrintOptions &options, const PrintArgument &arg)
+{
+  const GUTF8String &s = arg.value;
+  int end = 0;
+  int step = 250;
+  int fold = s.toLong(0, end);
+  if (end > 0 && end < (int)s.length() && s[end] == '+')
+    step = s.toLong(end + 1, end);
+  if (end != (int)s.length() || step < 0 || step > 720 || fold < 0 || fold > 9999)
+    complain(arg.original, "Invalid argument.");
+  options.set_bookletfold(fold, step);
+}
+
+static bool
+print_color_option(PrintOptions &options, const PrintArgument &arg)
+{
+  if (arg.name == "mode")
+    print_mode(options, arg);
+  else if (arg.name == "color")
+    options.set_color(arg.flag());
+  else if (arg.name == "gray" || arg.name == "grayscale")
+    {
+      if (arg.value.length())
+        complain(arg.original, "No argument was expected.");
+      options.set_color(false);
+    }
+  else if (arg.name == "srgb" || arg.name == "colormatch")
+    options.set_sRGB(arg.flag());
+  else if (arg.name == "gamma")
+    {
+      int end;
+      double g = arg.value.toDouble(0, end);
+      if (end != (int)arg.value.length() || g < 0.3 || g > 5.0)
+        complain(arg.original,"Invalid gamma factor. "
+                 "Use a number in range 0.3 ... 5.0.");
+      options.set_gamma(g);
+    }
+  else
+    return false;
+  return true;
+}
+
+static bool
+print_layout_option(PrintOptions &options, const PrintArgument &arg)
+{
+  if (arg.name == "orient" || arg.name == "orientation")
+    print_orientation(options, arg);
+  else if (arg.name == "zoom")
+    print_zoom(options, arg);
+  else if (arg.name == "frame")
+    options.set_frame(arg.flag());
+  else if (arg.name == "cropmarks")
+    options.set_cropmarks(arg.flag());
+  else if (arg.name == "booklet")
+    print_booklet_mode(options, arg);
+  else if (arg.name == "bookletmax")
+    options.set_bookletmax(arg.number(0, 999999));
+  else if (arg.name == "bookletalign")
+    options.set_bookletalign(arg.number(-720, 720));
+  else if (arg.name == "bookletfold")
+    print_booklet_fold(options, arg);
+  else
+    return false;
+  return true;
+}
+
+static void
+parse_print_option(PrintOptions &options, GUTF8String &pages, const PrintArgument &arg)
+{
+  if (arg.name == "page" || arg.name == "pages")
+    {
+      if (pages.length())
+        pages = pages + ",";
+      pages = pages + arg.value;
+    }
+  else if (arg.name == "format")
+    {
+      if (arg.value == "ps")
+        options.set_format(PrintOptions::PS);
+      else if (arg.value == "eps")
+        options.set_format(PrintOptions::EPS);
+      else
+        complain(arg.original, "Invalid format. Use \"ps\" or \"eps\".");
+    }
+  else if (arg.name == "level")
+    options.set_level(arg.number(1, 4, "Invalid Postscript language level."));
+  else if (arg.name == "copies")
+    options.set_copies(arg.number(1, 999999, "Invalid number of copies."));
+  else if (arg.name == "text")
+    options.set_text(arg.flag());
+  else if (!print_color_option(options, arg) && !print_layout_option(options, arg))
+    complain(arg.original, "Unrecognized option.");
+}
+}
+
 ddjvu_job_t *
 ddjvu_document_print(ddjvu_document_t *document, FILE *output,
                      int optc, const char * const * optv)
@@ -2958,205 +3160,8 @@ ddjvu_document_print(ddjvu_document_t *document, FILE *output,
       ref(job);
       job->myctx = document->myctx;
       job->mydoc = document;
-      // parse options (see djvups(1))
-      DjVuToPS::Options &options = job->printer.options;
-      GUTF8String &pages = job->pages;
-      while (optc>0)
-        {
-          // normalize
-          GNativeString narg(optv[0]);
-          GUTF8String uarg = narg;
-          const char *s1 = (const char*)narg;
-          if (s1[0] == '-') s1++;
-          if (s1[0] == '-') s1++;
-          // separate arguments
-          const char *s2 = s1;
-          while (*s2 && *s2 != '=') s2++;
-          GUTF8String s( s1, s2-s1 );
-          GUTF8String arg( s2[0] && s2[1] ? s2+1 : "" );
-          // rumble!
-          if (s == "page" || s == "pages")
-            {
-              if (pages.length())
-                pages = pages + ",";
-              pages = pages + arg;
-            }
-          else if (s == "format")
-            {
-              if (arg == "ps")
-                options.set_format(DjVuToPS::Options::PS);
-              else if (arg == "eps")
-                options.set_format(DjVuToPS::Options::EPS);
-              else
-                complain(uarg,"Invalid format. Use \"ps\" or \"eps\".");
-            }
-          else if (s == "level")
-            {
-              int endpos;
-              int lvl = arg.toLong(0, endpos);
-              if (endpos != (int)arg.length() || lvl < 1 || lvl > 4)
-                complain(uarg,"Invalid Postscript language level.");
-              options.set_level(lvl);
-            }
-          else if (s == "orient" || s == "orientation")
-            {
-              if (arg == "a" || arg == "auto" )
-                options.set_orientation(DjVuToPS::Options::AUTO);
-              else if (arg == "l" || arg == "landscape" )
-                options.set_orientation(DjVuToPS::Options::LANDSCAPE);
-              else if (arg == "p" || arg == "portrait" )
-                options.set_orientation(DjVuToPS::Options::PORTRAIT);
-              else
-                complain(uarg,"Invalid orientation. Use \"auto\", "
-                         "\"landscape\" or \"portrait\".");
-            }
-          else if (s == "mode")
-            {
-              if (arg == "c" || arg == "color" )
-                options.set_mode(DjVuToPS::Options::COLOR);
-              else if (arg == "black" || arg == "bw")
-                options.set_mode(DjVuToPS::Options::BW);
-              else if (arg == "fore" || arg == "foreground")
-                options.set_mode(DjVuToPS::Options::FORE);
-              else if (arg == "back" || arg == "background" )
-                options.set_mode(DjVuToPS::Options::BACK);
-              else
-                complain(uarg,"Invalid mode. Use \"color\", \"bw\", "
-                         "\"foreground\", or \"background\".");
-            }
-          else if (s == "zoom")
-            {
-              if (arg == "auto" || arg == "fit" || arg == "fit_page")
-                options.set_zoom(0);
-              else if (arg == "1to1" || arg == "onetoone")
-                options.set_zoom(100);                
-              else 
-                {
-                  int endpos;
-                  int z = arg.toLong(0,endpos);
-                  if (endpos != (int)arg.length() || z < 25 || z > 2400)
-                    complain(uarg,"Invalid zoom factor.");
-                  options.set_zoom(z);
-                }
-            }
-          else if (s == "color")
-            {
-              if (arg == "yes" || arg == "")
-                options.set_color(true);
-              else if (arg == "no")
-                options.set_color(false);
-              else
-                complain(uarg,"Invalid argument. Use \"yes\" or \"no\".");
-            }
-          else if (s == "gray" || s == "grayscale")
-            {
-              if (arg.length())
-                complain(uarg,"No argument was expected.");
-              options.set_color(false);
-            }
-          else if (s == "srgb" || s == "colormatch")
-            {
-              if (arg == "yes" || arg == "")
-                options.set_sRGB(true);
-              else if (arg == "no")
-                options.set_sRGB(false);
-              else
-                complain(uarg,"Invalid argument. Use \"yes\" or \"no\".");
-            }
-          else if (s == "gamma")
-            {
-              int endpos;
-              double g = arg.toDouble(0,endpos);
-              if (endpos != (int)arg.length() || g < 0.3 || g > 5.0)
-                complain(uarg,"Invalid gamma factor. "
-                              "Use a number in range 0.3 ... 5.0.");
-              options.set_gamma(g);
-            }
-          else if (s == "copies")
-            {
-              int endpos;
-              int n = arg.toLong(0, endpos);
-              if (endpos != (int)arg.length() || n < 1 || n > 999999)
-                complain(uarg,"Invalid number of copies.");
-              options.set_copies(n);
-            }
-          else if (s == "frame")
-            {
-              if (arg == "yes" || arg == "")
-                options.set_frame(true);
-              else if (arg == "no")
-                options.set_frame(false);
-              else
-                complain(uarg,"Invalid argument. Use \"yes\" or \"no\".");
-            }
-          else if (s == "cropmarks")
-            {
-              if (arg == "yes" || arg == "")
-                options.set_cropmarks(true);
-              else if (arg == "no")
-                options.set_cropmarks(false);
-              else
-                complain(uarg,"Invalid argument. Use \"yes\" or \"no\".");
-            }
-          else if (s == "text")
-            {
-              if (arg == "yes" || arg == "")
-                options.set_text(true);
-              else if (arg == "no")
-                options.set_text(false);
-              else
-                complain(uarg,"Invalid argument. Use \"yes\" or \"no\".");
-            }
-          else if (s == "booklet")
-            {
-              if (arg == "no")
-                options.set_bookletmode(DjVuToPS::Options::OFF);
-              else if (arg == "recto")
-                options.set_bookletmode(DjVuToPS::Options::RECTO);
-              else if (arg == "verso")
-                options.set_bookletmode(DjVuToPS::Options::VERSO);
-              else if (arg == "rectoverso" || arg=="yes" || arg=="")
-                options.set_bookletmode(DjVuToPS::Options::RECTOVERSO);
-              else 
-                complain(uarg,"Invalid argument."
-                         "Use \"no\", \"yes\", \"recto\", or \"verso\".");
-            }
-          else if (s == "bookletmax")
-            {
-              int endpos;
-              int n = arg.toLong(0, endpos);
-              if (endpos != (int)arg.length() || n < 0 || n > 999999)
-                complain(uarg,"Invalid argument.");
-              options.set_bookletmax(n);
-            }
-          else if (s == "bookletalign")
-            {
-              int endpos;
-              int n = arg.toLong(0, endpos);
-              if (endpos != (int)arg.length() || n < -720 || n > +720)
-                complain(uarg,"Invalid argument.");
-              options.set_bookletalign(n);
-            }
-          else if (s == "bookletfold")
-            {
-              int endpos = 0;
-              int m = 250;
-              int n = arg.toLong(0, endpos);
-              if (endpos>0 && endpos<(int)arg.length() && arg[endpos]=='+')
-                m = arg.toLong(endpos+1, endpos);
-              if (endpos != (int)arg.length() || m<0 || m>720 || n<0 || n>9999 )
-                complain(uarg,"Invalid argument.");
-              options.set_bookletfold(n,m);
-            }
-          else
-            {
-              complain(uarg, "Unrecognized option.");
-            }
-          // Next option
-          optc -= 1;
-          optv += 1;
-        }
-      // go
+      for (int i=0; i<optc; ++i)
+        parse_print_option(job->printer.options, job->pages, PrintArgument(optv[i]));
       job->obs = ByteStream::create(output, "wb", false);
       job->start();
     }
