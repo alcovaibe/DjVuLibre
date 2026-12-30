@@ -11,4 +11,12 @@
 # error DJVU_MAX_IW44_BLOCKS must be in the range 1 to 98304
 #endif
 
+// One shared allowance for a complete hidden-text tree, including its root.
+#ifndef DJVU_MAX_TEXT_ZONES
+# define DJVU_MAX_TEXT_ZONES 262144
+#endif
+#if DJVU_MAX_TEXT_ZONES < 1 || DJVU_MAX_TEXT_ZONES > 262144
+# error DJVU_MAX_TEXT_ZONES must be in the range 1 to 262144
+#endif
+
 #endif

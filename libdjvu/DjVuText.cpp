@@ -61,6 +61,7 @@
 #endif
 
 #include "DjVuText.h"
+#include "DecodeLimits.h"
 #include "IFFByteStream.h"
 #include "BSByteStream.h"
 #include "debug.h"
@@ -241,63 +242,78 @@ DjVuTXT::Zone::encode(
 }
 #endif
 
-void 
-DjVuTXT::Zone::decode(const GP<ByteStream> &gbs, int maxtext,
-		      const Zone * parent, const Zone * prev)
+// Each caller reserves all its direct children before descending. Pass the
+// same balance through sibling subtrees without changing the Zone ABI.
+static void
+decode_text_zone(DjVuTXT::Zone &zone, const GP<ByteStream> &gbs, int maxtext,
+                 const DjVuTXT::Zone *parent, const DjVuTXT::Zone *prev,
+                 unsigned int &remaining)
 {
   ByteStream &bs=*gbs;
-  // Decode type
-  ztype = (ZoneType) bs.read8();
-  if ( ztype < PAGE || ztype > CHARACTER ||
-       (parent && ztype <= parent->ztype) )
+  zone.ztype = (DjVuTXT::ZoneType)bs.read8();
+  if (zone.ztype < DjVuTXT::PAGE || zone.ztype > DjVuTXT::CHARACTER ||
+      (parent && zone.ztype <= parent->ztype))
     G_THROW( ERR_MSG("DjVuText.corrupt_text") );
 
-  // Decode coordinates
-  int x=(int) bs.read16()-0x8000;
-  int y=(int) bs.read16()-0x8000;
-  int width=(int) bs.read16()-0x8000;
-  int height=(int) bs.read16()-0x8000;
-
-  // Decode text info
-  text_start = (int) bs.read16()-0x8000;
-  //  int start=text_start;
-  text_length = bs.read24();
+  int x=(int)bs.read16()-0x8000;
+  int y=(int)bs.read16()-0x8000;
+  int width=(int)bs.read16()-0x8000;
+  int height=(int)bs.read16()-0x8000;
+  zone.text_start = (int)bs.read16()-0x8000;
+  zone.text_length = bs.read24();
   if (prev)
   {
-    if (ztype==PAGE || ztype==PARAGRAPH || ztype==LINE)
+    if (zone.ztype==DjVuTXT::PAGE || zone.ztype==DjVuTXT::PARAGRAPH ||
+        zone.ztype==DjVuTXT::LINE)
     {
       x=x+prev->rect.xmin;
       y=prev->rect.ymin-(y+height);
-    } else // Either COLUMN or WORD or CHARACTER
+    } else
     {
       x=x+prev->rect.xmax;
       y=y+prev->rect.ymin;
     }
-    text_start+=prev->text_start+prev->text_length;
+    zone.text_start+=prev->text_start+prev->text_length;
   }
   else if (parent)
   {
     x=x+parent->rect.xmin;
     y=parent->rect.ymax-(y+height);
-    text_start+=parent->text_start;
+    zone.text_start+=parent->text_start;
   }
-  rect=GRect(x, y, width, height);
-  // Get children size
-  int size = bs.read24();
-
-  // Checks
-  if (rect.isempty() || text_start<0 || text_start+text_length>maxtext )
+  zone.rect=GRect(x, y, width, height);
+  unsigned int count = bs.read24();
+  if (zone.rect.isempty() || zone.text_start<0 ||
+      zone.text_start+zone.text_length>maxtext)
     G_THROW( ERR_MSG("DjVuText.corrupt_text") );
+  if (count > remaining)
+    G_THROW("DjVuText: text zone limit exceeded");
+  remaining -= count;
 
-  // Process children
-  const Zone * prev_child=0;
-  children.empty();
-  while (size-- > 0) 
+  const DjVuTXT::Zone *prev_child=0;
+  while (count > 0)
   {
-    Zone *z = append_child();
-    z->decode(gbs, maxtext, this, prev_child);
-    prev_child=z;
+    DjVuTXT::Zone *child = zone.append_child();
+    decode_text_zone(*child, gbs, maxtext, &zone, prev_child, remaining);
+    prev_child = child;
+    --count;
   }
+}
+
+void
+DjVuTXT::Zone::decode(const GP<ByteStream> &gbs, int maxtext,
+                      const Zone *parent, const Zone *prev)
+{
+  unsigned int remaining = DJVU_MAX_TEXT_ZONES - 1;
+  children.empty();
+  G_TRY
+    {
+      decode_text_zone(*this, gbs, maxtext, parent, prev, remaining);
+    }
+  G_CATCH_ALL
+    children.empty();
+    G_RETHROW;
+  G_ENDCATCH
 }
 
 void 
