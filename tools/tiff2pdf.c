@@ -1448,6 +1448,82 @@ int t2p_cmp_t2p_page(const void* e1, const void* e2){
 	return d;
 }
 
+/* RGB and separated palettes share the same high-byte conversion. */
+static int
+t2p_read_palette(T2P *t2p, TIFF *input, int cmyk)
+{
+	uint16 *map[4];
+	int i, channel, found;
+	const int channels = cmyk ? 4 : 3;
+
+	if (t2p->tiff_samplesperpixel != 1) {
+		TIFFError(TIFF2PDF_MODULE,
+			"No support for palettized %simage %s with not one sample per pixel",
+			cmyk ? "CMYK " : "", TIFFFileName(input));
+		t2p->t2p_error = T2P_ERR_ERROR;
+		return 0;
+	}
+	t2p->pdf_colorspace = (cmyk ? T2P_CS_CMYK : T2P_CS_RGB) | T2P_CS_PALETTE;
+	t2p->pdf_palettesize = 1 << t2p->tiff_bitspersample;
+	if (cmyk)
+		found = TIFFGetField(input, TIFFTAG_COLORMAP, &map[0], &map[1], &map[2], &map[3]);
+	else
+		found = TIFFGetField(input, TIFFTAG_COLORMAP, &map[0], &map[1], &map[2]);
+	if (!found) {
+		TIFFError(TIFF2PDF_MODULE, "Palettized image %s has no color map",
+			TIFFFileName(input));
+		t2p->t2p_error = T2P_ERR_ERROR;
+		return 0;
+	}
+	if (t2p->pdf_palette != NULL)
+		_TIFFfree(t2p->pdf_palette);
+	t2p->pdf_palette = (unsigned char *)
+		_TIFFmalloc(TIFFSafeMultiply(tmsize_t, t2p->pdf_palettesize, channels));
+	if (t2p->pdf_palette == NULL) {
+		TIFFError(TIFF2PDF_MODULE,
+			"Can't allocate %u bytes of memory for t2p_read_tiff_image, %s",
+			t2p->pdf_palettesize, TIFFFileName(input));
+		t2p->t2p_error = T2P_ERR_ERROR;
+		return 0;
+	}
+	for (i = 0; i < t2p->pdf_palettesize; ++i)
+		for (channel = 0; channel < channels; ++channel)
+			t2p->pdf_palette[i * channels + channel] =
+				(unsigned char)(map[channel][i] >> 8);
+	t2p->pdf_palettesize *= channels;
+	return 1;
+}
+
+static int
+t2p_read_rgb_extra(T2P *t2p, TIFF *input)
+{
+	uint16 count, *extra;
+
+	if (!TIFFGetField(input, TIFFTAG_EXTRASAMPLES, &count, &extra) || count != 1) {
+		t2p->pdf_colorspace = T2P_CS_CMYK;
+		t2p->pdf_switchdecode ^= 1;
+		TIFFWarning(TIFF2PDF_MODULE,
+			"RGB image %s has 4 samples per pixel, assuming inverse CMYK",
+			TIFFFileName(input));
+		return 1;
+	}
+	if (extra[0] != EXTRASAMPLE_ASSOCALPHA && extra[0] != EXTRASAMPLE_UNASSALPHA) {
+		TIFFWarning(TIFF2PDF_MODULE,
+			"RGB image %s has 4 samples per pixel, assuming RGBA",
+			TIFFFileName(input));
+		return 1;
+	}
+	if (t2p->tiff_bitspersample != 8) {
+		TIFFError(TIFF2PDF_MODULE, "No support for BitsPerSample=%d for RGBA",
+			t2p->tiff_bitspersample);
+		t2p->t2p_error = T2P_ERR_ERROR;
+		return 0;
+	}
+	t2p->pdf_sample = extra[0] == EXTRASAMPLE_ASSOCALPHA
+		? T2P_SAMPLE_RGBAA_TO_RGB : T2P_SAMPLE_RGBA_TO_RGB;
+	return 1;
+}
+
 /*
 	This function sets the input directory to the directory of a given
 	page and determines information about the image.  It checks
@@ -1463,13 +1539,7 @@ int t2p_cmp_t2p_page(const void* e1, const void* e2){
 static
 void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 
-	int i=0;
-	uint16* r;
-	uint16* g;
-	uint16* b;
-	uint16* a;
 	uint16 xuint16;
-	uint16* xuint16p;
 	float* xfloatp;
 
 	t2p->pdf_transcode = T2P_TRANSCODE_ENCODE;
@@ -1607,190 +1677,46 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 				} 
 			}
 			break;
-		case PHOTOMETRIC_RGB: 
-			t2p->pdf_colorspace=T2P_CS_RGB;
-			if(t2p->tiff_samplesperpixel == 3){
+		case PHOTOMETRIC_RGB:
+			t2p->pdf_colorspace = T2P_CS_RGB;
+			if (t2p->tiff_samplesperpixel == 3)
 				break;
-			}
-			if(TIFFGetField(input, TIFFTAG_INDEXED, &xuint16)){
-				if(xuint16==1)
-					goto photometric_palette;
-			}
-			if(t2p->tiff_samplesperpixel > 3) {
-				if(t2p->tiff_samplesperpixel == 4) {
-					t2p->pdf_colorspace = T2P_CS_RGB;
-					if(TIFFGetField(input,
-							TIFFTAG_EXTRASAMPLES,
-							&xuint16, &xuint16p)
-					   && xuint16 == 1) {
-						if(xuint16p[0] == EXTRASAMPLE_ASSOCALPHA){
-							if( t2p->tiff_bitspersample != 8 )
-							{
-							    TIFFError(
-								    TIFF2PDF_MODULE, 
-								    "No support for BitsPerSample=%d for RGBA",
-								    t2p->tiff_bitspersample);
-							    t2p->t2p_error = T2P_ERR_ERROR;
-							    return;
-							}
-							t2p->pdf_sample=T2P_SAMPLE_RGBAA_TO_RGB;
-							break;
-						}
-						if(xuint16p[0] == EXTRASAMPLE_UNASSALPHA){
-							if( t2p->tiff_bitspersample != 8 )
-							{
-							    TIFFError(
-								    TIFF2PDF_MODULE, 
-								    "No support for BitsPerSample=%d for RGBA",
-								    t2p->tiff_bitspersample);
-							    t2p->t2p_error = T2P_ERR_ERROR;
-							    return;
-							}
-							t2p->pdf_sample=T2P_SAMPLE_RGBA_TO_RGB;
-							break;
-						}
-						TIFFWarning(
-							TIFF2PDF_MODULE, 
-							"RGB image %s has 4 samples per pixel, assuming RGBA",
-							TIFFFileName(input));
-							break;
-					}
-					t2p->pdf_colorspace=T2P_CS_CMYK;
-					t2p->pdf_switchdecode ^= 1;
-					TIFFWarning(
-						TIFF2PDF_MODULE, 
-						"RGB image %s has 4 samples per pixel, assuming inverse CMYK",
-					TIFFFileName(input));
-					break;
-				} else {
-					TIFFError(
-						TIFF2PDF_MODULE, 
-						"No support for RGB image %s with %u samples per pixel", 
-						TIFFFileName(input), 
-						t2p->tiff_samplesperpixel);
-					t2p->t2p_error = T2P_ERR_ERROR;
-					break;
-				}
+			if (TIFFGetField(input, TIFFTAG_INDEXED, &xuint16) && xuint16 == 1) {
+				if (!t2p_read_palette(t2p, input, 0))
+					return;
+			} else if (t2p->tiff_samplesperpixel == 4) {
+				if (!t2p_read_rgb_extra(t2p, input))
+					return;
 			} else {
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"No support for RGB image %s with %u samples per pixel", 
-					TIFFFileName(input), 
-					t2p->tiff_samplesperpixel);
+				TIFFError(TIFF2PDF_MODULE,
+					"No support for RGB image %s with %u samples per pixel",
+					TIFFFileName(input), t2p->tiff_samplesperpixel);
 				t2p->t2p_error = T2P_ERR_ERROR;
-				break;
 			}
-		case PHOTOMETRIC_PALETTE: 
-			photometric_palette:
-			if(t2p->tiff_samplesperpixel!=1){
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"No support for palettized image %s with not one sample per pixel", 
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
+			break;
+		case PHOTOMETRIC_PALETTE:
+			if (!t2p_read_palette(t2p, input, 0))
 				return;
-			}
-			t2p->pdf_colorspace=T2P_CS_RGB | T2P_CS_PALETTE;
-			t2p->pdf_palettesize=0x0001<<t2p->tiff_bitspersample;
-			if(!TIFFGetField(input, TIFFTAG_COLORMAP, &r, &g, &b)){
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"Palettized image %s has no color map", 
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			} 
-			if(t2p->pdf_palette != NULL){
-				_TIFFfree(t2p->pdf_palette);
-				t2p->pdf_palette=NULL;
-			}
-			t2p->pdf_palette = (unsigned char*)
-				_TIFFmalloc(TIFFSafeMultiply(tmsize_t,t2p->pdf_palettesize,3));
-			if(t2p->pdf_palette==NULL){
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"Can't allocate %u bytes of memory for t2p_read_tiff_image, %s", 
-					t2p->pdf_palettesize, 
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			}
-			for(i=0;i<t2p->pdf_palettesize;i++){
-				t2p->pdf_palette[(i*3)]  = (unsigned char) (r[i]>>8);
-				t2p->pdf_palette[(i*3)+1]= (unsigned char) (g[i]>>8);
-				t2p->pdf_palette[(i*3)+2]= (unsigned char) (b[i]>>8);
-			}
-			t2p->pdf_palettesize *= 3;
 			break;
 		case PHOTOMETRIC_SEPARATED:
-			if(TIFFGetField(input, TIFFTAG_INDEXED, &xuint16)){
-				if(xuint16==1){
-						goto photometric_palette_cmyk;
-				}
-			}
-			if( TIFFGetField(input, TIFFTAG_INKSET, &xuint16) ){
-				if(xuint16 != INKSET_CMYK){
-					TIFFError(
-						TIFF2PDF_MODULE, 
-						"No support for %s because its inkset is not CMYK",
-						TIFFFileName(input) );
-					t2p->t2p_error = T2P_ERR_ERROR;
+			if (TIFFGetField(input, TIFFTAG_INDEXED, &xuint16) && xuint16 == 1) {
+				if (!t2p_read_palette(t2p, input, 1))
 					return;
-				}
+				break;
 			}
-			if(t2p->tiff_samplesperpixel==4){
-				t2p->pdf_colorspace=T2P_CS_CMYK;
-			} else {
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"No support for %s because it has %u samples per pixel",
-					TIFFFileName(input), 
-					t2p->tiff_samplesperpixel);
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			}
-			break;
-			photometric_palette_cmyk:
-			if(t2p->tiff_samplesperpixel!=1){
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"No support for palettized CMYK image %s with not one sample per pixel", 
+			if (TIFFGetField(input, TIFFTAG_INKSET, &xuint16) && xuint16 != INKSET_CMYK) {
+				TIFFError(TIFF2PDF_MODULE, "No support for %s because its inkset is not CMYK",
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return;
 			}
-			t2p->pdf_colorspace=T2P_CS_CMYK | T2P_CS_PALETTE;
-			t2p->pdf_palettesize=0x0001<<t2p->tiff_bitspersample;
-			if(!TIFFGetField(input, TIFFTAG_COLORMAP, &r, &g, &b, &a)){
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"Palettized image %s has no color map", 
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			} 
-			if(t2p->pdf_palette != NULL){
-				_TIFFfree(t2p->pdf_palette);
-				t2p->pdf_palette=NULL;
-			}
-			t2p->pdf_palette = (unsigned char*) 
-				_TIFFmalloc(TIFFSafeMultiply(tmsize_t,t2p->pdf_palettesize,4));
-			if(t2p->pdf_palette==NULL){
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"Can't allocate %u bytes of memory for t2p_read_tiff_image, %s", 
-					t2p->pdf_palettesize, 
-					TIFFFileName(input));
+			if (t2p->tiff_samplesperpixel != 4) {
+				TIFFError(TIFF2PDF_MODULE, "No support for %s because it has %u samples per pixel",
+					TIFFFileName(input), t2p->tiff_samplesperpixel);
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return;
 			}
-			for(i=0;i<t2p->pdf_palettesize;i++){
-				t2p->pdf_palette[(i*4)]  = (unsigned char) (r[i]>>8);
-				t2p->pdf_palette[(i*4)+1]= (unsigned char) (g[i]>>8);
-				t2p->pdf_palette[(i*4)+2]= (unsigned char) (b[i]>>8);
-				t2p->pdf_palette[(i*4)+3]= (unsigned char) (a[i]>>8);
-			}
-			t2p->pdf_palettesize *= 4;
+			t2p->pdf_colorspace = T2P_CS_CMYK;
 			break;
 		case PHOTOMETRIC_YCBCR:
 			t2p->pdf_colorspace=T2P_CS_RGB;

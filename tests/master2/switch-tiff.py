@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Exercise the embedded converter with a configured TIFF build and optionally a reference."""
+import argparse
+import io
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+from PIL import Image
+from pypdf import PdfReader
+
+
+def compile_converter(source, build, exe):
+    def flags(name, fallback=""):
+        return shlex.split(os.environ.get(name, fallback))
+
+    subprocess.run([*flags("CC", "cc"), "-O2", "-Wno-deprecated-declarations",
+                    "-DHAVE_CONFIG_H", "-I", build, "-I", source / "tools",
+                    *flags("CPPFLAGS"), *flags("TIFF_CFLAGS"),
+                    Path(__file__).with_suffix(".c").resolve(), source / "tools/tiff2pdf.c",
+                    *flags("LDFLAGS"), *flags("TIFF_LIBS", "-ltiff"), "-lm", "-o", exe],
+                   check=True)
+
+
+def convert(image, *options):
+    def run(exe):
+        subprocess.run([exe, image, "out.pdf", "-e", "20261230000000", *options],
+                       check=True, stdout=subprocess.PIPE)
+        return Path("out.pdf").read_bytes()
+
+    data = run("./current")
+    if args.baseline and data != run("./reference"):
+        raise AssertionError(f"PDF bytes differ for {image} with {options}")
+    page, = PdfReader(io.BytesIO(data)).pages
+    return [obj.get_object() for obj in page["/Resources"]["/XObject"].values()]
+
+
+def colors():
+    base = Image.frombytes("RGB", (37, 29), bytes(range(256)) * 13)
+    for mode, space in (("RGB", "/DeviceRGB"), ("RGBA", "/DeviceRGB"),
+                        ("RGBa", "/DeviceRGB"), ("CMYK", "/DeviceCMYK"),
+                        ("P", "/Indexed"), ("L", "/DeviceGray")):
+        image = base.convert("RGBA" if mode == "RGBa" else mode)
+        image.save("colors.tif")
+        if mode == "RGBa":
+            subprocess.run(["./current", "--associate", "colors.tif"], check=True)
+            with Image.open("colors.tif") as check:
+                assert check.tag_v2[338] == (1,)
+        obj, = convert("colors.tif", "-d")
+        cs = obj["/ColorSpace"]
+        assert (cs[0] if isinstance(cs, list) else cs) == space, (mode, cs)
+        assert (obj["/Width"], obj["/Height"]) == base.size
+    print("PASS TIFF photometric selection, both alpha modes, CMYK, palette and gray")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path, help="directory containing config.h")
+    parser.add_argument("--baseline", type=Path, help="reference source tree with matching configuration")
+    args = parser.parse_args()
+    build = args.build.resolve()
+    with tempfile.TemporaryDirectory() as work:
+        compile_converter(Path(__file__).resolve().parents[2], build, Path(work) / "current")
+        if args.baseline:
+            compile_converter(args.baseline.resolve(), build, Path(work) / "reference")
+        os.chdir(work)
+        colors()

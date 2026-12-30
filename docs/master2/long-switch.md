@@ -95,3 +95,23 @@ The full profile also compares cropped TIFF scanlines with PBM, PGM
 and PPM output and checks the TIFF metadata. Against 46a91b3, output
 bytes and verbose format messages matched in 34 full and 22 small
 cases at each of the two ddjvu revisions.
+
+## Factor TIFF palette and extra-sample handling out of the color switch
+
+[tiff2pdf.c, line 1595](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/tiff2pdf.c#L1595)
+had long RGB, palette and separated-color branches (72, 41 and 69
+lines). A shared palette reader interleaves high bytes from the color
+maps. A second helper handles both alpha modes and the inverse CMYK
+fallback. Indexed input no longer jumps between cases.
+
+The test builds a small driver for the embedded converter. Run with
+a TIFF-enabled Linux build, libtiff development files, Pillow and
+pypdf. It checks RGB, associated and unassociated alpha, ordinary CMYK,
+indexed RGB and gray. With `--baseline` it also compares each entire
+PDF against the original converter using identical options and a fixed
+creation date. Omit that argument for standalone checks. The unusual
+four-channel indexed TIFF path lacks a representative sample.
+
+```sh
+python3 tests/master2/switch-tiff.py "$BUILD" --baseline "$BASE"
+```
