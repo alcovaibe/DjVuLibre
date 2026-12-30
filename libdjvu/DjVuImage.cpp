@@ -1096,6 +1096,136 @@ DjVuImage::get_pixmap(const GRect &rect, int subsample,
 typedef GP<GBitmap>(DjVuImage::*BImager)(const GRect&,int,int) const;
 typedef GP<GPixmap>(DjVuImage::*PImager)(const GRect&,int,double,GPixel) const;
 
+// A second interpolation after integer subsampling softens thin strokes.
+// For moderate reductions integrate native pixel coverage directly. Keep
+// coordinates relative to the whole page so adjacent tiles agree exactly.
+enum { max_area_reduction=12 };
+
+static bool
+area_reduction(int w, int h, int rw, int rh)
+{
+  return rw>0 && rh>0 && rw<w && rh<h &&
+         w<=65535 && h<=65535 && max_area_reduction*rw>=w && max_area_reduction*rh>=h;
+}
+
+struct Coverage
+{
+  int first, last, start, end;
+
+  Coverage() {}
+  Coverage(int pos, int src, int dst)
+  {
+    unsigned int left=(unsigned int)pos*src;
+    unsigned int right=left+src;
+    first=left/dst;
+    last=(right-1)/dst;
+    start=dst-left%dst;
+    end=1+(right-1)%dst;
+  }
+
+  int weight(int pos, int dst) const
+  {
+    return pos==first ? start : (pos==last ? end : dst);
+  }
+};
+
+struct AreaSum
+{
+  unsigned long long r, g, b;
+  AreaSum() : r(0), g(0), b(0) {}
+  void add(unsigned char ink, unsigned int weight)
+  {
+    if (ink) r+=weight;
+  }
+  void add(GPixel pixel, unsigned int weight)
+  {
+    const unsigned long long k=weight;
+    r+=pixel.r*k;
+    g+=pixel.g*k;
+    b+=pixel.b*k;
+  }
+  void store(unsigned char &ink, unsigned int size) const
+  {
+    ink=(unsigned char)((r*255+size/2)/size);
+  }
+  void store(GPixel &pixel, unsigned int size) const
+  {
+    pixel.r=(unsigned char)((r+size/2)/size);
+    pixel.g=(unsigned char)((g+size/2)/size);
+    pixel.b=(unsigned char)((b+size/2)/size);
+  }
+};
+
+// Limit each native band to about two million pixels. The one-pixel
+// overlap at a fractional boundary supplies both neighbouring rows.
+template<class Image, class Fetch>
+static bool
+area_scale(Image &out, const Fetch &fetch, const GRect &rect,
+           int w, int h, int rw, int rh)
+{
+  if (rect.width()<=0 || rect.height()<=0)
+    return false;
+  GTArray<Coverage> columns(rect.xmin,rect.xmax-1);
+  for (int x=rect.xmin; x<rect.xmax; ++x)
+    columns[x]=Coverage(x,w,rw);
+  const int left=columns[rect.xmin].first;
+  const int right=columns[rect.xmax-1].last+1;
+  const int band=(int)(((2097152/(right-left))-1)*(long long)rh/h);
+  const unsigned int size=(unsigned int)w*h;
+  for (int first=rect.ymin; first<rect.ymax; )
+    {
+      int end=first+band;
+      if (end>rect.ymax) end=rect.ymax;
+      int bottom=Coverage(first,h,rh).first;
+      int top=Coverage(end-1,h,rh).last+1;
+      GP<Image> src=fetch(GRect(left,bottom,right-left,top-bottom));
+      if (!src) return false;
+      for (int y=first; y<end; ++y)
+        {
+          const Coverage cy(y,h,rh);
+          typedef typename Fetch::Sample Sample;
+          const Image &input=*src;
+          const Sample *lines[max_area_reduction+1];
+          unsigned int weights[max_area_reduction+1];
+          for (int j=cy.first; j<=cy.last; ++j)
+            {
+              lines[j-cy.first]=input[j-bottom];
+              weights[j-cy.first]=cy.weight(j,rh);
+            }
+          Sample *row=out[y-rect.ymin];
+          for (int x=rect.xmin; x<rect.xmax; ++x)
+            {
+              const Coverage &cx=columns[x];
+              AreaSum sum;
+              for (int j=0; j<=cy.last-cy.first; ++j)
+                for (int i=cx.first; i<=cx.last; ++i)
+                  sum.add(lines[j][i-left],weights[j]*cx.weight(i,rw));
+              sum.store(row[x-rect.xmin],size);
+            }
+        }
+      first=end;
+    }
+  return true;
+}
+
+struct BitmapBand
+{
+  typedef unsigned char Sample;
+  const DjVuImage &image;
+  BImager get;
+  GP<GBitmap> operator()(const GRect &r) const { return (image.*get)(r,1,1); }
+};
+
+struct PixmapBand
+{
+  typedef GPixel Sample;
+  const DjVuImage &image;
+  PImager get;
+  double gamma;
+  GPixel white;
+  GP<GPixmap> operator()(const GRect &r) const { return (image.*get)(r,1,gamma,white); }
+};
+
 static GP<GBitmap>
 do_bitmap(const DjVuImage &dimg, BImager get,
           const GRect &inrect, const GRect &inall, int align )
@@ -1132,6 +1262,16 @@ do_bitmap(const DjVuImage &dimg, BImager get,
             return bm->rotate(dimg.get_rotate());
         else
 	        return NULL;
+    }
+  if (area_reduction(w,h,rw,rh))
+    {
+      const BitmapBand fetch={dimg,get};
+      const int border=((zrect.width()+align-1)&~(align-1))-zrect.width();
+      GP<GBitmap> bm=GBitmap::create(zrect.height(),zrect.width(),border);
+      bm->set_grays(256);
+      if (!area_scale(*bm,fetch,zrect,w,h,rw,rh))
+        return 0;
+      return bm->rotate(dimg.get_rotate());
     }
   // Find best reduction
   for (red=15; red>1; red--)
@@ -1197,6 +1337,14 @@ do_pixmap(const DjVuImage &dimg, PImager get,
             return pm->rotate(dimg.get_rotate());
         else
             return NULL;
+    }
+  if (area_reduction(w,h,rw,rh))
+    {
+      const PixmapBand fetch={dimg,get,gamma,white};
+      GP<GPixmap> pm=GPixmap::create(zrect.height(),zrect.width());
+      if (!area_scale(*pm,fetch,zrect,w,h,rw,rh))
+        return 0;
+      return pm->rotate(dimg.get_rotate());
     }
   // These reductions usually go faster (improve!)
   static int fastred[] = { 12,6,4,3,2,1 };
