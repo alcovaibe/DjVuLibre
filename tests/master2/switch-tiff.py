@@ -69,6 +69,20 @@ def jpeg_strips():
     print("PASS JPEG strip encoding, RGB and gray, default and explicit quality")
 
 
+def jpeg_tiles():
+    subprocess.run(["./current", "--rgb-tiles", "tiles.tif"], check=True)
+    objects = convert("tiles.tif", "-j", "-q", "88")
+    sizes = [(16, 16), (16, 16), (7, 16), (16, 9), (16, 9), (7, 9)]
+    assert len(objects) == len(sizes)
+    for obj, size in zip(objects, sizes):
+        assert obj["/Filter"] == "/DCTDecode"
+        assert (obj["/Width"], obj["/Height"]) == size
+        with Image.open(io.BytesIO(obj.get_data())) as decoded:
+            decoded.load()
+            assert decoded.mode == "RGB" and decoded.size == size
+    print("PASS JPEG tile encoding, full, right, bottom and corner tiles")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path, help="directory containing config.h")
@@ -82,3 +96,4 @@ if __name__ == "__main__":
         os.chdir(work)
         colors()
         jpeg_strips()
+        jpeg_tiles()

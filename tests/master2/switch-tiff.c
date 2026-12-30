@@ -22,6 +22,33 @@ static int associate_alpha(const char *file)
     return !ok;
 }
 
+/* Six tiles include a partial column, row and corner. */
+static int rgb_tiles(const char *file)
+{
+    unsigned char pixels[16 * 16 * 3];
+    int i, ok = 1;
+    TIFF *image = TIFFOpen(file, "w");
+    if (!image)
+        return 1;
+    TIFFSetField(image, TIFFTAG_IMAGEWIDTH, 39);
+    TIFFSetField(image, TIFFTAG_IMAGELENGTH, 25);
+    TIFFSetField(image, TIFFTAG_TILEWIDTH, 16);
+    TIFFSetField(image, TIFFTAG_TILELENGTH, 16);
+    TIFFSetField(image, TIFFTAG_BITSPERSAMPLE, 8);
+    TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, 3);
+    TIFFSetField(image, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+    TIFFSetField(image, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    for (i = 0; i < 6; ++i) {
+        int j;
+        for (j = 0; j < (int)sizeof(pixels); ++j)
+            pixels[j] = (unsigned char)(13 * j + 31 * i);
+        if (TIFFWriteEncodedTile(image, i, pixels, TIFFTileSize(image)) < 0)
+            ok = 0;
+    }
+    TIFFClose(image);
+    return !ok;
+}
+
 int main(int argc, char **argv)
 {
     TIFF *input;
@@ -31,6 +58,8 @@ int main(int argc, char **argv)
         return 2;
     if (strcmp(argv[1], "--associate") == 0)
         return associate_alpha(argv[2]);
+    if (strcmp(argv[1], "--rgb-tiles") == 0)
+        return rgb_tiles(argv[2]);
     input = TIFFOpen(argv[1], "r");
     if (!input)
         return 1;

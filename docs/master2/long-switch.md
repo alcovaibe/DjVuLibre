@@ -124,3 +124,12 @@ levels first, enable JPEG, then set the table mode, color conversion and
 quality. The caller retains its original buffer cleanup on codec failure.
 The converter check above now decodes RGB and gray JPEG streams with
 default quality and quality 88 and compares the PDFs with 46a91b3.
+
+## Share JPEG settings with the TIFF tile writer
+
+[tiff2pdf.c, line 3317](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/tiff2pdf.c#L3317)
+repeated 35 lines of JPEG configuration. Reuse the strip helpers,
+retaining the tile writer's existing compression call and write-result
+check. Run the same converter test on a 39×25 RGB page made of six
+16×16 tiles. It checks full tiles and clipped right, bottom and corner
+tiles by decoding each JPEG and reading its PDF dimensions.
