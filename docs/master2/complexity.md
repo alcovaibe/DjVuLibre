@@ -1,7 +1,8 @@
 # Function complexity after the C++11 migration
 
-The [third pass](#third-pass-at-4333771) brings 50 functions within the
-review threshold. The first two passes below record earlier measurements.
+The [fourth pass](#fourth-pass-at-6dcaf9e) brought every measured
+function within the review threshold. The earlier sections retain the
+measurements for their respective revisions.
 
 ## First pass at d26db61
 
@@ -479,3 +480,167 @@ These counts are independent of Lizard's per-function CCN.
 
 `make distcheck` passed. The gzip, bzip2 and xz source archives contained
 the same 480 files, including all 457 tracked files.
+
+## Fourth pass at 6dcaf9e
+
+The starting point is [master2 at 6dcaf9e](https://github.com/alcovaibe/DjVuLibre/commit/6dcaf9ec8b8d7ffeb3555d1cb6ec5eb563fbcd43).
+Lizard 1.26.2 scanned `libdjvu`, `tools` and `xmltools` in C++ mode
+on both revisions. The threshold is strictly greater than 15. No files
+or functions were excluded. All 46 original signatures are present and
+all newly measured helpers are within the threshold.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Functions counted | 3,957 | 3,998 |
+| CCN above 15 | 46 | 0 |
+| Maximum CCN | 20 | 15 |
+
+### Rechecking the threshold
+
+Use the [analysis setup](analysis-tools.md) with a fresh report directory.
+The assertion also rejects an empty scan. Lizard is a separate developer
+check and adds no dependency to the build.
+
+```sh
+python3 tests/master2/analyze.py "$report" --only lizard
+python3 - "$report/summary.json" <<'CHECK'
+import json, sys
+with open(sys.argv[1]) as source:
+    result = json.load(source)["lizard"]
+if not result["functions"] or result["ccn_above_15"] or result["maximum_ccn"] > 15:
+    raise SystemExit(result)
+CHECK
+```
+
+### Function measurements
+
+The table gives original source locations, in descending order of CCN.
+Match rows of `complexity.csv` by relative path and full signature
+(columns seven and nine). Column two gives the CCN and column ten gives
+the start line. This distinguishes the editor overloads and the tool
+entry points.
+
+| Rank | Source and original line | Function | Before | After |
+| ---: | --- | --- | ---: | ---: |
+| 1 | `tools/cjb2.cpp:479` | `read_tiff_page` | 20 | 13 |
+| 2 | `tools/djvused.cpp:2341` | `main` | 20 | 5 |
+| 3 | `tools/tiff2pdf.c:150` | `getopt` | 20 | 15 |
+| 4 | `tools/tiff2pdf.c:3672` | `t2p_write_pdf_info` | 20 | 3 |
+| 5 | `libdjvu/ByteStream.cpp:602` | `ByteStream::Stdio::init` | 19 | 9 |
+| 6 | `libdjvu/DjVuAnno.cpp:1320` | `DjVuANT::encode_raw` | 19 | 15 |
+| 7 | `libdjvu/DjVuInfo.cpp:96` | `DjVuInfo::decode` | 19 | 13 |
+| 8 | `libdjvu/DjVuMessageLite.cpp:352` | `substitute_fields` | 19 | 13 |
+| 9 | `libdjvu/ddjvuapi.cpp:1239` | `ddjvu_document_get_fileinfo_imp` | 19 | 15 |
+| 10 | `tools/csepdjvu.cpp:409` | `BufferByteStream::read_ps_string` | 19 | 9 |
+| 11 | `tools/csepdjvu.cpp:592` | `CRLEImage::CRLEImage` | 19 | 7 |
+| 12 | `tools/tiff2pdf.c:1526` | `t2p_can_join_jpeg_strips` | 19 | 14 |
+| 13 | `libdjvu/DjVuImage.cpp:575` | `DjVuImage::is_legal_compound` | 18 | 14 |
+| 14 | `libdjvu/GIFFManager.cpp:339` | `GIFFManager::add_chunk` | 18 | 14 |
+| 15 | `libdjvu/IW44EncodeCodec.cpp:1301` | `encode_wavelet_chunk` | 18 | 13 |
+| 16 | `tools/djvuserve.cpp:356` | `main` | 18 | 3 |
+| 17 | `libdjvu/BSEncodeByteStream.cpp:662` | `_BSort::run` | 17 | 15 |
+| 18 | `libdjvu/DjVuDocument.cpp:563` | `DjVuDocument::check_unnamed_files` | 17 | 15 |
+| 19 | `libdjvu/DjVuImage.cpp:1581` | `DjVuImage::writeXMLPage` | 17 | 15 |
+| 20 | `libdjvu/DjVuToPS.cpp:1610` | `write_level_one` | 17 | 13 |
+| 21 | `libdjvu/GContainer.h:538` | `GArrayTemplate<TYPE>::sort` | 17 | 14 |
+| 22 | `libdjvu/GPixmap.cpp:1581` | `GPixmap::stencil` | 17 | 8 |
+| 23 | `libdjvu/IW44EncodeCodec.cpp:903` | `IW44Image::Codec::Encode::encode_prepare` | 17 | 8 |
+| 24 | `libdjvu/ddjvuapi.cpp:923` | `ddjvu_document_s::want_pageinfo` | 17 | 9 |
+| 25 | `libdjvu/miniexp.cpp:1982` | `read_symbol_or_number` | 17 | 4 |
+| 26 | `tools/csepdjvu.cpp:530` | `CRLEImage::read_integer` | 17 | 8 |
+| 27 | `tools/jb2-components.h:18` | `jb2::group_runs_by_ccid` | 17 | 7 |
+| 28 | `tools/tiff2pdf.c:2114` | `t2p_read_tiff_size_tile` | 17 | 9 |
+| 29 | `libdjvu/DjVmDir.cpp:656` | `DjVmDir::insert_file` | 16 | 14 |
+| 30 | `libdjvu/DjVuDocEditor.cpp:529` | `DjVuDocEditor::insert_file` | 16 | 11 |
+| 31 | `libdjvu/DjVuDocument.cpp:422` | `DjVuDocument::init_thread` | 16 | 15 |
+| 32 | `libdjvu/DjVuDocument.cpp:1443` | `DjVuDocument::request_data` | 16 | 15 |
+| 33 | `libdjvu/DjVuDumpHelper.cpp:288` | `display_chunks` | 16 | 9 |
+| 34 | `libdjvu/DjVuToPS.cpp:1035` | `write_pattern_blits` | 16 | 11 |
+| 35 | `libdjvu/DjVuToPS.cpp:1935` | `DjVuToPS::print_image` | 16 | 13 |
+| 36 | `libdjvu/GMapAreas.cpp:475` | `GMapPoly::does_side_cross_rect` | 16 | 10 |
+| 37 | `libdjvu/GPixmap.cpp:1161` | `GPixmap::downsample43` | 16 | 1 |
+| 38 | `libdjvu/GPixmap.cpp:1251` | `GPixmap::upsample23` | 16 | 1 |
+| 39 | `libdjvu/GScaler.cpp:594` | `GPixmapScaler::scale` | 16 | 10 |
+| 40 | `libdjvu/GString.cpp:1046` | `GStringRep::substr` | 16 | 11 |
+| 41 | `libdjvu/ddjvuapi.cpp:3975` | `anno_fgetc` | 16 | 14 |
+| 42 | `tools/bzz.cpp:118` | `main` | 16 | 9 |
+| 43 | `tools/csepdjvu.cpp:1191` | `Comments::textflush` | 16 | 10 |
+| 44 | `tools/djvuextract.cpp:130` | `extract_chunk` | 16 | 8 |
+| 45 | `tools/djvused.cpp:553` | `print_size` | 16 | 11 |
+| 46 | `tools/tiff2pdf.c:5011` | `t2p_write_pdf` | 16 | 12 |
+
+### Implementation and mandatory tests
+
+Run `make check` in both [native build profiles](cxx11.md). The following
+checks extend existing test targets. Cross builds compile them and skip
+execution. The full profile also exercises TIFF, JPEG and XML support.
+
+* **Directory and document handling.** Directory insertion now counts
+  preceding pages during the search for the physical position. Legacy
+  navigation, pending component pools and editor validation have distinct
+  helpers. [Document checks](../../tests/master2/lizard-documents.cpp)
+  insert pages around a dictionary, reopen a bundle and check component
+  lengths and rejection of an unrelated URL.
+* **C API and annotations.** Both directory formats use the same
+  page-information trigger logic. File information still respects the
+  caller's structure size. The [C client](../../tests/master2/print-options.c)
+  checks a short prefix with sentinel pointers and reads a single-page
+  file from memory. Its legacy annotation contains a raw tab, an unknown
+  escape and an escaped quotation mark.
+* **Streams, text and IFF.** The [IFF tests](../../tests/master2/iff-manager.cpp)
+  cover borrowed streams, update modes, short INFO records, orientations,
+  parent creation and nested dumps. [Text tests](../../tests/master2/lizard-text.cpp)
+  cover bounded and relative byte ranges, adjacent MiniExp tokens, field
+  substitutions, geometry and annotation alignment.
+* **Images and codecs.** Both fixed-ratio scaling operations emit 3 by 3
+  blocks. A partial input repeats the last valid row or column before
+  filtering. The output is cropped after filtering. The [codec checks](../../tests/master2/lizard-codecs.cpp)
+  compare full and partial results, exercise the general scaler and
+  stencil and sort ranges with repeated keys and a negative lower bound.
+  The array template keeps the 51-element insertion sort cutoff.
+  The BZZ and IW44 changes separate sorting, coefficient selection and
+  stopping decisions. PostScript pattern output uses one intersection
+  test for the first and all subsequent shapes.
+* **Tools.** The [executable checks](../../tests/master2/build-check.sh)
+  cover R6 input, OCR coordinates and escapes, IW44 extraction and sizes,
+  BZZ standard streams, CGI redirects and a download HEAD request. A
+  bitonal TIFF round trip runs when the codec is available. The [TIFF
+  test](../../tests/master2/tiff-page.c) checks grouped options, attached
+  arguments, the copyright fallback, escaped metadata, an explicit
+  subject override, strip markers and the PDF cross-reference offset.
+  Tile and whole-image streams share the PDF object and length writer.
+  Color resources are emitted before the image objects.
+
+### Validation against 6dcaf9e
+
+Repeat the [comparison commands](#reproduce-the-checks) with separate
+installations. Both Linux x86-64 builds passed `make check` before and
+after the changes. Installed smoke tests passed in both revisions
+(20 groups with codecs, 16 in the minimal build).
+
+| Comparison | Result |
+| --- | --- |
+| Six DjVu documents | Pixels and extracted text matched across 219 pages. |
+| PDF and TIFF | 657 PDF page comparisons and 14 TIFF groups passed. The bundled option parser also passed the TIFF test with the system getopt and unistd headers disabled in a separate build. |
+| JB2 | 87 pairs of encoded documents and lossless rasters matched in each profile. |
+| PostScript | 55 outputs matched after removing creation timestamps. |
+| One-off codec comparisons | 7,156 scaled regions, 332 array sorts, 200 IW44 encodes, 1,200 regional decodes, 100 JB2 cases, 2,400 raster operations and 48 BZZ streams matched. |
+| Additional text checks | 40 serialized XML imports and the Unicode and MiniExp outputs matched. |
+| Linux ABI | All 2,864 dynamic and 2,867 distinct static definitions matched by name and type. 72 vtables and 262 class sizes and alignments matched in C++11 and C++17. All 38 header probes passed. |
+| Windows cross builds | Export sets matched on x86 (3,052), x64 (3,053) and ARM64 (3,055). DLL imports resolved for 17 tools and a C client per architecture. No native Windows execution was performed. |
+| Local analysis | The configured clang-tidy rules produced no diagnostics for 80 translation units and the C++11 and C++17 header runs. ShellCheck passed for five scripts. |
+
+The supported installed headers and C++11 build requirement are unchanged.
+C11 and C++98 clients built with upstream 3.5.28, 3.5.29 and 3.5.30.1
+ran with the new shared library. The API 23 comparison matched all 152 C
+and 25 C++ MiniExp definitions. The previously documented 90 other
+definitions and [private cache limitations](cxx11.md#private-cache-clients)
+remain outside that guarantee. The sort check also ran with the original
+3.5.30.1 headers in C++98 mode. The fork's internal `GContainer.h` already
+uses `[[noreturn]]` and requires C++11 for a strict build.
+
+The [five CodeQL maintainability queries](../../tests/master2/quality.qls)
+reported the same 50 classes with many dependencies. The measured count
+for `ddjvu_document_s` went from 39 to 35. `GMapImpl` went from 11 to 12,
+within the variation observed in the previous pass. These class-level
+results are independent of the per-function Lizard threshold.

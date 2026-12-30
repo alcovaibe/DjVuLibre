@@ -157,10 +157,10 @@ sandbox. Its limits apply independently of the [library checks](p0.md).
 
 ## Local static analysis
 
-The [third Lizard pass](complexity.md#third-pass-at-4333771) reduced
-the number of functions above CCN 15 from 96 to 46. The maximum fell
-from 30 to 20. The report lists each selected function, its measurements
-and the mandatory regression checks.
+The [fourth Lizard pass](complexity.md#fourth-pass-at-6dcaf9e) brought
+all 46 remaining functions within the review threshold. Lizard 1.26.2
+counted 3,998 functions with a maximum CCN of 15. The report lists each
+change, the mandatory tests and the compatibility checks.
 
 The [fourth dependency review](dependencies.md#fourth-pass-after-75c0d6a)
 records 65 findings before and 50 after, with 15 classes reaching ten
