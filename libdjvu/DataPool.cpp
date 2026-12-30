@@ -409,7 +409,7 @@ FCPools::get_pool(const GURL &url, int start, int length)
       for(pos=plist;pos;++pos)
       {
         DataPool &pool=*plist[pos];
-        if(start == pool.start && (length < 0 || (length == pool.length)))
+        if(start == pool.range.start && (length < 0 || (length == pool.range.length)))
         {
           retval=plist[pos];
           break;
@@ -714,20 +714,11 @@ public:
    void              dec(void);
 };
 
-#define DATAPOOL_INIT eof_flag(false),stop_flag(false), \
-    stop_blocked_flag(false), \
-    add_at(0),start(0),length(-1)
-
 void
 DataPool::init(void)
 {
   DEBUG_MSG("DataPool::init(): Initializing\n");
   DEBUG_MAKE_INDENT(3);
-  start=0; length=-1; add_at=0;
-  eof_flag=false;
-  stop_flag=false;
-  stop_blocked_flag=false;
-
   active_readers=new Counter;
   block_list=0;
   G_TRY
@@ -746,7 +737,7 @@ DataPool::init(void)
   G_ENDCATCH;
 }
 
-DataPool::DataPool(void) : DATAPOOL_INIT {}
+DataPool::DataPool(void) {}
 
 GP<DataPool>
 DataPool::create(void)
@@ -877,14 +868,14 @@ DataPool::connect(const GP<DataPool> & pool_in, int start_in, int length_in)
    if (start_in<0) G_THROW( ERR_MSG("DataPool.neg_start") );
 
    pool=pool_in;
-   start=start_in;
-   length=length_in;
+   range.start=start_in;
+   range.length=length_in;
 
       // The following will work for length<0 too
-   if (pool->has_data(start, length))
-     eof_flag=true;
+   if (pool->has_data(range.start, range.length))
+     read_state.eof=true;
    else
-     pool->add_trigger(start, length, static_trigger_cb, this);
+     pool->add_trigger(range.start, range.length, static_trigger_cb, this);
 
    data=0;
 
@@ -896,9 +887,9 @@ DataPool::connect(const GP<DataPool> & pool_in, int start_in, int length_in)
    {
       GP<Trigger> t=triggers_list[pos];
       int tlength=t->length;
-      if (tlength<0 && length>0)
-        tlength=length-t->start;
-      pool->add_trigger(start+t->start, tlength, t->callback, t->cl_data);
+      if (tlength<0 && range.length>0)
+        tlength=range.length-t->start;
+      pool->add_trigger(range.start+t->start, tlength, t->callback, t->cl_data);
    }
 }
 
@@ -937,14 +928,14 @@ DataPool::connect(const GURL &furl_in, int start_in, int length_in)
       int file_size=str->tell();
 
       furl=furl_in;
-      start=start_in;
-      length=length_in;
-      if (start>=file_size)
-        length=0;
-      else if (length<0 || start+length>=file_size)
-        length=file_size-start;
+      range.start=start_in;
+      range.length=length_in;
+      if (range.start>=file_size)
+        range.length=0;
+      else if (range.length<0 || range.start+range.length>=file_size)
+        range.length=file_size-range.start;
       
-      eof_flag=true;
+      read_state.eof=true;
       data=0;
       
       FCPools::get()->add_pool(furl, this);
@@ -969,14 +960,14 @@ DataPool::get_length(void) const
       // Or connected to a file
       // Or connected to a pool, but length was preset
    int retval=(-1);
-   if (length>=0) 
+   if (range.length>=0)
    {
-     retval=length;
+     retval=range.length;
    }else if (pool)
    {
       int plength=pool->get_length();
       if (plength>=0)
-        retval=plength-start;
+        retval=plength-range.start;
    }
    return retval;
 }
@@ -984,18 +975,18 @@ DataPool::get_length(void) const
 int
 DataPool::get_size(int dstart, int dlength) const
 {
-   if (dlength<0 && length>0)
+   if (dlength<0 && range.length>0)
    {
-      dlength=length-dstart;
+      dlength=range.length-dstart;
       if (dlength<0) return 0;
    }
    
    GP<DataPool> pool = this->pool;
    if (pool) 
-     return pool->get_size(start+dstart, dlength);
+     return pool->get_size(range.start+dstart, dlength);
    else if (furl.is_local_file_url())
    {
-      if (start+dstart+dlength>length) return length-(start+dstart);
+      if (range.start+dstart+dlength>range.length) return range.length-(range.start+dstart);
       else return dlength;
    } else
    {
@@ -1010,13 +1001,13 @@ DataPool::get_size(int dstart, int dlength) const
 
 void
 DataPool::add_data(const void * buffer, int size)
-      // This function adds data sequentially at 'add_at' position
+      // This function adds data sequentially at 'range.add_at' position
 {
    DEBUG_MSG("DataPool::add_data(): adding " << size << " bytes of data...\n");
    DEBUG_MAKE_INDENT(3);
 
-   add_data(buffer, add_at, size);
-   add_at+=size;
+   add_data(buffer, range.add_at, size);
+   range.add_at+=size;
 }
 
 void
@@ -1080,17 +1071,17 @@ DataPool::added_data(const int offset, const int size)
       // is set, the master and slave DataPools disagree regarding if
       // all data is there or not. These two lines solve the problem
   GCriticalSectionLock lock(&data_lock);
-  if (length>=0 && data->size()>=length)
+  if (range.length>=0 && data->size()>=range.length)
     set_eof();
 }
 
 bool
 DataPool::has_data(int dstart, int dlength)
 {
-   if (dlength<0 && length>0)
-     dlength=length-dstart;
-   return (pool?(pool->has_data(start+dstart, dlength))
-     :((furl.is_local_file_url())?(start+dstart+dlength<=length)
+   if (dlength<0 && range.length>0)
+     dlength=range.length-dstart;
+   return (pool?(pool->has_data(range.start+dstart, dlength))
+     :((furl.is_local_file_url())?(range.start+dstart+dlength<=range.length)
        :((dlength<0)?is_eof()
          :(block_list->get_bytes(dstart, dlength)==dlength))));
 }
@@ -1117,9 +1108,9 @@ DataPool::get_data(void * buffer, int offset, int sz, int level)
    DEBUG_MAKE_INDENT(3);
    Incrementor inc(*active_readers);
    
-   if (stop_flag)
+   if (read_state.stop)
      G_THROW( DataPool::Stop );
-   if (stop_blocked_flag && !is_eof() &&
+   if (read_state.stop_blocked && !is_eof() &&
        !has_data(offset, sz))
      G_THROW( DataPool::Stop );
    
@@ -1135,8 +1126,8 @@ DataPool::get_data(void * buffer, int offset, int sz, int level)
        DEBUG_MSG("DataPool::get_data(): from pool\n");
        DEBUG_MAKE_INDENT(3);
        int retval=0;
-       if (length>0 && offset+sz>length)
-	 sz=length-offset;
+       if (range.length>0 && offset+sz>range.length)
+	 sz=range.length-offset;
        if (sz<0)
 	 sz=0;
        for(;;)
@@ -1150,10 +1141,10 @@ DataPool::get_data(void * buffer, int offset, int sz, int level)
 	   // DataPool::Stop exception.
 	   G_TRY
 	     {
-	       if(stop_flag
-		  || (stop_blocked_flag && !is_eof() && !has_data(offset, sz)))
+	       if(read_state.stop
+		  || (read_state.stop_blocked && !is_eof() && !has_data(offset, sz)))
 		 G_THROW( DataPool::Stop );
-	       retval=pool->get_data(buffer, start+offset, sz, level+1);
+	       retval=pool->get_data(buffer, range.start+offset, sz, level+1);
 	     }
 	   G_CATCH(exc)
 	   {
@@ -1170,8 +1161,8 @@ DataPool::get_data(void * buffer, int offset, int sz, int level)
      {
        DEBUG_MSG("DataPool::get_data(): from file\n");
        DEBUG_MAKE_INDENT(3);
-       if (length>0 && offset+sz>length)
-	 sz=length-offset;
+       if (range.length>0 && offset+sz>range.length)
+	 sz=range.length-offset;
        if (sz<0)
          sz=0;
        
@@ -1186,7 +1177,7 @@ DataPool::get_data(void * buffer, int offset, int sz, int level)
              }
          }
        GCriticalSectionLock lock2(&(f->stream_lock));
-       f->stream->seek(start+offset, SEEK_SET); 
+       f->stream->seek(range.start+offset, SEEK_SET);
        return f->stream->readall(buffer, sz);
      } 
    else
@@ -1214,9 +1205,9 @@ DataPool::get_data(void * buffer, int offset, int sz, int level)
        // IFF structure of the data (which sets the 'length' variable).
        // If we attempt to read beyond the [0, length[, ZERO bytes will be
        // returned. Otherwise an ByteStream::EndOfFile exception will be thrown.
-       if (eof_flag)
+       if (read_state.eof)
          {
-           if (length>0 && offset<length) 
+           if (range.length>0 && offset<range.length)
              {
                G_THROW( ByteStream::EndOfFile );
              }
@@ -1258,7 +1249,7 @@ DataPool::get_data(void * buffer, int offset, int sz, int level)
        
        // This call to get_data() should return immediately as there MUST
        // be data in the buffer after wait_for_data(reader) returns
-       // or eof_flag should be TRUE
+       // or read_state.eof should be TRUE
        return get_data(buffer, reader->offset, reader->size, level);
      }
    return 0;
@@ -1275,16 +1266,16 @@ DataPool::wait_for_data(const GP<Reader> & reader)
 
    for(;;)
    {
-      if (stop_flag)
+      if (read_state.stop)
         G_THROW( DataPool::Stop );
       if (reader->reenter_flag)
         G_THROW( ERR_MSG("DataPool.reenter") );
-      if (eof_flag || block_list->get_bytes(reader->offset, 1))
+      if (read_state.eof || block_list->get_bytes(reader->offset, 1))
         return;
       if (pool || furl.is_local_file_url())
         return;
 
-      if (stop_blocked_flag)
+      if (read_state.stop_blocked)
         G_THROW( DataPool::Stop );
 
       DEBUG_MSG("calling event.wait()...\n");
@@ -1311,13 +1302,13 @@ DataPool::set_eof(void)
 {
    if (!furl.is_local_file_url() && !pool)
    {
-      eof_flag=true;
+      read_state.eof=true;
       
 	 // Can we set the length now?
-      if (length<0)
+      if (range.length<0)
       {
 	 GCriticalSectionLock lock(&data_lock);
-	 length=data->size();
+	 range.length=data->size();
       }
 
 	 // Wake up all readers to let them rescan the flags
@@ -1335,8 +1326,8 @@ DataPool::stop(bool only_blocked)
 	     << only_blocked << "\n");
    DEBUG_MAKE_INDENT(3);
 
-   if (only_blocked) stop_blocked_flag=true;
-   else stop_flag=true;
+   if (only_blocked) read_state.stop_blocked=true;
+   else read_state.stop=true;
    
 
    wake_up_all_readers();
@@ -1511,9 +1502,9 @@ DataPool::add_trigger(int tstart, int tlength,
 	 {
 	       // We're connected to a DataPool
 	       // Just pass the triggers down remembering it in the list
-	    if (tlength<0 && length>0) tlength=length-tstart;
+	    if (tlength<0 && range.length>0) tlength=range.length-tstart;
 	    GP<Trigger> trigger=new Trigger(tstart, tlength, callback, cl_data);
-	    pool->add_trigger(start+tstart, tlength, callback, cl_data);
+	    pool->add_trigger(range.start+tstart, tlength, callback, cl_data);
 	    GCriticalSectionLock lock(&triggers_lock);
 	    triggers_list.append(trigger);
 	 } 
@@ -1603,17 +1594,17 @@ DataPool::trigger_cb(void)
       // Connected to a pool
       // We may be here when either EOF is set on the master DataPool
       // Or when it may have learnt its length (from IFF or whatever)
-      if (pool->is_eof() || pool->has_data(start, length)) eof_flag=true;
+      if (pool->is_eof() || pool->has_data(range.start, range.length)) read_state.eof=true;
    } else if (!furl.is_local_file_url())
    {
 	    // Not connected to anything => Try to guess the length
-      if (length<0) analyze_iff();
+      if (range.length<0) analyze_iff();
       
 	    // Failed to analyze? Check, maybe it's EOF already
-      if (length<0 && is_eof())
+      if (range.length<0 && is_eof())
       {
 	       GCriticalSectionLock lock(&data_lock);
-	       length=data->size();
+	       range.length=data->size();
       }
    }
 }
@@ -1638,8 +1629,8 @@ DataPool::analyze_iff(void)
    int size;
    if ((size=iff.get_chunk(chkid)) && size>=0)
    {
-      length=size+iff.tell()-4;
-      DEBUG_MSG("Got size=" << size << ", length=" << length << "\n");
+      range.length=size+iff.tell()-4;
+      DEBUG_MSG("Got size=" << size << ", length=" << range.length << "\n");
    }
 }
 

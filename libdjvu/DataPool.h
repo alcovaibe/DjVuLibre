@@ -446,7 +446,7 @@ public:
 
 	 {\bf Note:} This function always returns #TRUE# when the #DataPool#
 	 has been initialized with a file name. */
-   bool		is_eof(void) const {return eof_flag;}
+   bool		is_eof(void) const {return read_state.eof;}
 
       /** Returns the {\em length} of data in the #DataPool#. The value
 	  returned depends on the mode of operation:
@@ -555,9 +555,13 @@ public:
 
 
 private:
-   bool		eof_flag;
-   bool		stop_flag;
-   bool		stop_blocked_flag;
+   struct ReadState
+   {
+      bool eof;
+      bool stop;
+      bool stop_blocked;
+      ReadState() : eof(false), stop(false), stop_blocked(false) {}
+   } read_state;
 
    Counter	*active_readers;
    
@@ -569,8 +573,13 @@ private:
    GP<ByteStream>	data;
    GCriticalSection	data_lock;
    BlockList		*block_list;
-   int			add_at;
-   int			start, length;
+   struct ByteRange
+   {
+      int add_at;  // next sequential write, independent of positioned writes
+      int start;   // offset in the backing pool or file
+      int length;  // -1 until known
+      ByteRange() : add_at(0), start(0), length(-1) {}
+   } range;
 
       // List of readers waiting for data
    GPList<Reader>	readers_list;

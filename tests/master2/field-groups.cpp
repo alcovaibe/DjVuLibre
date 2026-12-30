@@ -2,6 +2,7 @@
 // Exercise both inline accessors and out-of-line methods across a library boundary.
 #include "config.h"
 #include "DjVuToPS.h"
+#include "DataPool.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -32,11 +33,61 @@ static void booklet()
   puts("PASS PostScript booklet settings");
 }
 
+static void count_trigger(void *arg)
+{
+  ++*static_cast<int *>(arg);
+}
+
+static bool stopped(DataPool &pool, int pos)
+{
+  char byte;
+  G_TRY
+    {
+      pool.get_data(&byte, pos, 1);
+    }
+  G_CATCH(ex)
+    {
+      if (ex.cmp_cause(DataPool::Stop) != 0)
+        G_RETHROW;
+      return true;
+    }
+  G_ENDCATCH;
+  return false;
+}
+
+static void pool_ranges()
+{
+  int hits = 0;
+  GP<DataPool> source = DataPool::create();
+  check(!source->is_eof() && source->get_length() == -1, "Initial pool state");
+  source->add_trigger(1, 4, count_trigger, &hits);
+  source->add_data("a?", 2);
+  source->add_data("b", 1, 1);
+  check(hits == 0 && !source->has_data(1, 4), "Partial range");
+  source->add_data("cdef", 4);
+  check(hits == 1 && source->has_data(1, 4), "Sequential append and trigger");
+  source->set_eof();
+  GP<DataPool> slice = DataPool::create(source, 1, 4);
+  char bytes[8];
+  check(source->get_length() == 6 && source->is_eof() && slice->is_eof() &&
+        slice->get_data(bytes, 0, sizeof(bytes)) == 4 && !memcmp(bytes, "bcde", 4),
+        "Offset, length and EOF propagation");
+  GP<DataPool> stream = DataPool::create();
+  stream->add_data("a", 1);
+  stream->stop(true);
+  check(stream->get_data(bytes, 0, 1) == 1 && bytes[0] == 'a' && stopped(*stream, 1),
+        "Stop only blocked readers");
+  stream->stop();
+  check(stopped(*stream, 0), "Stop all readers");
+  puts("PASS data pool ranges, trigger and stop modes");
+}
+
 int main()
 {
   G_TRY
     {
       booklet();
+      pool_ranges();
     }
   G_CATCH(ex)
     {

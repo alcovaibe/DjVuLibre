@@ -24,3 +24,14 @@ fold and per-sheet adjustment together. The limit rounds up to four
 pages. The adjustment is in thousandths of a point. The test checks
 defaults, independent copies, signed alignment, ignored negative
 settings and rounding on either side of half a point.
+
+## DataPool · 19 to 15
+
+`read_state` distinguishes EOF, a request to stop every reader and a
+request to stop only blocked readers. `range` records the sequential
+append position, start in the backing source and known length. The
+group constructors replace two copies of the initialization logic.
+The existing reader and trigger locks retain their scopes.
+
+The test overwrites one byte, appends sequentially, counts a range
+callback, reads a bounded view after EOF and exercises both stop modes.
