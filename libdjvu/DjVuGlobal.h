@@ -291,7 +291,7 @@ private:
  */
 
 #ifdef __cplusplus
-# define DJVUEXTERNCAPI(x) extern "C" DJVUAPI x;
+# define DJVUEXTERNCAPI(x) extern "C" DJVUAPI x
 #else
 # define DJVUEXTERNCAPI(x) extern DJVUAPI x
 #endif

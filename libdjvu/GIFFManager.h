@@ -173,16 +173,16 @@ inline GUTF8String
 GIFFChunk::get_name(void) const { return GUTF8String(name, 4); }
 
 inline GUTF8String
-GIFFChunk::get_type(void) const { return type; };
+GIFFChunk::get_type(void) const { return type; }
 
 inline GUTF8String
-GIFFChunk::get_full_name(void) const { return get_type()+":"+get_name(); };
+GIFFChunk::get_full_name(void) const { return get_type()+":"+get_name(); }
 
 inline bool
-GIFFChunk::is_container(void) const { return type.length()!=0; };
+GIFFChunk::is_container(void) const { return type.length()!=0; }
 
 inline TArray<char>
-GIFFChunk::get_data(void) const { return data; };
+GIFFChunk::get_data(void) const { return data; }
 
 inline
 GIFFChunk::GIFFChunk(void) { name[0]=0; }

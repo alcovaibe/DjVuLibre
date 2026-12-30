@@ -214,7 +214,7 @@ private:
 //@}
    
 inline
-DjVuFileCache::Item::Item(void) : time(::time(0)) {};
+DjVuFileCache::Item::Item(void) : time(::time(0)) {}
 
 inline
 DjVuFileCache::Item::Item(const GP<DjVuFile> & xfile) :
