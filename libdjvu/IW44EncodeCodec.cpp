@@ -1312,7 +1312,130 @@ IWBitmap::Encode::close_codec(void)
   IWBitmap::close_codec();
 }
 
-int  
+namespace {
+
+// References keep the progressive counters in their original encoder.
+// In particular, account for headers before testing the byte target.
+struct ChunkPosition
+{
+  int &slices;
+  int &serial;
+  int &bytes;
+};
+
+// A pixmap may be encoded without chrominance (CRCBnone). It still uses
+// the pixmap progress labels and writes a PM44 form.
+struct ChromaEncoding
+{
+  IW44Image::Codec::Encode *cb, *cr;
+  const int &delay;
+  const int &half;
+  bool has_maps;
+};
+
+void
+write_chunk_headers(const GP<ByteStream> &out, int serial, int nslices,
+                    const IW44Image::Map &map, const ChromaEncoding *chroma)
+{
+  IW44Image::PrimaryHeader primary;
+  primary.serial = serial;
+  primary.slices = nslices;
+  primary.encode(out);
+  if (serial != 0)
+    return;
+
+  IW44Image::SecondaryHeader secondary;
+  secondary.major = IWCODEC_MAJOR;
+  secondary.minor = IWCODEC_MINOR;
+  if (!chroma || !chroma->has_maps)
+    secondary.major |= 0x80;
+  secondary.encode(out);
+
+  IW44Image::TertiaryHeader tertiary;
+  tertiary.xhi = (map.iw >> 8) & 0xff;
+  tertiary.xlo = map.iw & 0xff;
+  tertiary.yhi = (map.ih >> 8) & 0xff;
+  tertiary.ylo = map.ih & 0xff;
+  tertiary.crcbdelay = 0;
+  if (chroma)
+    {
+      tertiary.crcbdelay = chroma->half ? 0x00 : 0x80;
+      if (chroma->delay >= 0)
+        tertiary.crcbdelay |= chroma->delay;
+    }
+  tertiary.encode(out);
+}
+
+int
+encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
+                     ChunkPosition pos, IW44Image::Codec::Encode &y,
+                     const float &db_frac, const ChromaEncoding *chroma)
+{
+  pos.bytes += sizeof(IW44Image::PrimaryHeader);
+  if (pos.serial == 0)
+    pos.bytes += sizeof(IW44Image::SecondaryHeader) + sizeof(IW44Image::TertiaryHeader);
+
+  int flag = 1;
+  int nslices = 0;
+  GP<ByteStream> payload = ByteStream::create();
+  DJVU_PROGRESS_TASK(chunk, chroma ? "encode pixmap chunk" : "encode chunk",
+                     parm.slices-pos.slices);
+  {
+    // The ZP codec must finish flushing the stream before the payload is copied.
+    float estdb = -1.0;
+    GP<ZPCodec> zp = ZPCodec::create(payload, true, true);
+    while (flag)
+      {
+        if (parm.decibels>0 && estdb>=parm.decibels)
+          break;
+        if (parm.bytes>0 && payload->tell()+pos.bytes>=parm.bytes)
+          break;
+        if (parm.slices>0 && nslices+pos.slices>=parm.slices)
+          break;
+        DJVU_PROGRESS_RUN(chunk, (1+nslices-pos.slices)|0xf);
+        flag = y.code_slice(*zp);
+        if (flag && parm.decibels>0 &&
+            (y.curband==0 || estdb>=parm.decibels-DECIBEL_PRUNE))
+          estdb = y.estimate_decibel(db_frac);
+        if (chroma && chroma->cr && chroma->cb && pos.slices+nslices>=chroma->delay)
+          {
+            flag |= chroma->cb->code_slice(*zp);
+            flag |= chroma->cr->code_slice(*zp);
+          }
+        ++nslices;
+      }
+  }
+  write_chunk_headers(out, pos.serial, nslices, y.map, chroma);
+  payload->seek(0);
+  out->copy(*payload);
+  pos.bytes += payload->tell();
+  pos.slices += nslices;
+  ++pos.serial;
+  return flag;
+}
+
+void
+encode_iw44_form(IW44Image &encoder, IFFByteStream &iff, int nchunks,
+                 const IWEncoderParms *parms, IW44Image::ImageType type)
+{
+  const bool pixmap = type == IW44Image::COLOR;
+  iff.put_chunk(pixmap ? "FORM:PM44" : "FORM:BM44", 1);
+  DJVU_PROGRESS_TASK(iff, pixmap ? "encode pixmap chunk" : "encode iff chunk", nchunks);
+  int flag = 1;
+  for (int i=0; flag && i<nchunks; ++i)
+    {
+      DJVU_PROGRESS_RUN(iff, i+1);
+      iff.put_chunk(pixmap ? "PM44" : "BM44");
+      flag = encoder.encode_chunk(iff.get_bytestream(), parms[i]);
+      iff.close_chunk();
+    }
+  iff.close_chunk();
+  encoder.close_codec();
+}
+
+} // namespace
+
+int
 IWBitmap::Encode::encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parm)
 {
   // Check
@@ -1326,83 +1449,16 @@ IWBitmap::Encode::encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parm)
     cslice = cserial = cbytes = 0;
     ycodec_enc = new Codec::Encode(*ymap);
   }
-  // Adjust cbytes
-  cbytes += sizeof(struct IW44Image::PrimaryHeader);
-  if (cserial == 0)
-    cbytes += sizeof(struct IW44Image::SecondaryHeader) + sizeof(struct IW44Image::TertiaryHeader);
-  // Prepare zcoded slices
-  int flag = 1;
-  int nslices = 0;
-  GP<ByteStream> gmbs=ByteStream::create();
-  ByteStream &mbs=*gmbs;
-  DJVU_PROGRESS_TASK(chunk,"encode chunk",parm.slices-cslice);
-  {
-    float estdb = -1.0;
-    GP<ZPCodec> gzp=ZPCodec::create(gmbs, true, true);
-    ZPCodec &zp=*gzp;
-    while (flag)
-      {
-        if (parm.decibels>0  && estdb>=parm.decibels)
-          break;
-        if (parm.bytes>0  && mbs.tell()+cbytes>=parm.bytes)
-          break;
-        if (parm.slices>0 && nslices+cslice>=parm.slices)
-          break;
-        DJVU_PROGRESS_RUN(chunk, (1+nslices-cslice)|0xf);
-        flag = ycodec_enc->code_slice(zp);
-        if (flag && parm.decibels>0.0)
-          if (ycodec_enc->curband==0 || estdb>=parm.decibels-DECIBEL_PRUNE)
-            estdb = ycodec_enc->estimate_decibel(db_frac);
-        nslices++;
-      }
-  }
-  // Write primary header
-  struct IW44Image::PrimaryHeader primary;
-  primary.serial = cserial;
-  primary.slices = nslices;
-  primary.encode(gbs);
-  // Write auxilliary headers
-  if (cserial == 0)
-    {
-      struct IW44Image::SecondaryHeader secondary;
-      secondary.major = IWCODEC_MAJOR + 0x80;
-      secondary.minor = IWCODEC_MINOR;
-      secondary.encode(gbs);
-      struct IW44Image::TertiaryHeader tertiary;
-      tertiary.xhi = (ymap->iw >> 8) & 0xff;
-      tertiary.xlo = (ymap->iw >> 0) & 0xff;
-      tertiary.yhi = (ymap->ih >> 8) & 0xff;
-      tertiary.ylo = (ymap->ih >> 0) & 0xff;
-      tertiary.crcbdelay = 0;
-      tertiary.encode(gbs);
-    }
-  // Write slices
-  mbs.seek(0);
-  gbs->copy(mbs);
-  // Return
-  cbytes  += mbs.tell();
-  cslice  += nslices;
-  cserial += 1;
-  return flag;
+  const ChunkPosition pos = {cslice, cserial, cbytes};
+  return encode_wavelet_chunk(gbs, parm, pos, *ycodec_enc, db_frac, nullptr);
 }
 
-void 
+void
 IWBitmap::Encode::encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderParms *parms)
 {
   if (ycodec_enc)
     G_THROW( ERR_MSG("IW44Image.left_open1") );
-  int flag = 1;
-  iff.put_chunk("FORM:BM44", 1);
-  DJVU_PROGRESS_TASK(iff,"encode iff chunk",nchunks);
-  for (int i=0; flag && i<nchunks; i++)
-    {
-      DJVU_PROGRESS_RUN(iff,i+1);
-      iff.put_chunk("BM44");
-      flag = encode_chunk(iff.get_bytestream(),parms[i]);
-      iff.close_chunk();
-    }
-  iff.close_chunk();
-  close_codec();
+  encode_iw44_form(*this, iff, nchunks, parms, GRAY);
 }
 
 GP<IW44Image>
@@ -1500,18 +1556,7 @@ IWPixmap::Encode::encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderPar
 {
   if (ycodec_enc)
     G_THROW( ERR_MSG("IW44Image.left_open3") );
-  int flag = 1;
-  iff.put_chunk("FORM:PM44", 1);
-  DJVU_PROGRESS_TASK(iff,"encode pixmap chunk", nchunks);
-  for (int i=0; flag && i<nchunks; i++)
-    {
-      DJVU_PROGRESS_RUN(iff,i+1);
-      iff.put_chunk("PM44");
-      flag = encode_chunk(iff.get_bytestream(), parms[i]);
-      iff.close_chunk();
-    }
-  iff.close_chunk();
-  close_codec();
+  encode_iw44_form(*this, iff, nchunks, parms, COLOR);
 }
 
 void 
@@ -1544,72 +1589,10 @@ IWPixmap::Encode::encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parm)
     }
   }
 
-  // Adjust cbytes
-  cbytes += sizeof(struct IW44Image::PrimaryHeader);
-  if (cserial == 0)
-    cbytes += sizeof(struct IW44Image::SecondaryHeader) + sizeof(struct IW44Image::TertiaryHeader);
-  // Prepare zcodec slices
-  int flag = 1;
-  int nslices = 0;
-  GP<ByteStream> gmbs=ByteStream::create();
-  ByteStream &mbs=*gmbs;
-  DJVU_PROGRESS_TASK(chunk, "encode pixmap chunk", parm.slices-cslice);
-  {
-    float estdb = -1.0;
-    GP<ZPCodec> gzp=ZPCodec::create(gmbs, true, true);
-    ZPCodec &zp=*gzp;
-    while (flag)
-      {
-        if (parm.decibels>0  && estdb>=parm.decibels)
-          break;
-        if (parm.bytes>0  && mbs.tell()+cbytes>=parm.bytes)
-          break;
-        if (parm.slices>0 && nslices+cslice>=parm.slices)
-          break;
-        DJVU_PROGRESS_RUN(chunk,(1+nslices-cslice)|0xf);
-        flag = ycodec_enc->code_slice(zp);
-        if (flag && parm.decibels>0)
-          if (ycodec_enc->curband==0 || estdb>=parm.decibels-DECIBEL_PRUNE)
-            estdb = ycodec_enc->estimate_decibel(db_frac);
-        if (crcodec_enc && cbcodec_enc && cslice+nslices>=crcb_delay)
-          {
-            flag |= cbcodec_enc->code_slice(zp);
-            flag |= crcodec_enc->code_slice(zp);
-          }
-        nslices++;
-      }
-  }
-  // Write primary header
-  struct IW44Image::PrimaryHeader primary;
-  primary.serial = cserial;
-  primary.slices = nslices;
-  primary.encode(gbs);
-  // Write secondary header
-  if (cserial == 0)
-    {
-      struct IW44Image::SecondaryHeader secondary;
-      secondary.major = IWCODEC_MAJOR;
-      secondary.minor = IWCODEC_MINOR;
-      if (! (crmap && cbmap))
-        secondary.major |= 0x80;
-      secondary.encode(gbs);
-      struct IW44Image::TertiaryHeader tertiary;
-      tertiary.xhi = (ymap->iw >> 8) & 0xff;
-      tertiary.xlo = (ymap->iw >> 0) & 0xff;
-      tertiary.yhi = (ymap->ih >> 8) & 0xff;
-      tertiary.ylo = (ymap->ih >> 0) & 0xff;
-      tertiary.crcbdelay = (crcb_half ? 0x00 : 0x80);
-      tertiary.crcbdelay |= (crcb_delay>=0 ? crcb_delay : 0x00);
-      tertiary.encode(gbs);
-    }
-  // Write slices
-  mbs.seek(0);
-  gbs->copy(mbs);
-  // Return
-  cbytes  += mbs.tell();
-  cslice  += nslices;
-  cserial += 1;
-  return flag;
+  const ChunkPosition pos = {cslice, cserial, cbytes};
+  const ChromaEncoding chroma = {cbcodec_enc, crcodec_enc, crcb_delay,
+                                 crcb_half, crmap && cbmap};
+  return encode_wavelet_chunk(gbs, parm, pos, *ycodec_enc, db_frac, &chroma);
 }
 
 // code_slice

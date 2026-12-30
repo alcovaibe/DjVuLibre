@@ -1260,167 +1260,248 @@ IWBitmap::~IWBitmap()
   close_codec();
 }
 
+namespace {
+using WaveletMap = IW44Image::Map;
+using WaveletCodec = IW44Image::Codec;
+
+// Views of the original members, borrowed for a single call. Allocation
+// updates the owner immediately, including when a later allocation fails.
+struct DecodePlane
+{
+  WaveletMap *&map;
+  WaveletCodec *&codec;
+};
+
+struct ChromaPlanes
+{
+  DecodePlane cb, cr;
+  int &delay, &half;
+};
+
+void open_planes(const GP<ByteStream> &input, DecodePlane y, ChromaPlanes *color)
+{
+  IW44Image::SecondaryHeader version;
+  version.decode(input);
+  const int major = version.major & 0x7f;
+  if (major != IWCODEC_MAJOR)
+    G_THROW(color ? ERR_MSG("IW44Image.incompat_codec2") : ERR_MSG("IW44Image.incompat_codec"));
+  if (version.minor > IWCODEC_MINOR)
+    G_THROW(color ? ERR_MSG("IW44Image.recent_codec2") : ERR_MSG("IW44Image.recent_codec"));
+
+  IW44Image::TertiaryHeader size;
+  size.decode(input, major, version.minor);
+  const bool gray = (version.major & 0x80) != 0;
+  if (!color && !gray)
+    G_THROW(ERR_MSG("IW44Image.has_color"));
+  const int w = (size.xhi << 8) | size.xlo;
+  const int h = (size.yhi << 8) | size.ylo;
+  if (color)
+    {
+      color->delay = gray ? -1 : (size.crcbdelay & 0x7f);
+      color->half = version.minor >= 2 && !(size.crcbdelay & 0x80);
+    }
+  assert(!y.map && !y.codec);
+  y.map = new WaveletMap(w, h);
+  y.codec = new WaveletCodec::Decode(*y.map);
+  if (color && !gray)
+    {
+      color->cb.map = new WaveletMap(w, h);
+      color->cr.map = new WaveletMap(w, h);
+      color->cb.codec = new WaveletCodec::Decode(*color->cb.map);
+      color->cr.codec = new WaveletCodec::Decode(*color->cr.map);
+    }
+}
+
+int decode_wavelet_chunk(const GP<ByteStream> &input, int &serial, int &slice,
+                         DecodePlane y, ChromaPlanes *color = nullptr)
+{
+  if (!y.codec)
+    {
+      slice = serial = 0;
+      delete y.map;
+      y.map = nullptr;
+    }
+  IW44Image::PrimaryHeader header;
+  header.decode(input);
+  if (header.serial != serial)
+    G_THROW(color ? ERR_MSG("IW44Image.wrong_serial2") : ERR_MSG("IW44Image.wrong_serial"));
+  const int end = slice + header.slices;
+  if (serial == 0)
+    open_planes(input, y, color);
+
+  assert(y.map && y.codec);
+  GP<ZPCodec> coder = ZPCodec::create(input, false, true);
+  ZPCodec &zp = *coder;
+  int more = 1;
+  while (more && slice < end)
+    {
+      more = y.codec->code_slice(zp);
+      if (color && color->cr.codec && color->cb.codec && color->delay <= slice)
+        {
+          more |= color->cb.codec->code_slice(zp);
+          more |= color->cr.codec->code_slice(zp);
+        }
+      ++slice;
+    }
+  ++serial;
+  return end;
+}
+
+void decode_wavelet_form(IW44Image &image, IFFByteStream &iff, int limit,
+                         bool open, bool color)
+{
+  if (open)
+    G_THROW(color ? ERR_MSG("IW44Image.left_open4") : ERR_MSG("IW44Image.left_open2"));
+  GUTF8String id;
+  iff.get_chunk(id);
+  if (id != "FORM:BM44" && !(color && id == "FORM:PM44"))
+    G_THROW(color ? ERR_MSG("IW44Image.corrupt_BM44_2") : ERR_MSG("IW44Image.corrupt_BM44"));
+  while (limit > 0 && iff.get_chunk(id))
+    {
+      --limit;
+      if (id == "BM44" || (color && id == "PM44"))
+        image.decode_chunk(iff.get_bytestream());
+      iff.close_chunk();
+    }
+  iff.close_chunk();
+  image.close_codec();
+}
+
+float checked_db_fraction(float fraction, const char *error)
+{
+  if (fraction > 0 && fraction <= 1)
+    return fraction;
+  G_THROW(error);
+}
+
+int bucket_percent(const WaveletMap *y, const WaveletMap *cb = nullptr,
+                   const WaveletMap *cr = nullptr)
+{
+  const WaveletMap *planes[] = {y, cb, cr};
+  int buckets = 0, maximum = 0;
+  for (const WaveletMap *plane : planes)
+    if (plane)
+      {
+        buckets += plane->get_bucket_count();
+        maximum += 64 * plane->nb;
+      }
+  return 100 * buckets / (maximum ? maximum : 1);
+}
+
+unsigned int map_bytes(const WaveletMap *map)
+{
+  return map ? map->get_memory_usage() : 0;
+}
+
+// A regional reconstruction has its own wavelet boundary conditions.
+void reconstruct_plane(WaveletMap &map, int subsample, const GRect *rect,
+                       signed char *out, int stride, int step, int fast = 0)
+{
+  if (rect)
+    map.image(subsample, *rect, out, stride, step, fast);
+  else
+    map.image(out, stride, step, fast);
+}
+
+GP<GBitmap> render_gray(WaveletMap *map, int subsample = 1, const GRect *rect = nullptr)
+{
+  if (!map)
+    return 0;
+  const int w = rect ? rect->width() : map->iw;
+  const int h = rect ? rect->height() : map->ih;
+  GP<GBitmap> bitmap = GBitmap::create(h, w);
+  reconstruct_plane(*map, subsample, rect, reinterpret_cast<signed char *>((*bitmap)[0]),
+                    bitmap->rowsize(), 1);
+  for (int i = 0; i < h; ++i)
+    {
+      unsigned char *row = (*bitmap)[i];
+      const signed char *samples = reinterpret_cast<const signed char *>(row);
+      for (int j = 0; j < w; ++j)
+        row[j] = samples[j] + 128;
+    }
+  bitmap->set_grays(256);
+  return bitmap;
+}
+
+GP<GPixmap> render_rgb(WaveletMap *y, WaveletMap *cb, WaveletMap *cr, int delay, int half,
+                       int subsample = 1, const GRect *rect = nullptr)
+{
+  if (!y)
+    return 0;
+  const int w = rect ? rect->width() : y->iw;
+  const int h = rect ? rect->height() : y->ih;
+  GP<GPixmap> pixmap = GPixmap::create(h, w);
+  signed char *ptr = reinterpret_cast<signed char *>((*pixmap)[0]);
+  const int step = sizeof(GPixel);
+  const int stride = pixmap->rowsize() * step;
+  reconstruct_plane(*y, subsample, rect, ptr, stride, step);
+  if (cb && cr && delay >= 0)
+    {
+      reconstruct_plane(*cb, subsample, rect, ptr + 1, stride, step, half);
+      reconstruct_plane(*cr, subsample, rect, ptr + 2, stride, step, half);
+      IW44Image::Transform::Decode::YCbCr_to_RGB((*pixmap)[0], w, h, pixmap->rowsize());
+    }
+  else
+    for (int i = 0; i < h; ++i)
+      {
+        GPixel *row = (*pixmap)[i];
+        for (int j = 0; j < w; ++j)
+          {
+            const int gray = 127 - *reinterpret_cast<const signed char *>(&row[j]);
+            row[j].b = row[j].g = row[j].r = gray;
+          }
+      }
+  return pixmap;
+}
+} // namespace
+
 int
 IWBitmap::get_percent_memory(void) const
 {
-  int buckets = 0;
-  int maximum = 0;
-  if (ymap) 
-    {
-      buckets += ymap->get_bucket_count();
-      maximum += 64 * ymap->nb;
-    }
-  return 100*buckets/ (maximum ? maximum : 1);
+  return bucket_percent(ymap);
 }
 
 unsigned int
 IWBitmap::get_memory_usage(void) const
 {
-  unsigned int usage = sizeof(GBitmap);
-  if (ymap)
-    usage += ymap->get_memory_usage();
-  return usage;
+  return sizeof(GBitmap) + map_bytes(ymap);
 }
 
-
-GP<GBitmap> 
+GP<GBitmap>
 IWBitmap::get_bitmap(void)
 {
-  // Check presence of data
-  if (ymap == 0)
-    return 0;
-  // Perform wavelet reconstruction
-  int w = ymap->iw;
-  int h = ymap->ih;
-  GP<GBitmap> pbm = GBitmap::create(h, w);
-  ymap->image((signed char*)(*pbm)[0],pbm->rowsize());
-  // Shift image data
-  for (int i=0; i<h; i++)
-    {
-      unsigned char *urow = (*pbm)[i];
-      signed char *srow = (signed char*)urow;
-      for (int j=0; j<w; j++)
-        urow[j] = (int)(srow[j]) + 128;
-    }
-  pbm->set_grays(256);
-  return pbm;
+  return render_gray(ymap);
 }
-
 
 GP<GBitmap>
 IWBitmap::get_bitmap(int subsample, const GRect &rect)
 {
-  if (ymap == 0)
-    return 0;
-  // Allocate bitmap
-  int w = rect.width();
-  int h = rect.height();
-  GP<GBitmap> pbm = GBitmap::create(h,w);
-  ymap->image(subsample, rect, (signed char*)(*pbm)[0],pbm->rowsize());
-  // Shift image data
-  for (int i=0; i<h; i++)
-    {
-      unsigned char *urow = (*pbm)[i];
-      signed char *srow = (signed char*)urow;
-      for (int j=0; j<w; j++)
-        urow[j] = (int)(srow[j]) + 128;
-    }
-  pbm->set_grays(256);
-  return pbm;
+  return render_gray(ymap, subsample, &rect);
 }
-
 
 int
 IWBitmap::decode_chunk(GP<ByteStream> gbs)
 {
-  // Open
-  if (! ycodec)
-  {
-    cslice = cserial = 0;
-    delete ymap;
-    ymap = 0;
-  }
-  // Read primary header
-  struct IW44Image::PrimaryHeader primary;
-  primary.decode(gbs);
-  if (primary.serial != cserial)
-    G_THROW( ERR_MSG("IW44Image.wrong_serial") );
-  int nslices = cslice + primary.slices;
-  // Read auxilliary headers
-  if (cserial == 0)
-    {
-      struct IW44Image::SecondaryHeader secondary;
-      secondary.decode(gbs);
-      if ((secondary.major & 0x7f) != IWCODEC_MAJOR)
-        G_THROW( ERR_MSG("IW44Image.incompat_codec") );
-      if (secondary.minor > IWCODEC_MINOR)
-        G_THROW( ERR_MSG("IW44Image.recent_codec") );
-      // Read tertiary header
-      struct IW44Image::TertiaryHeader tertiary;
-      tertiary.decode(gbs, secondary.major & 0x7f, secondary.minor);
-      if (! (secondary.major & 0x80))
-        G_THROW( ERR_MSG("IW44Image.has_color") );
-      // Create ymap and ycodec
-      int w = (tertiary.xhi << 8) | tertiary.xlo;
-      int h = (tertiary.yhi << 8) | tertiary.ylo;
-      assert(! ymap);
-      ymap = new Map(w, h);
-      assert(! ycodec);
-      ycodec = new Codec::Decode(*ymap);
-    }
-  // Read data
-  assert(ymap);
-  assert(ycodec);
-  GP<ZPCodec> gzp=ZPCodec::create(gbs, false, true);
-  ZPCodec &zp=*gzp;
-  int flag = 1;
-  while (flag && cslice<nslices)
-    {
-      flag = ycodec->code_slice(zp);
-      cslice++;
-    }
-  // Return
-  cserial += 1;
-  return nslices;
+  return decode_wavelet_chunk(gbs, cserial, cslice, {ymap, ycodec});
 }
 
-void 
+void
 IWBitmap::parm_dbfrac(float frac)
 {
-  if (frac>0 && frac<=1)
-    db_frac = frac;
-  else
-    G_THROW( ERR_MSG("IW44Image.param_range") );
+  db_frac = checked_db_fraction(frac, ERR_MSG("IW44Image.param_range"));
 }
 
-
-int 
+int
 IWBitmap::get_serial(void)
 {
   return cserial;
 }
 
-void 
+void
 IWBitmap::decode_iff(IFFByteStream &iff, int maxchunks)
 {
-  if (ycodec)
-    G_THROW( ERR_MSG("IW44Image.left_open2") );
-  GUTF8String chkid;
-  iff.get_chunk(chkid);
-  if (chkid != "FORM:BM44")
-    G_THROW( ERR_MSG("IW44Image.corrupt_BM44") );
-  while (--maxchunks>=0 && iff.get_chunk(chkid))
-    {
-      if (chkid == "BM44")
-        decode_chunk(iff.get_bytestream());
-      iff.close_chunk();
-    }
-  iff.close_chunk();
-  close_codec();
+  decode_wavelet_form(*this, iff, maxchunks, ycodec != nullptr, false);
 }
-
-
-
 
 //////////////////////////////////////////////////////
 // CLASS IWENCODERPARMS
@@ -1454,194 +1535,33 @@ IWPixmap::~IWPixmap()
 int
 IWPixmap::get_percent_memory(void) const
 {
-  int buckets = 0;
-  int maximum = 0;
-  if (ymap)
-    {
-      buckets += ymap->get_bucket_count();
-      maximum += 64*ymap->nb;
-    }
-  if (cbmap)
-    {
-      buckets += cbmap->get_bucket_count();
-      maximum += 64*cbmap->nb;
-    }
-  if (crmap)
-    {
-      buckets += crmap->get_bucket_count();
-      maximum += 64*crmap->nb;
-    }
-  return 100*buckets/ (maximum ? maximum : 1);
+  return bucket_percent(ymap, cbmap, crmap);
 }
 
 unsigned int
 IWPixmap::get_memory_usage(void) const
 {
-  unsigned int usage = sizeof(GPixmap);
-  if (ymap)
-    usage += ymap->get_memory_usage();
-  if (cbmap)
-    usage += cbmap->get_memory_usage();
-  if (crmap)
-    usage += crmap->get_memory_usage();
-  return usage;
+  return sizeof(GPixmap) + map_bytes(ymap) + map_bytes(cbmap) + map_bytes(crmap);
 }
 
-
-GP<GPixmap> 
+GP<GPixmap>
 IWPixmap::get_pixmap(void)
 {
-  // Check presence of data
-  if (ymap == 0)
-    return 0;
-  // Allocate pixmap
-  int w = ymap->iw;
-  int h = ymap->ih;
-  GP<GPixmap> ppm = GPixmap::create(h, w);
-  // Perform wavelet reconstruction
-  signed char *ptr = (signed char*) (*ppm)[0];
-  int rowsep = ppm->rowsize() * sizeof(GPixel);
-  int pixsep = sizeof(GPixel);
-  ymap->image(ptr, rowsep, pixsep);
-  if (crmap && cbmap && crcb_delay >= 0)
-  {
-    cbmap->image(ptr+1, rowsep, pixsep, crcb_half);
-    crmap->image(ptr+2, rowsep, pixsep, crcb_half);
-  }
-  // Convert image data to RGB
-  if (crmap && cbmap && crcb_delay >= 0)
-    {
-      Transform::Decode::YCbCr_to_RGB((*ppm)[0], w, h, ppm->rowsize());
-    }
-  else
-    {
-      for (int i=0; i<h; i++)
-        {
-          GPixel *pixrow = (*ppm)[i];
-          for (int j=0; j<w; j++, pixrow++)
-            pixrow->b = pixrow->g = pixrow->r 
-              = 127 - (int)(((signed char*)pixrow)[0]);
-        }
-    }
-  // Return
-  return ppm;
+  return render_rgb(ymap, cbmap, crmap, crcb_delay, crcb_half);
 }
-
-
 
 GP<GPixmap>
 IWPixmap::get_pixmap(int subsample, const GRect &rect)
 {
-  if (ymap == 0)
-    return 0;
-  // Allocate
-  int w = rect.width();
-  int h = rect.height();
-  GP<GPixmap> ppm = GPixmap::create(h,w);
-  // Perform wavelet reconstruction
-  signed char *ptr = (signed char*) (*ppm)[0];
-  int rowsep = ppm->rowsize() * sizeof(GPixel);
-  int pixsep = sizeof(GPixel);
-  ymap->image(subsample, rect, ptr, rowsep, pixsep);
-  if (crmap && cbmap && crcb_delay >= 0)
-  {
-    cbmap->image(subsample, rect, ptr+1, rowsep, pixsep, crcb_half);
-    crmap->image(subsample, rect, ptr+2, rowsep, pixsep, crcb_half);
-  }
-  // Convert image data to RGB
-  if (crmap && cbmap && crcb_delay >= 0)
-    {
-      Transform::Decode::YCbCr_to_RGB((*ppm)[0], w, h, ppm->rowsize());
-    }
-  else
-    {
-      for (int i=0; i<h; i++)
-        {
-          GPixel *pixrow = (*ppm)[i];
-          for (int j=0; j<w; j++, pixrow++)
-            pixrow->b = pixrow->g = pixrow->r 
-              = 127 - (int)(((signed char*)pixrow)[0]);
-        }
-    }
-  // Return
-  return ppm;
+  return render_rgb(ymap, cbmap, crmap, crcb_delay, crcb_half, subsample, &rect);
 }
-
 
 int
 IWPixmap::decode_chunk(GP<ByteStream> gbs)
 {
-  // Open
-  if (! ycodec)
-  {
-      cslice = cserial = 0;
-      delete ymap;
-      ymap = 0;
-  }
-
-  // Read primary header
-  struct IW44Image::PrimaryHeader primary;
-  primary.decode(gbs);
-  if (primary.serial != cserial)
-    G_THROW( ERR_MSG("IW44Image.wrong_serial2") );
-  int nslices = cslice + primary.slices;
-  // Read secondary header
-  if (cserial == 0)
-    {
-      struct IW44Image::SecondaryHeader secondary;
-      secondary.decode(gbs);
-      if ((secondary.major & 0x7f) != IWCODEC_MAJOR)
-        G_THROW( ERR_MSG("IW44Image.incompat_codec2") );
-      if (secondary.minor > IWCODEC_MINOR)
-        G_THROW( ERR_MSG("IW44Image.recent_codec2") );
-      // Read tertiary header
-      struct IW44Image::TertiaryHeader tertiary;
-      tertiary.decode(gbs, secondary.major & 0x7f, secondary.minor);
-      // Handle header information
-      int w = (tertiary.xhi << 8) | tertiary.xlo;
-      int h = (tertiary.yhi << 8) | tertiary.ylo;
-      crcb_delay = 0;
-      crcb_half = 0;
-      if (secondary.minor>=2)
-        crcb_delay = tertiary.crcbdelay & 0x7f;
-      if (secondary.minor>=2)
-        crcb_half = (tertiary.crcbdelay & 0x80 ? 0 : 1);
-      if (secondary.major & 0x80)
-        crcb_delay = -1;
-      // Create ymap and ycodec    
-      assert(! ymap);
-      assert(! ycodec);
-      ymap = new Map(w, h);
-      ycodec = new Codec::Decode(*ymap);
-      if (crcb_delay >= 0)
-        {
-          cbmap = new Map(w, h);
-          crmap = new Map(w, h);
-          cbcodec = new Codec::Decode(*cbmap);
-          crcodec = new Codec::Decode(*crmap);
-        }
-    }
-  // Read data
-  assert(ymap);
-  assert(ycodec);
-  GP<ZPCodec> gzp=ZPCodec::create(gbs, false, true);
-  ZPCodec &zp=*gzp;
-  int flag = 1;
-  while (flag && cslice<nslices)
-    {
-      flag = ycodec->code_slice(zp);
-      if (crcodec && cbcodec && crcb_delay<=cslice)
-        {
-          flag |= cbcodec->code_slice(zp);
-          flag |= crcodec->code_slice(zp);
-        }
-      cslice++;
-    }
-  // Return
-  cserial += 1;
-  return nslices;
+  ChromaPlanes color = {{cbmap, cbcodec}, {crmap, crcodec}, crcb_delay, crcb_half};
+  return decode_wavelet_chunk(gbs, cserial, cslice, {ymap, ycodec}, &color);
 }
-
 
 int 
 IWPixmap::parm_crcbdelay(const int parm)
@@ -1654,36 +1574,19 @@ IWPixmap::parm_crcbdelay(const int parm)
 void 
 IWPixmap::parm_dbfrac(float frac)
 {
-  if (frac>0 && frac<=1)
-    db_frac = frac;
-  else
-    G_THROW( ERR_MSG("IW44Image.param_range2") );
+  db_frac = checked_db_fraction(frac, ERR_MSG("IW44Image.param_range2"));
 }
 
-int 
+int
 IWPixmap::get_serial(void)
 {
   return cserial;
 }
 
-
-void 
+void
 IWPixmap::decode_iff(IFFByteStream &iff, int maxchunks)
 {
-  if (ycodec)
-    G_THROW( ERR_MSG("IW44Image.left_open4") );
-  GUTF8String chkid;
-  iff.get_chunk(chkid);
-  if (chkid!="FORM:PM44" && chkid!="FORM:BM44")
-    G_THROW( ERR_MSG("IW44Image.corrupt_BM44_2") );
-  while (--maxchunks>=0 && iff.get_chunk(chkid))
-    {
-      if (chkid=="PM44" || chkid=="BM44")
-        decode_chunk(iff.get_bytestream());
-      iff.close_chunk();
-    }
-  iff.close_chunk();
-  close_codec();
+  decode_wavelet_form(*this, iff, maxchunks, ycodec != nullptr, true);
 }
 
 //////////////////////////////////////////////////////
