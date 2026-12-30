@@ -2,11 +2,177 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Fourth pass after 75c0d6a
+
+A fresh full build of [75c0d6a](https://github.com/alcovaibe/DjVuLibre/commit/75c0d6ab69fa99f08fe65ebf28b4c1225e4a3e7a)
+produced **65** findings. Repeating the same [five queries](../../tests/master2/quality.qls)
+on the new production sources gave **50**. All were
+`cpp/architecture/classes-with-many-dependencies`. Fifteen classes left the
+report, nine improved above the threshold and no new finding appeared.
+The threshold remains greater than ten. The four other queries returned
+zero on both revisions. This measurement covers maintainability only.
+
+### Classes that reached the threshold
+
+| Class | Before | After |
+| --- | ---: | ---: |
+| `FCPools` | 19 | 7 |
+| `DjVmDir::File` | 14 | 8 |
+| `ByteStream` | 20 | 10 |
+| `DjVuMessage` | 20 | 10 |
+| `DjVuFileCache` | 19 | 10 |
+| `DjVuAnno` | 13 | 9 |
+| `DjVuText` | 14 | 9 |
+| `GLObject` | 14 | 10 |
+| `GLParser` | 15 | 9 |
+| `GMapArea` | 13 | 10 |
+| `GPixmap` | 19 | 10 |
+| `IWBitmap` | 20 | 10 |
+| `IWPixmap` | 22 | 10 |
+| `CCImage` in cjb2 | 23 | 9 |
+| `CCImage` in cpaldjvu | 18 | 9 |
+
+### Classes with fewer dependencies still above ten
+
+| Class | Before | After |
+| --- | ---: | ---: |
+| `GIFFChunk` | 21 | 11 |
+| `GIFFManager` | 18 | 14 |
+| `DjVuMemoryPort` | 18 | 13 |
+| `DjVuPortcaster` | 39 | 34 |
+| `GMapPoly` | 19 | 18 |
+| `GStringRep` | 16 | 14 |
+| `GUTF8String` | 16 | 13 |
+| `IWBitmap::Encode` | 21 | 17 |
+| `IWPixmap::Encode` | 23 | 18 |
+
+### Code and mandatory coverage
+
+* [The stream tests](../../tests/master2/stream-structures.cpp) distinguish
+  copied from borrowed buffers, preserve positions across snapshots and
+  check bounded copies, encoding selection, descriptors and pipes.
+  File opening now shares stdio initialization and mapping fallback.
+  Directory entries separate URL interpretation from native name escaping.
+  Message catalog discovery builds the locale search order once. Tests
+  resolve a German message and the English fallback with substitutions.
+* [File pools](../../libdjvu/DataPool.cpp) retain the selected range across
+  cleanup and take a snapshot before detaching local pools. A callback can
+  unregister a pool during the traversal. [Range tests](../../tests/master2/field-groups.cpp)
+  cover matching and distinct slices. [Cache and port tests](../../tests/master2/cache-port.cpp)
+  exercise both eviction paths, callback order, alias replacement and
+  routing through cycles. The recursive lock still covers callbacks.
+* [Page chunks](../../libdjvu/DjVuPageChunks.h) share IFF traversal and
+  BZZ framing. The reader checks duplicate text before opening the
+  compressed stream. The writer flushes the encoder before closing the
+  chunk. [Annotation tests](../../tests/master2/annotation-io.cpp) cover
+  mixed compressed and plain chunks, nested lists, empty stream access
+  and duplicate text. [Map tests](../../tests/master2/header-dispatch.cpp)
+  check exact link text and ordered coordinates. [IFF tests](../../tests/master2/iff-manager.cpp)
+  check indexed siblings, property order, binary payloads and paths.
+* [String tests](../../tests/master2/string-conversion.cpp) cover named and
+  numeric XML entities, custom substitutions, negative search offsets
+  and formatting in both encodings.
+* [Pixmap tests](../../tests/master2/codec-roundtrip.cpp) cover raster
+  conversion, rotations and PPM bytes. The two IW44 image types share
+  header checks, progressive slice handling, IFF framing and plane
+  reconstruction. Full and regional transforms have different edge
+  conditions. [IW44 tests](../../tests/master2/iw44-chunks.cpp) use
+  separate reference samples for those paths and check serial errors,
+  grayscale expansion and color decoding.
+* [JB2 component operations](../../tools/jb2-components.h) group runs,
+  compute bounds, split large components and build bitmap masks for both
+  encoders. Palette grouping preserves color. Grid splitting copies the
+  original run before expanding its array. [Reading order](../../tests/master2/reading-order.py)
+  adds two cleanup cases including an empty result. [Palette tests](../../tests/master2/palette-regression.py)
+  check the blit counts for a bridge and diagonally touching colors.
+
+Five new C++ executables run under native `make check`. Four existing
+executables gained coverage. The two Python comparisons run separately
+against installed prefixes. Run the [same CodeQL commands](#reproducing-the-third-pass)
+in separate build directories with CodeQL CLI 2.27.7 and cpp-queries
+1.10.2. The tests commit precedes the implementation changes, so it
+also provides a baseline for the expanded checks.
+
+```sh
+python3 tests/master2/reading-order.py "$before" "$after"
+python3 tests/master2/palette-regression.py "$after" "$PWD"
+python3 tests/master2/abi-check.py "$before" "$after" --layout "$old_source" "$build"
+python3 tests/master2/abi-check.py --static "$before_small" "$after_small"
+python3 tests/master2/abi-check.py --from-api-23 "$upstream" "$after"
+```
+
+Here `old_source` is the C++98 layout reference described in the
+[compatibility guide](cxx11.md). Repeat the first two commands for the
+minimal prefixes and the last command for each original installation.
+
+### Compatibility and measured output
+
+* The Linux x86-64 full and minimal checks emitted 49 and 44 PASS lines
+  before, then 57 and 52 after. Installed smoke tests passed 20 and 16
+  groups in both revisions. All nine affected C++ test programs passed
+  with the earlier library and with the candidate. The original full
+  test binaries ran against the candidate without relinking.
+* All six documents matched in pixels and text. PDF comparison covered
+  657 pages. Per profile, 87 JB2 pairs, two cleanup pairs, 30 palette
+  outputs, 20 c44 files and 15 direct IW44 encodes matched byte for byte.
+  Pixmap comparisons covered 300 PNM files per profile and 20 JPEGs
+  in the full profile. The four clang-tidy rules reported zero diagnostics
+  across 80 translation units and the header checks. ShellCheck passed
+  all five scripts.
+* Against 75c0d6a, all 2,864 dynamic and 2,867 distinct static Linux
+  symbol name/type pairs matched. The installed headers stayed byte
+  identical. The 38 header probes passed. C++11 and C++17 matched
+  72 virtual tables and 262 class sizes and alignments against the C++98
+  layout reference.
+* For upstream 3.5.28, 3.5.29 and 3.5.30.1, the public tests matched
+  152 C and 25 C++ MiniExp definitions and 16 C layouts. The same
+  C11 and C++98 application binaries ran with each original library
+  and with the fork. The sets of 90 other upstream definitions absent
+  or changed in each Linux comparison stayed identical to 75c0d6a.
+  See [private C++ migration](cxx11.md#private-cache-clients) before
+  switching a client that includes headers from the source tree.
+* An intermediate LLVM-MinGW build dropped the out-of-line copy of
+  `GIFFManager::set_name`. Loading a FORM through the original setter
+  restored it. All 3,052 x86, 3,053 x64 and 3,055 ARM64 DLL exports
+  matched 75c0d6a. Imports resolved for 17 tools per target and clients
+  built with the three original header sets. The original 3.5.30.1 x64
+  client resolved all 19 imports. These are PE checks. Native Windows
+  and MSVC execution remain unverified.
+
+### Remaining work
+
+For 40 of the 50 reported locations, more than ten dependencies already
+occur in declarations. Count these with the [direct metric](#first-pass-measurements)
+over all source classes, adding the following two cases to `declared`.
+Match each SARIF location by file, line and reported total. Where multiple
+specializations match, take the smallest declaration count. This is a
+lower bound for these declarations in this build. It does not imply
+that all 40 interfaces are public or require an ABI break.
+
+```ql
+  or exists(FriendDecl fd | c.getAFriendDecl() = fd and fd.getFriend() = d)
+  or exists(NestedTypedefType td |
+    td.getDeclaringType() = c and td.getBaseType().refersTo(d))
+```
+
+Seven of the other ten locations are templates in `GContainer.h`.
+The remaining three are `GIFFChunk`, `GURL` and `IWBitmap::Encode`.
+The inline container check in `GIFFChunk` still calls a base string
+method. The OS-specific file operations in `GURL` are a candidate for
+separate testing on native platforms. Counts for template instantiations
+can vary between builds. Compare reported locations as well as totals.
+
+Two existing GIFF behaviors reproduced before and after the refactoring.
+Deleting the only `DATA` child of `FORM:TEST` removes it and then throws
+`GIFFManager.no_chunk`. Looking up `"X"` after adding that one-character
+identifier throws `GString.bad_subscript`, while the padded identifier
+`"X   "` counts one match. Both need separate fixes and regression tests.
+
 ## Third pass after 1479d7a
 
 Rebuilding [1479d7a](https://github.com/alcovaibe/DjVuLibre/commit/1479d7ab63bdae13bd144bb60c0f54e4f5db2aeb)
 gave **76** findings. The last report of 74 predates the changes to
-`ImageRecord` and `IFFByteStream`. The current result is **65**, all in
+`ImageRecord` and `IFFByteStream`. The third pass ended with **65**, all in
 `cpp/architecture/classes-with-many-dependencies`. Eleven findings
 disappeared and no new class crossed the threshold. The other four
 queries returned zero on each build.

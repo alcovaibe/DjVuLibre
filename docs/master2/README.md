@@ -164,9 +164,12 @@ functions above CCN 30 down to 15 or less. Across the tree, 100 functions
 still score between 16 and 30. The report lists each change, the mandatory
 regressions and the checks for binary compatibility.
 
-The [third dependency review](dependencies.md#third-pass-after-1479d7a)
-records 76 findings in the new baseline and 65 after the changes. It
-lists the 11 resolved classes and the mandatory tests. The
+The [fourth dependency review](dependencies.md#fourth-pass-after-75c0d6a)
+records 65 findings before and 50 after, with 15 classes reaching ten
+dependencies or fewer. It lists the added checks, the remaining classes
+and [private cache migration](cxx11.md#private-cache-clients). The
+[third review](dependencies.md#third-pass-after-1479d7a) covers the earlier
+reduction from 76 to 65. The
 [second review](dependencies.md#second-pass-after-5e861f0) documents
 the earlier XML implementation symbol changes.
 

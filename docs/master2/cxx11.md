@@ -90,6 +90,29 @@ upstream DLL were absent. This comparison checks imports by name only.
 Native Windows execution, MSVC and other distribution builds remain
 unverified.
 
+### Private cache clients
+
+The [fourth dependency review](dependencies.md#fourth-pass-after-75c0d6a)
+tested clients compiled against the internal headers of each upstream
+tag as well. On Linux x86-64 the annotation, IFF manager, IW44 and
+string clients ran unchanged with their original library and with
+the new library. That result applies to the tested operations only.
+
+A subclass of `DjVuFileCache` needs a rebuild. The three original
+headers declare `set_max_size(int)` and the class occupies 168 bytes
+in the tested builds. Both 75c0d6a and this revision use
+`set_max_size(long)` and a 176-byte class. With immediate binding, the
+[cache client](../../tests/master2/cache-port.cpp) built against each
+original fails to load with either revision of the fork. An alias for
+the setter alone would leave the wrong object size.
+
+Recompile every module that allocates, derives from or accesses this
+internal class using the same fork headers and configuration. The same
+client source passed after recompilation with C++11. Ordinary calls
+with integer arguments need no edits. A pointer to the setter must use
+the current `long` parameter type. Applications using only the two
+installed headers do not depend on this private class.
+
 ### C++11 build cleanup after 1479d7a
 
 Autoconf no longer probes built-in bool, typename, member templates,
