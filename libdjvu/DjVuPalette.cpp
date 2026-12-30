@@ -219,6 +219,52 @@ DjVuPalette::lcomp (const void *a, const void *b)
     return aa[0]-bb[0];
 }
 
+// Return the widest BGR channel. Ties prefer green, then red, then blue.
+static int
+split_channel(PBox &box)
+{
+  unsigned char low[3], high[3];
+  for (int c = 0; c < 3; ++c)
+    low[c] = high[c] = box.data[0].p[c];
+  for (int j = 1; j < box.colors; ++j)
+    for (int c = 0; c < 3; ++c)
+      {
+        low[c] = umin(low[c], box.data[j].p[c]);
+        high[c] = umax(high[c], box.data[j].p[c]);
+      }
+  int widest = 1;
+  if (high[2]-low[2] > high[widest]-low[widest])
+    widest = 2;
+  if (high[0]-low[0] > high[widest]-low[widest])
+    widest = 0;
+  box.boxsize = high[widest]-low[widest];
+  return widest;
+}
+
+// The input is sorted along the widest channel. Split at the weighted
+// median and reinsert both halves in descending population order.
+static void
+split_palette_box(GList<PBox> &boxes, GPosition p)
+{
+  PBox &lower = boxes[p];
+  int count = 0;
+  int sum = 0;
+  while (count < lower.colors-1 && sum+sum < lower.sum)
+    sum += lower.data[count++].w;
+  const PBox upper = { lower.data+count, lower.colors-count, 256, lower.sum-sum };
+  lower.colors = count;
+  lower.sum = sum;
+  GPosition q;
+  for (q = p; q; ++q)
+    if (boxes[q].sum < upper.sum)
+      break;
+  boxes.insert_before(q, upper);
+  for (q = p; q; ++q)
+    if (boxes[q].sum < lower.sum)
+      break;
+  boxes.insert_before(q, boxes, p);
+}
+
 int
 DjVuPalette::compute_palette(int maxcolors, int minboxsize)
 {
@@ -265,58 +311,17 @@ DjVuPalette::compute_palette(int maxcolors, int minboxsize)
           break;
       if (! p)
         break;
-      // Find box boundaries
       PBox &splitbox = boxes[p];
-      unsigned char pmax[3];
-      unsigned char pmin[3];
-      pmax[0] = pmin[0] = splitbox.data->p[0];
-      pmax[1] = pmin[1] = splitbox.data->p[1];
-      pmax[2] = pmin[2] = splitbox.data->p[2];
-      { // extra nesting for windows
-        for (int j=1; j<splitbox.colors; j++)
-        {
-          pmax[0] = umax(pmax[0], splitbox.data[j].p[0]);
-          pmax[1] = umax(pmax[1], splitbox.data[j].p[1]);
-          pmax[2] = umax(pmax[2], splitbox.data[j].p[2]);
-          pmin[0] = umin(pmin[0], splitbox.data[j].p[0]);
-          pmin[1] = umin(pmin[1], splitbox.data[j].p[1]);
-          pmin[2] = umin(pmin[2], splitbox.data[j].p[2]);
-        }
-      }
-      // Determine split direction and sort
-      int bl = pmax[0]-pmin[0]; 
-      int gl = pmax[1]-pmin[1];
-      int rl = pmax[2]-pmin[2];
-      splitbox.boxsize = (bl>gl ? (rl>bl ? rl : bl) : (rl>gl ? rl : gl));
+      const int channel = split_channel(splitbox);
       if (splitbox.boxsize <= minboxsize)
         continue;
-      if (gl == splitbox.boxsize)
+      if (channel == 1)
         qsort(splitbox.data, splitbox.colors, sizeof(PData), gcomp);
-      else if (rl == splitbox.boxsize)
+      else if (channel == 2)
         qsort(splitbox.data, splitbox.colors, sizeof(PData), rcomp);
       else
         qsort(splitbox.data, splitbox.colors, sizeof(PData), bcomp);
-      // Find median
-      int lowercolors = 0;
-      int lowersum = 0;
-      while (lowercolors<splitbox.colors-1 && lowersum+lowersum<splitbox.sum)
-        lowersum += splitbox.data[lowercolors++].w;
-      // Compute new boxes
-      newbox.data = splitbox.data + lowercolors;
-      newbox.colors = splitbox.colors - lowercolors;
-      newbox.sum = splitbox.sum - lowersum;
-      splitbox.colors = lowercolors;
-      splitbox.sum = lowersum;
-      // Insert boxes at proper location
-      GPosition q;
-      for (q=p; q; ++q)
-        if (boxes[q].sum < newbox.sum)
-          break;
-      boxes.insert_before(q, newbox);
-      for (q=p; q; ++q)
-        if (boxes[q].sum < splitbox.sum)
-          break;
-      boxes.insert_before(q, boxes, p);
+      split_palette_box(boxes, p);
     }
   // Fill palette array
   ncolors = 0;

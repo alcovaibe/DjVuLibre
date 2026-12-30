@@ -557,198 +557,170 @@ max(int x, int y)
   return (x > y ? x : y);
 }
 
-void 
+static bool
+outside_bitmap(const GBitmap &bm, int x, int y, int width, int height)
+{
+  return x >= width || y >= height ||
+         x + (int)bm.columns() < 0 || y + (int)bm.rows() < 0;
+}
+
+// RLE rows start with a white run, possibly of length zero. Consume the
+// whole row even when clipped so the next row starts at the correct byte.
+static void
+blit_run_row(const unsigned char *&runs, int width, unsigned char *dst,
+             int x, int columns)
+{
+  int col = 0;
+  bool black = false;
+  do
+    {
+      const int end = col + GBitmap::read_run(runs);
+      if (end > width)
+        G_THROW( ERR_MSG("GBitmap.lost_sync") );
+      if (black && dst)
+        for (int i = max(0, col+x); i < min(columns, end+x); ++i)
+          dst[i] += 1;
+      col = end;
+      black = !black;
+    }
+  while (col < width);
+}
+
+void
 GBitmap::blit(const GBitmap *bm, int x, int y)
 {
-  // Check boundaries
-  if ((x >= ncolumns)              || 
-      (y >= nrows)                 ||
-      (x + (int)bm->columns() < 0) || 
-      (y + (int)bm->rows() < 0)     )
+  if (outside_bitmap(*bm, x, y, ncolumns, nrows))
     return;
 
-  // Perform blit
   GMonitorLock lock1(monitor());
   GMonitorLock lock2(bm->monitor());
   if (bm->bytes)
     {
       if (!bytes_data)
         uncompress();
-      // Blit from bitmap
-      const unsigned char *srow = bm->bytes + bm->border;
-      unsigned char *drow = bytes_data + border + y*bytes_per_row + x;
-      for (int sr = 0; sr < bm->nrows; sr++)
+      const int left = max(0, -x);
+      const int right = min(bm->ncolumns, ncolumns-x);
+      const int limit = min(bm->nrows, nrows-y);
+      for (int row = max(0, -y); row < limit; ++row)
         {
-          if (sr+y>=0 && sr+y<nrows) 
-            {
-              int sc = max(0, -x);
-              int sc1 = min(bm->ncolumns, ncolumns-x);
-              while (sc < sc1)
-                {
-                  drow[sc] += srow[sc];
-                  sc += 1;
-                }
-            }
-          srow += bm->bytes_per_row;
-          drow += bytes_per_row;
+          const unsigned char *src = bm->bytes + bm->border + size_t(row) * bm->bytes_per_row;
+          unsigned char *dst = bytes_data + border + size_t(row+y) * bytes_per_row;
+          for (int col = left; col < right; ++col)
+            dst[col+x] += src[col];
         }
     }
   else if (bm->rle)
     {
       if (!bytes_data)
         uncompress();
-      // Blit from rle
       const unsigned char *runs = bm->rle;
-      unsigned char *drow = bytes_data + border + y*bytes_per_row + x;
-      int sr = bm->nrows - 1;
-      drow += sr * bytes_per_row;
-      int sc = 0;
-      char p = 0;
-      while (sr >= 0)
+      for (int row = bm->nrows-1; row >= 0; --row)
         {
-          const int z = read_run(runs);
-          if (sc+z > bm->ncolumns)
-            G_THROW( ERR_MSG("GBitmap.lost_sync") );
-          int nc = sc + z;
-          if (p && sr+y>=0 && sr+y<nrows) 
-            {
-              if (sc + x < 0) 
-                sc = min(-x, nc); 
-              while (sc < nc && sc + x<ncolumns)
-                drow[sc++] += 1;
-            }
-          sc = nc;
-          p = 1 - p;
-          if (sc >= bm->ncolumns) 
-            {
-              p = 0;
-              sc = 0;
-              drow -= bytes_per_row;
-              sr -= 1; 
-            }
+          unsigned char *dst = nullptr;
+          if (row+y >= 0 && row+y < nrows)
+            dst = bytes_data + border + size_t(row+y) * bytes_per_row;
+          blit_run_row(runs, bm->ncolumns, dst, x, ncolumns);
         }
     }
 }
 
+static void
+sample_bitmap_row(const unsigned char *src, int width, unsigned char *dst,
+                  int columns, int col, int fraction, int factor)
+{
+  for (int i = 0; i < width; ++i)
+    {
+      if (col >= 0 && col < columns)
+        dst[col] += src[i];
+      if (++fraction >= factor)
+        {
+          fraction = 0;
+          ++col;
+        }
+    }
+}
 
+static void
+sample_run_row(const unsigned char *&runs, int width, unsigned char *dst,
+               int columns, int col, int fraction, int factor)
+{
+  int consumed = 0;
+  bool black = false;
+  do
+    {
+      int count = GBitmap::read_run(runs);
+      consumed += count;
+      if (consumed > width)
+        G_THROW( ERR_MSG("GBitmap.lost_sync") );
+      // Split a run only at destination pixel boundaries.
+      while (dst && count > 0 && col < columns)
+        {
+          const int part = min(factor - fraction, count);
+          if (black && col >= 0)
+            dst[col] += part;
+          count -= part;
+          fraction += part;
+          if (fraction >= factor)
+            {
+              fraction = 0;
+              ++col;
+            }
+        }
+      black = !black;
+    }
+  while (consumed < width);
+}
 
-void 
+void
 GBitmap::blit(const GBitmap *bm, int xh, int yh, int subsample)
 {
-  // Use code when no subsampling is necessary
   if (subsample == 1)
     {
       blit(bm, xh, yh);
       return;
     }
-
-  // Check boundaries
-  if ((xh >= ncolumns * subsample) || 
-      (yh >= nrows * subsample)    ||
-      (xh + (int)bm->columns() < 0)   || 
-      (yh + (int)bm->rows() < 0)     )
+  if (outside_bitmap(*bm, xh, yh, ncolumns * subsample, nrows * subsample))
     return;
 
-  // Perform subsampling blit
   GMonitorLock lock1(monitor());
   GMonitorLock lock2(bm->monitor());
-  if (bm->bytes)
+  if (!bm->bytes && !bm->rle)
+    return;
+  const bool packed = !bm->bytes;
+  if (!bytes_data)
+    uncompress();
+  int row, yfrac, col, xfrac;
+  // RLE rows run from top to bottom. Raw rows start at the bottom.
+  euclidian_ratio(packed ? yh+bm->nrows-1 : yh, subsample, row, yfrac);
+  euclidian_ratio(xh, subsample, col, xfrac);
+  const unsigned char *runs = bm->rle;
+  for (int i = 0; i < bm->nrows; ++i)
     {
-      if (!bytes_data)
-        uncompress();
-      // Blit from bitmap
-      int dr, dr1, zdc, zdc1;
-      euclidian_ratio(yh, subsample, dr, dr1);
-      euclidian_ratio(xh, subsample, zdc, zdc1);
-      const unsigned char *srow = bm->bytes + bm->border;
-      unsigned char *drow = bytes_data + border + dr*bytes_per_row;
-      for (int sr = 0; sr < bm->nrows; sr++)
+      unsigned char *dst = nullptr;
+      if (row >= 0 && row < nrows)
+        dst = bytes_data + border + size_t(row) * bytes_per_row;
+      if (packed)
         {
-          if (dr>=0 && dr<nrows) 
+          sample_run_row(runs, bm->ncolumns, dst, ncolumns, col, xfrac, subsample);
+          if (--yfrac < 0)
             {
-              int dc = zdc;
-              int dc1 = zdc1;
-              for (int sc=0; sc < bm->ncolumns; sc++) 
-                {
-                  if (dc>=0 && dc<ncolumns)
-                    drow[dc] += srow[sc];
-                  if (++dc1 >= subsample) 
-                    {
-                      dc1 = 0;
-                      dc += 1;
-                    }
-                }
-            }
-          // next line in source
-          srow += bm->bytes_per_row;
-          // next line fraction in destination
-          if (++dr1 >= subsample)
-            {
-              dr1 = 0;
-              dr += 1;
-              drow += bytes_per_row;
+              yfrac = subsample-1;
+              --row;
             }
         }
-    }
-  else if (bm->rle)
-    {
-      if (!bytes_data)
-        uncompress();
-      // Blit from rle
-      int dr, dr1, zdc, zdc1;
-      euclidian_ratio(yh+bm->nrows-1, subsample, dr, dr1);
-      euclidian_ratio(xh, subsample, zdc, zdc1);
-      const unsigned char *runs = bm->rle;
-      unsigned char *drow = bytes_data + border + dr*bytes_per_row;
-      int sr = bm->nrows -1;
-      int sc = 0;
-      char p = 0;
-      int dc = zdc;
-      int dc1 = zdc1;
-      while (sr >= 0)
+      else
         {
-          int z = read_run(runs);
-          if (sc+z > bm->ncolumns)
-            G_THROW( ERR_MSG("GBitmap.lost_sync") );
-          int nc = sc + z;
-
-          if (dr>=0 && dr<nrows)
-            while (z>0 && dc<ncolumns)
-              {
-                int zd = subsample - dc1;
-                if (zd > z) 
-                  zd = z;
-                if (p && dc>=0) 
-                  drow[dc] += zd;
-                z -= zd;
-                dc1 += zd;
-                if (dc1 >= subsample)
-                  {
-                    dc1 = 0;
-                    dc += 1;
-                  }
-              }
-          // next fractional row
-          sc = nc;
-          p = 1 - p;
-          if (sc >= bm->ncolumns) 
+          if (dst)
+            sample_bitmap_row(bm->bytes + bm->border + size_t(i) * bm->bytes_per_row,
+                              bm->ncolumns, dst, ncolumns, col, xfrac, subsample);
+          if (++yfrac >= subsample)
             {
-              sc = 0;
-              dc = zdc;
-              dc1 = zdc1;
-              p = 0;
-              sr -= 1; 
-              if (--dr1 < 0)
-                {
-                  dr1 = subsample - 1;
-                  dr -= 1;
-                  drow -= bytes_per_row;
-                }
+              yfrac = 0;
+              ++row;
             }
         }
     }
 }
-
 
 
 // ------ load bitmaps

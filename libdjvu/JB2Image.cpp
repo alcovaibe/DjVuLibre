@@ -947,131 +947,84 @@ JB2Dict::JB2Codec::code_bitmap_by_cross_coding (GBitmap &bm, GBitmap &cbm,
 
 // CODE JB2DICT RECORD
 
+static JB2Dict &
+checked_dictionary(const GP<JB2Dict> &dict)
+{
+  if (!dict)
+    G_THROW( ERR_MSG("JB2Image.bad_number") );
+  return *dict;
+}
+
+static GP<GBitmap>
+prepare_shape_bitmap(JB2Shape *shape, bool encoding, int parent)
+{
+  if (!shape)
+    G_THROW( ERR_MSG("JB2Image.bad_number") );
+  if (!encoding)
+    {
+      shape->bits = GBitmap::create();
+      shape->parent = parent;
+    }
+  return shape->bits;
+}
+
 void
 JB2Dict::JB2Codec::code_record(
   int &rectype, const GP<JB2Dict> &gjim, JB2Shape *xjshp)
 {
-  GP<GBitmap> cbm;
-  GP<GBitmap> bm;
-  int shapeno = -1;
-
-  // Code record type
   code_record_type(rectype);
-  
-  // Pre-coding actions
-  switch(rectype)
+  if (rectype == NEW_MARK_LIBRARY_ONLY || rectype == MATCHED_REFINE_LIBRARY_ONLY)
     {
-    case NEW_MARK_LIBRARY_ONLY:
-    case MATCHED_REFINE_LIBRARY_ONLY:
-      {
-        if(!xjshp)
+      GP<GBitmap> bm = prepare_shape_bitmap(xjshp, encoding, -1);
+      GP<GBitmap> parent;
+      if (rectype == NEW_MARK_LIBRARY_ONLY)
         {
-          G_THROW( ERR_MSG("JB2Image.bad_number") );
+          code_absolute_mark_size(*bm, 4);
+          code_bitmap_directly(*bm);
         }
-        JB2Shape &jshp=*xjshp;
-        if (!encoding) 
+      else
         {
-          jshp.bits = GBitmap::create();
-          jshp.parent = -1;
+          JB2Dict &jim = checked_dictionary(gjim);
+          const int match = code_match_index(xjshp->parent, jim);
+          parent = jim.get_shape(xjshp->parent).bits;
+          const LibRect &l = libinfo[match];
+          code_relative_mark_size(*bm, l.right-l.left+1, l.top-l.bottom+1, 4);
+          code_bitmap_by_cross_coding(*bm, parent, xjshp->parent);
         }
-        bm = jshp.bits;
-        break;
-      }
+      if (!encoding)
+        {
+          const int shapeno = checked_dictionary(gjim).add_shape(*xjshp);
+          add_library(shapeno, *xjshp);
+          bm->compress();
+        }
+      return;
     }
-  // Coding actions
+
+  // A context reset after the initial record does not need a dictionary.
   switch (rectype)
     {
     case START_OF_DATA:
       {
-        if(!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Dict &jim=*gjim;
-        code_image_size (jim);
-        code_eventual_lossless_refinement ();
-        if (! encoding)
+        JB2Dict &jim = checked_dictionary(gjim);
+        code_image_size(jim);
+        code_eventual_lossless_refinement();
+        if (!encoding)
           init_library(jim);
         break;
       }
-    case NEW_MARK_LIBRARY_ONLY:
-      {
-        code_absolute_mark_size (*bm, 4);
-        code_bitmap_directly (*bm);
-        break;
-      }
-    case MATCHED_REFINE_LIBRARY_ONLY:
-      {
-        if(!xjshp||!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Dict &jim=*gjim;
-        JB2Shape &jshp=*xjshp;
-        int match = code_match_index (jshp.parent, jim);
-        cbm = jim.get_shape(jshp.parent).bits;
-        LibRect &l = libinfo[match];
-        code_relative_mark_size (*bm, l.right-l.left+1, l.top-l.bottom+1, 4);
-        code_bitmap_by_cross_coding (*bm, cbm, jshp.parent);
-        break;
-      }
     case PRESERVED_COMMENT:
-      {
-        if(!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Dict &jim=*gjim;
-        code_comment(jim.comment);
-        break;
-      }
+      code_comment(checked_dictionary(gjim).comment);
+      break;
     case REQUIRED_DICT_OR_RESET:
-      {
-        if (! record.gotstartrecordp)
-        {
-	  // Indicates need for a shape dictionary
-          if(!gjim)
-          {
-             G_THROW( ERR_MSG("JB2Image.bad_number") );
-          }
-	  code_inherited_shape_count(*gjim);
-        }else
-	  // Reset all numerical contexts to zero
-	  reset_numcoder();
-        break;
-      }
+      if (!record.gotstartrecordp)
+        code_inherited_shape_count(checked_dictionary(gjim));
+      else
+        reset_numcoder();
+      break;
     case END_OF_DATA:
-      {
-        break;
-      }
+      break;
     default:
-      {
-        G_THROW( ERR_MSG("JB2Image.bad_type") );
-      }
-    }
-  // Post-coding action
-  if (!encoding)
-    {
-      // add shape to dictionary
-      switch(rectype)
-        {
-        case NEW_MARK_LIBRARY_ONLY:
-        case MATCHED_REFINE_LIBRARY_ONLY:
-          {
-            if(!xjshp||!gjim)
-            {
-               G_THROW( ERR_MSG("JB2Image.bad_number") );
-            }
-            JB2Shape &jshp=*xjshp;
-            shapeno = gjim->add_shape(jshp);
-            add_library(shapeno, jshp);
-            break;
-          }
-        }
-      // make sure everything is compacted
-      // decompaction will occur automatically when needed
-      if (bm)
-        bm->compress();
+      G_THROW( ERR_MSG("JB2Image.bad_type") );
     }
 }
 
@@ -1202,14 +1155,7 @@ struct ImageRecord
 
   GP<GBitmap> prepare_shape(bool encoding) const
   {
-    if (!shape)
-      G_THROW( ERR_MSG("JB2Image.bad_number") );
-    if (!encoding)
-      {
-        shape->bits = GBitmap::create();
-        shape->parent = type == NON_MARK_DATA ? -2 : -1;
-      }
-    return shape->bits;
+    return prepare_shape_bitmap(shape, encoding, type == NON_MARK_DATA ? -2 : -1);
   }
 
   void finish_shape(const GP<GBitmap> &bm, int shapeno) const
@@ -1349,6 +1295,17 @@ JB2Dict::JB2Codec::code_record(
 
 // CODE JB2IMAGE
 
+// Inherited shapes already have library indices. Mark the remaining ones
+// with -1 until their first record assigns a nonnegative index.
+static void
+initialize_shape_indices(const JB2Image &image, GTArray<int> &indices)
+{
+  const int count = image.get_shape_count();
+  indices.resize(0, count-1);
+  for (int i = image.get_inherited_shape_count(); i < count; ++i)
+    indices[i] = -1;
+}
+
 void 
 JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
 {
@@ -1362,34 +1319,9 @@ JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
       // -------------------------
       // THIS IS THE ENCODING PART
       // -------------------------
-      int i;
       init_library(jim);
-      int firstshape = jim.get_inherited_shape_count();
-      int nshape = jim.get_shape_count();
-      int nblit = jim.get_blit_count();
-      // Initialize shape2lib 
-      shape2lib.resize(0,nshape-1);
-      for (i=firstshape; i<nshape; i++)
-        shape2lib[i] = -1;
-      // Determine shapes that go into library (shapeno>=firstshape)
-      //  shape2lib is -2 if used by one blit
-      //  shape2lib is -3 if used by more than one blit
-      //  shape2lib is -4 if used as a parent
-      for (i=0; i<nblit; i++)
-        {
-          JB2Blit *jblt = jim.get_blit(i);
-          int shapeno = jblt->shapeno;
-          if (shapeno < firstshape)
-            continue;
-          if (shape2lib[shapeno] >= -2) 
-            shape2lib[shapeno] -= 1;
-          shapeno = jim.get_shape(shapeno).parent;
-          while (shapeno>=firstshape && shape2lib[shapeno]>=-3)
-            {
-              shape2lib[shapeno] = -4;
-              shapeno = jim.get_shape(shapeno).parent;
-            }
-        }
+      const int nblit = jim.get_blit_count();
+      initialize_shape_indices(jim, shape2lib);
       // Code headers.
       int rectype = REQUIRED_DICT_OR_RESET;
       if (jim.get_inherited_shape_count() > 0)
@@ -1421,39 +1353,12 @@ JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
               // Make sure all parents have been coded
               if (jshp.parent>=0 && shape2lib[jshp.parent]<0)
                 encode_libonly_shape(gjim, jshp.parent);
-              // Allocate library entry when needed
-#define LIBRARY_CONTAINS_ALL
-              int libraryp = 0;
-#ifdef LIBRARY_CONTAINS_MARKS // baseline
-              if (jshp.parent >= -1)
-                libraryp = 1;
-#endif
-#ifdef LIBRARY_CONTAINS_SHARED // worse             
-              if (shape2lib[shapeno] <= -3)
-                libraryp = 1;
-#endif
-#ifdef LIBRARY_CONTAINS_ALL // better
-              libraryp = 1;
-#endif
-              // Test all blit cases
-              if (jshp.parent<-1 && !libraryp)
-                {
-                  int rectype = NON_MARK_DATA;
-                  code_record(rectype, gjim, &jshp, jblt);
-                }
-              else if (jshp.parent < 0)
-                {
-                  int rectype = (libraryp ? NEW_MARK : NEW_MARK_IMAGE_ONLY);
-                  code_record(rectype, gjim, &jshp, jblt);
-                }
-              else 
-                {
-                  int rectype = (libraryp ? MATCHED_REFINE : MATCHED_REFINE_IMAGE_ONLY);
-                  code_record(rectype, gjim, &jshp, jblt);
-                }
-              // Add shape to library
-              if (libraryp) 
-                add_library(shapeno, jshp);
+              // The encoder always adds each new shape to the library.
+              // Later occurrences use MATCHED_COPY, irrespective of how
+              // many times a shape appears or whether it is a parent.
+              int type = jshp.parent < 0 ? NEW_MARK : MATCHED_REFINE;
+              code_record(type, gjim, &jshp, jblt);
+              add_library(shapeno, jshp);
             }
 	  // Check numcoder status
 	  if (cur_ncell > CELLCHUNK) 
@@ -1522,6 +1427,16 @@ JB2Dict::JB2Codec::encode_libonly_shape(
     }
 }
 
+// Scan one row or column without inspecting padding beyond its last pixel.
+static bool
+has_ink(const unsigned char *pixels, int count, int stride)
+{
+  for (int i = 0; i < count; ++i)
+    if (pixels[size_t(i) * stride])
+      return true;
+  return false;
+}
+
 void 
 JB2Dict::LibRect::compute_bounding_box(const GBitmap &bm)
 {
@@ -1531,46 +1446,18 @@ JB2Dict::LibRect::compute_bounding_box(const GBitmap &bm)
   const int w = bm.columns();
   const int h = bm.rows();
   const int s = bm.rowsize();
-  // Right border
-  for(right=w-1;right >= 0;--right)
-    {
-      unsigned char const *p = bm[0] + right;
-      unsigned char const * const pe = p+(s*h);
-      for (;(p<pe)&&(!*p);p+=s)
-      	continue;
-      if (p<pe)
-        break;
-    }
-  // Top border
-  for(top=h-1;top >= 0;--top)
-    {
-      unsigned char const *p = bm[top];
-      unsigned char const * const pe = p+w;
-      for (;(p<pe)&&(!*p); ++p)
-      	continue;
-      if (p<pe)
-        break;
-    }
-  // Left border
-  for (left=0;left <= right;++left)
-    {
-      unsigned char const *p = bm[0] + left;
-      unsigned char const * const pe=p+(s*h);
-      for (;(p<pe)&&(!*p);p+=s)
-      	continue;
-      if (p<pe)
-        break;
-    }
-  // Bottom border
-  for(bottom=0;bottom <= top;++bottom)
-    {
-      unsigned char const *p = bm[bottom];
-      unsigned char const * const pe = p+w;
-      for (;(p<pe)&&(!*p); ++p)
-      	continue;
-      if (p<pe)
-        break;
-    }
+  right = w-1;
+  while (right >= 0 && !has_ink(bm[0]+right, h, s))
+    --right;
+  top = h-1;
+  while (top >= 0 && !has_ink(bm[top], w, 1))
+    --top;
+  left = 0;
+  while (left <= right && !has_ink(bm[0]+left, h, s))
+    ++left;
+  bottom = 0;
+  while (bottom <= top && !has_ink(bm[bottom], w, 1))
+    ++bottom;
   // A well formed shape is tight: its ink reaches close to each of the
   // four edges.  An empty margin larger than this indicates a strange
   // (potentially malicious) bitmap, e.g. a huge bitmap with a tiny amount

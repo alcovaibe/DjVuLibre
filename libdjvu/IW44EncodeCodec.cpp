@@ -664,202 +664,159 @@ IW44Image::Transform::Encode::RGB_to_Cr(const GPixel *p, int w, int h, int rowsi
 // with a MASK bitmap
 
 
+namespace {
+// Weights and gray levels share a compact grid. The destination image may
+// have extra padding, so it always uses its own row stride.
+struct MaskGrid
+{
+  short *weights;
+  short *levels;
+  int width;
+  int height;
+
+  void fill(short *image, int stride, int x, int y, int xmax, int ymax, int gray)
+  {
+    for (int i = y; i < ymax; ++i)
+      for (int j = x; j < xmax; ++j)
+        if (!weights[i*width+j])
+          {
+            image[ptrdiff_t(i)*stride+j] = gray;
+            weights[i*width+j] = 1;
+          }
+  }
+
+  // Return false for a completely masked block. A coarser scale can
+  // still supply its missing pixels.
+  bool interpolate(short *image, int stride, int x, int y, int scale)
+  {
+    const int split = scale / 2;
+    const int xmax = min(x+scale, width);
+    const int ymax = min(y+scale, height);
+    // A partial block at the edge borrows samples from its neighbor.
+    const int xmin = x+split > width ? x-scale : x;
+    const int ymin = y+split > height ? y-scale : y;
+    int weight = 0;
+    int gray = 0;
+    bool missing = false;
+    for (int i = ymin; i < ymax; i += split)
+      for (int j = xmin; j < xmax; j += split)
+        {
+          const int k = i*width+j;
+          if (weights[k] > 0)
+            {
+              weight += weights[k];
+              gray += weights[k] * levels[k];
+            }
+          else if (i >= y && j >= x)
+            missing = true;
+        }
+    const int origin = y*width+x;
+    if (!weight)
+      {
+        weights[origin] = 0;
+        return false;
+      }
+    gray /= weight;
+    if (missing)
+      fill(image, stride, x, y, xmax, ymax, gray);
+    weights[origin] = weight >> 2;
+    levels[origin] = gray;
+    return true;
+  }
+};
+}
+
 static void
 interpolate_mask(short *data16, int w, int h, int rowsize,
                  const signed char *mask8, int mskrowsize)
 {
-  int i,j;
-  // count masked bits
-  short *count;
-  GPBuffer<short> gcount(count,w*h);
-  short *cp = count;
-  for (i=0; i<h; i++, cp+=w, mask8+=mskrowsize)
-    for (j=0; j<w; j++)
-      cp[j] = (mask8[j] ? 0 : 0x1000);
-  // copy image
-  short *sdata;
-  GPBuffer<short> gsdata(sdata,w*h);
-  short *p = sdata;
-  short *q = data16;
-  for (i=0; i<h; i++, p+=w, q+=rowsize)
-    for (j=0; j<w; j++)
-      p[j] = q[j];
-  // iterate over resolutions
-  int split = 1;
-  int scale = 2;
-  int again = 1;
-  while (again && scale<w && scale<h)
+  short *count, *sdata;
+  GPBuffer<short> gcount(count, w*h);
+  GPBuffer<short> gsdata(sdata, w*h);
+  for (int i = 0; i < h; ++i)
+    for (int j = 0; j < w; ++j)
+      {
+        count[i*w+j] = mask8[ptrdiff_t(i)*mskrowsize+j] ? 0 : 0x1000;
+        sdata[i*w+j] = data16[ptrdiff_t(i)*rowsize+j];
+      }
+  MaskGrid grid = { count, sdata, w, h };
+  bool again = true;
+  for (int scale = 2; again && scale < w && scale < h; scale *= 2)
     {
-      again = 0;
-      p = data16;
-      q = sdata;
-      cp = count;
-      // iterate over block
-      for (i=0; i<h; i+=scale, cp+=w*scale, q+=w*scale, p+=rowsize*scale)
-        for (j=0; j<w; j+=scale)
-          {
-            int ii, jj;
-            int gotz = 0;
-            int gray = 0;
-            int npix = 0;
-            short *cpp = cp;
-            short *qq = q;
-            // look around when square goes beyond border
-            int istart = i;
-            if (istart+split>h)
-              {
-                istart -= scale;
-                cpp -= w*scale;
-                qq -= w*scale;
-              }
-            int jstart = j;
-            if (jstart+split>w)
-              jstart -= scale;
-            // compute gray level
-            for (ii=istart; ii<i+scale && ii<h; ii+=split, cpp+=w*split, qq+=w*split)
-              for (jj=jstart; jj<j+scale && jj<w; jj+=split)
-                {
-                  if (cpp[jj]>0) 
-                    {
-                      npix += cpp[jj];
-                      gray += cpp[jj] * qq[jj];
-                    } 
-                  else if (ii>=i && jj>=j)
-                    {
-                      gotz = 1;
-                    }
-                }
-            // process result
-            if (npix == 0)
-              {
-                // continue to next resolution
-                again = 1;
-                cp[j] = 0;
-              }
-            else
-              {
-                gray = gray / npix;
-                // check whether initial image require fix
-                if (gotz)
-                  {
-                    cpp = cp;
-                    qq = p;
-                    for (ii=i; ii<i+scale && ii<h; ii+=1, cpp+=w, qq+=rowsize)
-                      for (jj=j; jj<j+scale && jj<w; jj+=1)
-                        if (cpp[jj] == 0)
-                          {
-                            qq[jj] = gray;
-                            cpp[jj] = 1;
-                          }
-                  }
-                // store average for next iteration
-                cp[j] = npix>>2;
-                q[j] = gray;
-              }
-          }
-      // double resolution
-      split = scale;
-      scale = scale+scale;
+      again = false;
+      for (int y = 0; y < h; y += scale)
+        for (int x = 0; x < w; x += scale)
+          if (!grid.interpolate(data16, rowsize, x, y, scale))
+            again = true;
     }
 }
 
+// Transfer coefficients selected at this scale. After reconstruction,
+// only visible pixels should be restored from the original image.
+static void
+copy_scale(const short *src, int srcstride, short *dst, int dststride,
+           int w, int h, int scale, const signed char *mask = nullptr)
+{
+  for (int y = 0; y < h; y += scale)
+    for (int x = 0; x < w; x += scale)
+      if (!mask || !mask[y*w+x])
+        dst[ptrdiff_t(y)*dststride+x] = src[ptrdiff_t(y)*srcstride+x];
+}
+
+static void
+cancel_masked_details(short *data, const signed char *mask, int w, int h, int scale)
+{
+  // Keep the low-pass sample of each square, even if it is masked.
+  const int step = 2 * scale;
+  for (int y = 0; y < h; y += step)
+    {
+      for (int x = scale; x < w; x += step)
+        if (mask[y*w+x])
+          data[y*w+x] = 0;
+      if (y+scale < h)
+        for (int x = 0; x < w; x += scale)
+          if (mask[(y+scale)*w+x])
+            data[(y+scale)*w+x] = 0;
+    }
+}
+
+static void
+coarsen_mask(signed char *mask, int w, int h, int scale)
+{
+  // Odd rows remain intact and supply the neighbors of the next even row.
+  const signed char *below = mask;
+  for (int y = 0; y < h; y += 2*scale)
+    {
+      signed char *row = mask + y*w;
+      const signed char *above = y+scale < h ? row+w*scale : below;
+      for (int x = 0; x < w; x += 2*scale)
+        row[x] = row[x] && below[x] && above[x] &&
+                 (x == 0 || row[x-scale]) && (x+scale >= w || row[x+scale]);
+      below = above;
+    }
+}
 
 static void
 forward_mask(short *data16, int w, int h, int rowsize, int begin, int end,
-             const signed char *mask8, int mskrowsize )
+             const signed char *mask8, int mskrowsize)
 {
-  int i,j;
-  signed char *m;
-  short *p;
-  short *d;
-  // Allocate buffers
   short *sdata;
-  GPBuffer<short> gsdata(sdata,w*h);
+  GPBuffer<short> gsdata(sdata, w*h);
   signed char *smask;
-  GPBuffer<signed char> gsmask(smask,w*h);
-  // Copy mask
-  m = smask;
-  for (i=0; i<h; i+=1, m+=w, mask8+=mskrowsize)
-    memcpy((void*)m, (void*)mask8, w);
-  // Loop over scale
-  for (int scale=begin; scale<end; scale<<=1)
+  GPBuffer<signed char> gsmask(smask, w*h);
+  for (int i = 0; i < h; ++i)
+    memcpy(smask+i*w, mask8+ptrdiff_t(i)*mskrowsize, w);
+  for (int scale = begin; scale < end; scale *= 2)
     {
-      // Copy data into sdata buffer
-      p = data16;
-      d = sdata;
-      for (i=0; i<h; i+=scale)
-        {
-          for (j=0; j<w; j+=scale)
-            d[j] = p[j];
-          p += rowsize * scale;
-          d += w * scale;
-        }
-      // Decompose
-      IW44Image::Transform::Encode::forward(sdata, w, h, w, scale, scale+scale);
-      // Cancel masked coefficients
-      d = sdata;
-      m = smask;
-      for (i=0; i<h; i+=scale+scale)
-        {
-          for (j=scale; j<w; j+=scale+scale)
-            if (m[j])
-              d[j] = 0;
-          d += w * scale;
-          m += w * scale;
-          if (i+scale < h)
-            {
-              for (j=0; j<w; j+=scale)
-                if (m[j])
-                  d[j] = 0;
-              d += w * scale;
-              m += w * scale;
-            }
-        }
-      // Reconstruct
-      IW44Image::Transform::Decode::backward(sdata, w, h, w, scale+scale, scale);
-      // Correct visible pixels
-      p = data16;
-      d = sdata;
-      m = smask;
-      for (i=0; i<h; i+=scale)
-        {
-          for (j=0; j<w; j+=scale)
-            if (! m[j])
-              d[j] = p[j];
-          p += rowsize*scale;
-          m += w*scale;
-          d += w*scale;
-        }
-      // Decompose again (no need to iterate actually!)
-      IW44Image::Transform::Encode::forward(sdata, w, h, w, scale, scale+scale);
-      // Copy coefficients from sdata buffer
-      p = data16;
-      d = sdata;
-      for (i=0; i<h; i+=scale)
-        {
-          for (j=0; j<w; j+=scale)
-            p[j] = d[j];
-          p += rowsize * scale;
-          d += w * scale;
-        }
-      // Compute new mask for next scale
-      m = smask;
-      signed char *m0 = m;
-      signed char *m1 = m;
-      for (i=0; i<h; i+=scale+scale)
-        {
-          m0 = m1;
-          if (i+scale < h)
-            m1 = m + w*scale;
-          for (j=0; j<w; j+=scale+scale)
-            if (m[j] && m0[j] && m1[j] && (j<=0 || m[j-scale]) && (j+scale>=w || m[j+scale]))
-              m[j] = 1;
-            else
-              m[j] = 0;
-          m = m1 + w*scale;
-        }
+      copy_scale(data16, rowsize, sdata, w, w, h, scale);
+      IW44Image::Transform::Encode::forward(sdata, w, h, w, scale, 2*scale);
+      cancel_masked_details(sdata, smask, w, h, scale);
+      IW44Image::Transform::Decode::backward(sdata, w, h, w, 2*scale, scale);
+      copy_scale(data16, rowsize, sdata, w, w, h, scale, smask);
+      IW44Image::Transform::Encode::forward(sdata, w, h, w, scale, 2*scale);
+      copy_scale(sdata, w, data16, rowsize, w, h, scale);
+      coarsen_mask(smask, w, h, scale);
     }
-  // Free buffers
 }
 
 void 
@@ -1081,118 +1038,92 @@ IW44Image::Codec::Encode::encode_buckets(ZPCodec &zp, int bit, int band,
     encode_mantissas(zp, group, blk, emap);
 }
 
-// IW44Image::Codec::estimate_decibel
-// -- estimate encoding error (after code_slice) in decibels.
+// The first bucket holds seven low-frequency bands. Its first four
+// coefficients have distinct norms, followed by three groups of four.
+// Each higher-frequency band uses one norm for all of its buckets.
+static float
+block_mse(const IW44Image::Block &source, const IW44Image::Block &encoded)
+{
+  float mse = 0;
+  for (int band = 0; band < 10; ++band)
+    for (int i = 0; i < bandbuckets[band].size; ++i)
+      {
+        const int bucket = bandbuckets[band].start + i;
+        const short *coeff = source.data(bucket);
+        if (!coeff)
+          continue;
+        const short *estimate = encoded.data(bucket);
+        for (int k = 0; k < 16; ++k)
+          {
+            const int norm = band ? band+6 : (k < 4 ? k : 3+k/4);
+            float delta = coeff[k];
+            if (estimate)
+              delta = (float)abs((int)coeff[k]) - estimate[k];
+            mse += iw_norm[norm] * delta * delta;
+          }
+      }
+  return mse / 1024;
+}
+
+static void
+order_errors(float &lo, float &hi)
+{
+  if (lo > hi)
+    {
+      const float tmp = lo;
+      lo = hi;
+      hi = tmp;
+    }
+}
+
+// Keep the original in-place partition order. The sum of the upper tail
+// affects the slice at which a decibel-limited encoder stops.
+static void
+partition_errors(float *errors, int count, int point)
+{
+  int first = 0;
+  int last = count-1;
+  while (first < point)
+    {
+      int lo = first;
+      int hi = last;
+      order_errors(errors[lo], errors[hi]);
+      float pivot = errors[(lo+hi)/2];
+      order_errors(errors[lo], pivot);
+      order_errors(pivot, errors[hi]);
+      while (lo < hi)
+        {
+          order_errors(errors[lo], errors[hi]);
+          while (errors[lo] < pivot || (errors[lo] == pivot && lo < hi))
+            ++lo;
+          while (errors[hi] > pivot)
+            --hi;
+        }
+      if (point >= lo)
+        first = lo;
+      else
+        last = lo-1;
+    }
+}
+
 float
 IW44Image::Codec::Encode::estimate_decibel(float frac)
 {
-  int i,j;
-  const float *q;
-  // Fill norm arrays
-  float norm_lo[16];
-  float norm_hi[10];
-  // -- lo coefficients
-  q = iw_norm;
-  for (i=j=0; i<4; j++)
-    norm_lo[i++] = *q++;
-  for (j=0; j<4; j++)
-    norm_lo[i++] = *q;
-  q += 1;
-  for (j=0; j<4; j++)
-    norm_lo[i++] = *q;
-  q += 1;
-  for (j=0; j<4; j++)
-    norm_lo[i++] = *q;
-  q += 1;
-  // -- hi coefficients
-  norm_hi[0] = 0;
-  for (j=1; j<10; j++)
-    norm_hi[j] = *q++;
-  // Initialize mse array
-  float *xmse;
-  GPBuffer<float> gxmse(xmse,map.nb);
-  // Compute mse in each block
-  for (int blockno=0; blockno<map.nb; blockno++)
-    {
-      float mse = 0;
-      // Iterate over bands
-      for (int bandno=0; bandno<10; bandno++)
-        {
-          int fbucket = bandbuckets[bandno].start;
-          int nbucket = bandbuckets[bandno].size;
-          IW44Image::Block &blk = map.blocks[blockno];
-          IW44Image::Block &eblk = emap.blocks[blockno];
-          float norm = norm_hi[bandno];
-          for (int buckno=0; buckno<nbucket; buckno++)
-            {
-              const short *pcoeff = blk.data(fbucket+buckno);
-              const short *epcoeff = eblk.data(fbucket+buckno);
-              if (pcoeff)
-                {
-                  if (epcoeff)
-                    {
-                      for (i=0; i<16; i++)
-                        {
-                          if (bandno == 0)
-                            norm = norm_lo[i];
-                          float delta = (float)(pcoeff[i]<0 ? -pcoeff[i] : pcoeff[i]);
-                          delta = delta - epcoeff[i];
-                          mse = mse + norm * delta * delta;
-                        }
-                    }
-                  else
-                    {
-                      for (i=0; i<16; i++)
-                        {
-                          if (bandno == 0)
-                            norm = norm_lo[i];
-                          float delta = (float)(pcoeff[i]);
-                          mse = mse + norm * delta * delta;
-                        }
-                    }
-                }
-            }
-        }
-      xmse[blockno] = mse / 1024;
-    }
-  // Compute partition point
-  int n = 0;
-  int m = map.nb - 1;
-  int p = (int)floor(m*(1.0-frac)+0.5);
-  p = (p>m ? m : (p<0 ? 0 : p));
-  float pivot = 0;
-  // Partition array
-  while (n < p)
-    {
-      int l = n;
-      int h = m;
-      if (xmse[l] > xmse[h]) { float tmp=xmse[l]; xmse[l]=xmse[h]; xmse[h]=tmp; }
-      pivot = xmse[(l+h)/2];
-      if (pivot < xmse[l]) { float tmp=pivot; pivot=xmse[l]; xmse[l]=tmp; }
-      if (pivot > xmse[h]) { float tmp=pivot; pivot=xmse[h]; xmse[h]=tmp; }
-      while (l < h)
-        {
-          if (xmse[l] > xmse[h]) { float tmp=xmse[l]; xmse[l]=xmse[h]; xmse[h]=tmp; }
-          while (xmse[l]<pivot || (xmse[l]==pivot && l<h)) l++;
-          while (xmse[h]>pivot) h--;
-        }
-      if (p>=l) 
-        n = l;
-      else 
-        m = l-1;
-    }
-  // Compute average mse
+  float *errors;
+  GPBuffer<float> buffer(errors, map.nb);
+  for (int i = 0; i < map.nb; ++i)
+    errors[i] = block_mse(map.blocks[i], emap.blocks[i]);
+
+  const int last = map.nb-1;
+  const int point = min(last, max(0, (int)floor(last*(1.0-frac)+0.5)));
+  partition_errors(errors, map.nb, point);
   float mse = 0;
-  for (i=p; i<map.nb; i++)
-    mse = mse + xmse[i];
-  mse = mse / (map.nb - p);
-  // Return
-  float factor = 255 << iw_shift;
-  float decibel = (float)(10.0 * log ( factor * factor / mse ) / 2.302585125);
-  return decibel;
+  for (int i = point; i < map.nb; ++i)
+    mse += errors[i];
+  mse /= map.nb-point;
+  const float factor = 255 << iw_shift;
+  return (float)(10.0 * log(factor * factor / mse) / 2.302585125);
 }
-
-
 
 
 //////////////////////////////////////////////////////

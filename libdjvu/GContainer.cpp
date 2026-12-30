@@ -166,85 +166,88 @@ GArrayBase::touch(int n)
 }
 
 
-void 
+namespace {
+struct ArrayRange
+{
+  void *data;
+  int origin, lo, hi;
+};
+
+// Adjust the two ends in the same order for in-place and relocating resizes.
+// Only a relocation needs to move the objects in the common interval.
+void resize_elements(const GCONT Traits &traits, const ArrayRange &src,
+                     const ArrayRange &dst)
+{
+  if (dst.lo < src.lo)
+    traits.init(traits.lea(dst.data, dst.lo-dst.origin), src.lo-dst.lo);
+  else if (src.lo < dst.lo)
+    traits.fini(traits.lea(src.data, src.lo-src.origin), dst.lo-src.lo);
+  if (src.hi < dst.hi)
+    traits.init(traits.lea(dst.data, src.hi-dst.origin+1), dst.hi-src.hi);
+  else if (dst.hi < src.hi)
+    traits.fini(traits.lea(src.data, dst.hi-src.origin+1), src.hi-dst.hi);
+  const int begin = src.lo > dst.lo ? src.lo : dst.lo;
+  const int end = src.hi < dst.hi ? src.hi : dst.hi;
+  if (src.data != dst.data && end >= begin)
+    traits.copy(traits.lea(dst.data, begin-dst.origin),
+                traits.lea(src.data, begin-src.origin), end-begin+1, 1);
+}
+
+int array_growth(int span)
+{
+  return span < 8 ? 8 : (span > 32768 ? 32768 : span);
+}
+}
+
+void
 GArrayBase::resize(int lo, int hi)
 {
-  // Validation
-  int nsize = hi - lo + 1;
+  const int nsize = hi - lo + 1;
   if (nsize < 0)
     G_THROW( ERR_MSG("GContainer.bad_args") );
-  // Destruction
   if (nsize == 0)
     {
       if (hibound >= lobound)
-        traits.fini( traits.lea(data, lobound-minlo), hibound-lobound+1 );
+        traits.fini(traits.lea(data, lobound-minlo), hibound-lobound+1);
       if (data)
-        ::operator delete (data);
+        ::operator delete(data);
       data = 0;
       lobound = minlo = 0;
       hibound = maxhi = -1;
       return;
     }
-  // Simple extension
+  const ArrayRange src = { data, minlo, lobound, hibound };
   if (lo >= minlo && hi <= maxhi)
     {
-      if (lobound > lo)
-        traits.init( traits.lea(data,lo-minlo), lobound-lo );
-      else if (lo > lobound)
-        traits.fini( traits.lea(data,lobound-minlo), lo-lobound );
-      if (hi > hibound)
-        traits.init( traits.lea(data,hibound-minlo+1), hi-hibound );
-      else if (hibound > hi)
-        traits.fini( traits.lea(data,hi-minlo+1), hibound-hi );        
+      resize_elements(traits, src, { data, minlo, lo, hi });
       lobound = lo;
       hibound = hi;
       return;
     }
-  // General case
   int nminlo = minlo;
   int nmaxhi = maxhi;
   if (nminlo > nmaxhi)
     nminlo = nmaxhi = lo;
-  while (nminlo > lo) {
-    int incr = nmaxhi - nminlo;
-    nminlo -= (incr < 8 ? 8 : (incr > 32768 ? 32768 : incr));
-  }
-  while (nmaxhi < hi) {
-    int incr = nmaxhi - nminlo;
-    nmaxhi += (incr < 8 ? 8 : (incr > 32768 ? 32768 : incr));
-  }
-  // allocate and move
-  int beg = lo;
-  int end = hi;
+  while (nminlo > lo)
+    nminlo -= array_growth(nmaxhi - nminlo);
+  while (nmaxhi < hi)
+    nmaxhi += array_growth(nmaxhi - nminlo);
   int bytesize = traits.size * (nmaxhi-nminlo+1);
   void *ndata = ::operator new(bytesize);
 #if GCONTAINER_ZERO_FILL
-  memset(ndata, 0, bytesize);  // slower but cleaner
+  memset(ndata, 0, bytesize);
 #endif
   G_TRY
     {
-      if (lo < lobound)
-        { traits.init( traits.lea(ndata,lo-nminlo), lobound-lo ); beg=lobound; }
-      else if (lobound < lo)
-        { traits.fini( traits.lea(data,lobound-minlo), lo-lobound); }
-      if (hibound < hi)
-        { traits.init( traits.lea(ndata,hibound-nminlo+1), hi-hibound ); end=hibound; }
-      else if (hi < hibound)
-        { traits.fini( traits.lea(data, hi-minlo+1), hibound-hi ); }
-      if (end >= beg)
-        { traits.copy( traits.lea(ndata, beg-nminlo), 
-                       traits.lea(data, beg-minlo),
-                       end-beg+1, 1 ); }
+      resize_elements(traits, src, { ndata, nminlo, lo, hi });
     }
   G_CATCH_ALL
     {
-      if (ndata)
-        ::operator delete(ndata);
+      ::operator delete(ndata);
       G_RETHROW;
     }
   G_ENDCATCH;
-  // free and replace
-  if (data) 
+  if (data)
     ::operator delete(data);
   data = ndata;
   minlo = nminlo;

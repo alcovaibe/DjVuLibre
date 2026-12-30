@@ -279,6 +279,52 @@ vswap(int i, int j, int n, unsigned int *x)
     { int tmp = x[i]; x[i++]=x[j]; x[j++]=tmp; }
 }
 
+// Collect suffixes with the pivot rank at the ends, then move them to
+// the middle. Return the inclusive bounds of the equal-rank interval.
+static void
+partition_ranks(unsigned int *posn, const int *ranks, int pivot,
+                int lo, int hi, int &first, int &last)
+{
+  first = lo;
+  last = hi;
+  while (ranks[posn[first]] == pivot && first < last)
+    ++first;
+  while (ranks[posn[last]] == pivot && first < last)
+    --last;
+  int left = first;
+  int right = last;
+  for (;;)
+    {
+      while (left <= right)
+        {
+          const int rank = ranks[posn[left]];
+          if (rank > pivot)
+            break;
+          if (rank == pivot)
+            vswap(left, first++, 1, posn);
+          ++left;
+        }
+      while (left <= right)
+        {
+          const int rank = ranks[posn[right]];
+          if (rank < pivot)
+            break;
+          if (rank == pivot)
+            vswap(right, last--, 1, posn);
+          --right;
+        }
+      if (left > right)
+        break;
+      vswap(left, right, 1, posn);
+    }
+  const int low_count = mini(first-lo, left-first);
+  vswap(lo, left-low_count, low_count, posn);
+  first = lo + (left-first);
+  const int high_count = mini(hi-last, last-right);
+  vswap(hi-high_count+1, right+1, high_count, posn);
+  last = hi - (last-right);
+}
+
 void 
 _BSort::quicksort3r(int lo, int hi, int depth)
 {
@@ -300,47 +346,9 @@ _BSort::quicksort3r(int lo, int hi, int depth)
         }
       else
         {
-          int tmp;
-          int *rr=rank+depth;
-          int med = pivot3r(rr,lo,hi);
-          // -- positions are organized as follows:
-          //   [lo..l1[ [l1..l[ ]h..h1] ]h1..hi]
-          //      =        <       >        =
-          int l1 = lo;
-          int h1 = hi;
-          while (rr[posn[l1]]==med && l1<h1) { l1++; }
-          while (rr[posn[h1]]==med && l1<h1) { h1--; }
-          int l = l1;
-          int h = h1;
-          // -- partition set
-          for (;;)
-            {
-              while (l<=h)
-                {
-                  int c = rr[posn[l]] - med;
-                  if (c > 0) break;
-                  if (c == 0) { tmp=posn[l]; posn[l]=posn[l1]; posn[l1++]=tmp; }
-                  l++;
-                }
-              while (l<=h)
-                {
-                  int c = rr[posn[h]] - med;
-                  if (c < 0) break;
-                  if (c == 0) { tmp=posn[h]; posn[h]=posn[h1]; posn[h1--]=tmp; }
-                  h--;
-                }
-              if (l>h) break;
-              tmp=posn[l]; posn[l]=posn[h]; posn[h]=tmp;
-            }
-          // -- reorganize as follows
-          //   [lo..l1[ [l1..h1] ]h1..hi]
-          //      <        =        > 
-          tmp = mini(l1-lo, l-l1);
-          vswap(lo, l-tmp, tmp, posn);
-          l1 = lo + (l-l1);
-          tmp = mini(hi-h1, h1-h);
-          vswap(hi-tmp+1, h+1, tmp, posn);
-          h1 = hi - (h1-h);
+          int *rr = rank + depth;
+          int l1, h1;
+          partition_ranks(posn, rr, pivot3r(rr, lo, hi), lo, hi, l1, h1);
           // -- process segments
           ASSERT(sp+2<QUICKSORT_STACK);
           // ----- middle segment (=?) [l1, h1]
@@ -802,6 +810,42 @@ protected:
   unsigned int encode(void);
 };
 
+static int
+encode_frequency_shift(ZPCodec &zp, int size)
+{
+  zp.encoder(size >= FREQS0);
+  if (size < FREQS0)
+    return 0;
+  zp.encoder(size >= FREQS1);
+  return size < FREQS1 ? 1 : 2;
+}
+
+// Ranks 0 and 1 use the previous rank as context. Each remaining group
+// has one decision bit and a binary tree for the offset within the group.
+// The marker (256) emits all negative decisions and bypasses rotation.
+static void
+encode_mtf_rank(ZPCodec &zp, BitContext *cx, int ctxid, int rank)
+{
+  for (int i = 0; i < 2; ++i, cx += BSByteStream::CTXIDS)
+    {
+      zp.encoder(rank == i, cx[ctxid]);
+      if (rank == i)
+        return;
+    }
+  for (int bits = 1; bits <= 7; ++bits)
+    {
+      const int base = 1 << bits;
+      const bool found = rank < base * 2;
+      zp.encoder(found, cx[0]);
+      if (found)
+        {
+          encode_binary(zp, cx+1, bits, rank-base);
+          return;
+        }
+      cx += base;
+    }
+}
+
 unsigned int
 BSByteStream::Encode::encode()
 { 
@@ -817,14 +861,7 @@ BSByteStream::Encode::encode()
   // Header
   ZPCodec &zp=*gzp;
   encode_raw(zp, 24, size);
-  // Determine and Encode Estimation Speed
-  int fshift = 0;
-  if (size < FREQS0)
-    { fshift=0; zp.encoder(0); }
-  else if (size < FREQS1)
-    { fshift = 1; zp.encoder(1); zp.encoder(0); }
-  else
-    { fshift = 2; zp.encoder(1); zp.encoder(1); }
+  const int fshift = encode_frequency_shift(zp, size);
   // MTF
   unsigned char mtf[256];
   unsigned char rmtf[256];
@@ -849,47 +886,10 @@ BSByteStream::Encode::encode()
       mtfno = rmtf[c];
       if (i==markerpos)
         mtfno = 256;
-      // Encode using ZPCoder
-      int b;
-      BitContext *cx = ctx;
-      b = (mtfno==0);
-      zp.encoder(b, cx[ctxid]);
-      if (b) goto rotate;
-      cx+=CTXIDS;
-      b = (mtfno==1);
-      zp.encoder(b, cx[ctxid]);
-      if (b) goto rotate;
-      cx+=CTXIDS;
-      b = (mtfno<4);
-      zp.encoder(b, cx[0]);
-      if (b) { encode_binary(zp,cx+1,1,mtfno-2); goto rotate; } 
-      cx+=1+1;
-      b = (mtfno<8);
-      zp.encoder(b, cx[0]);
-      if (b) { encode_binary(zp,cx+1,2,mtfno-4); goto rotate; } 
-      cx+=1+3;
-      b = (mtfno<16);
-      zp.encoder(b, cx[0]);
-      if (b) { encode_binary(zp,cx+1,3,mtfno-8); goto rotate; } 
-      cx+=1+7;
-      b = (mtfno<32);
-      zp.encoder(b, cx[0]);
-      if (b) { encode_binary(zp,cx+1,4,mtfno-16); goto rotate; } 
-      cx+=1+15;
-      b = (mtfno<64);
-      zp.encoder(b, cx[0]);
-      if (b) { encode_binary(zp,cx+1,5,mtfno-32); goto rotate; } 
-      cx+=1+31;
-      b = (mtfno<128);
-      zp.encoder(b, cx[0]);
-      if (b) { encode_binary(zp,cx+1,6,mtfno-64); goto rotate; } 
-      cx+=1+63;
-      b = (mtfno<256);
-      zp.encoder(b, cx[0]);
-      if (b) { encode_binary(zp,cx+1,7,mtfno-128); goto rotate; } 
-      continue;
-      // Rotate MTF according to empirical frequencies (new!)
-    rotate:
+      encode_mtf_rank(zp, ctx, ctxid, mtfno);
+      if (mtfno == 256)
+        continue;
+      // Rotate MTF according to empirical frequencies.
       // Adjust frequencies for overflow
       fadd = fadd + (fadd>>fshift);
       if (fadd > 0x10000000) 

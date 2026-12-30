@@ -685,8 +685,85 @@ IW44Image::Map::image(signed char *img8, int rowsize, int pixsep, int fast)
     }
 }
 
-void 
-IW44Image::Map::image(int subsample, const GRect &rect, 
+// Copy just the coefficient buckets required by this region. A block
+// outside the level-two filter border only contributes low frequencies.
+static void
+load_region_blocks(const IW44Image::Map &map, const GRect &work,
+                   const GRect *needed, int nlevel, short *data, uint64_t dataw)
+{
+  const int boxsize = 1 << nlevel;
+  // -- loop over liftblocks rows
+  short *ldata = data;
+  const int blkw = map.bw >> 5;
+  const IW44Image::Block *lblock = map.blocks + (work.ymin>>nlevel)*blkw + (work.xmin>>nlevel);
+  for (int by=work.ymin; by<work.ymax; by+=boxsize)
+    {
+      // -- loop over liftblocks in row
+      const IW44Image::Block *block = lblock;
+      short *rdata = ldata;
+      for (int bx=work.xmin; bx<work.xmax; bx+=boxsize)
+        {
+          // -- decide how much to load
+          int mlevel = nlevel;
+          if (nlevel>2)
+            if (bx+31<needed[2].xmin || bx>needed[2].xmax ||
+                by+31<needed[2].ymin || by>needed[2].ymax )
+              mlevel = 2;
+          int bmax   = ((1<<(mlevel+mlevel))+15)>>4;
+          int ppinc  = (1<<(nlevel-mlevel));
+          int ppmod1 = (dataw<<(nlevel-mlevel));
+          int ttmod0 = (32 >> mlevel);
+          int ttmod1 = (ttmod0 << 5);
+          // -- get current block
+          short liftblock[1024];
+          block->write_liftblock(liftblock, 0, bmax );
+          // -- copy liftblock into image
+          short *tt = liftblock;
+          short *pp = rdata;
+          for (int ii=0; ii<boxsize; ii+=ppinc,pp+=ppmod1,tt+=ttmod1-32)
+            for (int jj=0; jj<boxsize; jj+=ppinc,tt+=ttmod0)
+              pp[jj] = *tt;
+          // -- next block in row
+          rdata += boxsize;
+          block += 1;
+        }
+      // -- next row of blocks
+      ldata += dataw << nlevel;
+      lblock += blkw;
+    }
+}
+
+static void
+reconstruct_region(const GRect &work, const GRect *needed, int nlevel,
+                   short *data, uint64_t dataw, int fast)
+{
+  int r = 1 << nlevel;
+  for (int i=0; i<nlevel; i++)
+    {
+      GRect comp = needed[i];
+      comp.xmin = comp.xmin & ~(r-1);
+      comp.ymin = comp.ymin & ~(r-1);
+      comp.translate(-work.xmin, -work.ymin);
+      // Fast mode shortcuts finer resolution
+      if (fast && i>=4)
+        {
+          short *pp = data + comp.ymin*dataw;
+          for (int ii=comp.ymin; ii<comp.ymax; ii+=2, pp+=dataw+dataw)
+            for (int jj=comp.xmin; jj<comp.xmax; jj+=2)
+              pp[jj+dataw] = pp[jj+dataw+1] = pp[jj+1] = pp[jj];
+          break;
+        }
+      else
+        {
+          short *pp = data + comp.ymin*dataw + comp.xmin;
+          IW44Image::Transform::Decode::backward(pp, comp.width(), comp.height(), dataw, r, r>>1);
+        }
+      r = r>>1;
+    }
+}
+
+void
+IW44Image::Map::image(int subsample, const GRect &rect,
               signed char *img8, int rowsize, int pixsep, int fast)
 {
   int i;
@@ -699,11 +776,11 @@ IW44Image::Map::image(int subsample, const GRect &rect,
   if (subsample!=(32>>nlevel))
     G_THROW( ERR_MSG("IW44Image.sample_factor") );
   if (rect.isempty())
-    G_THROW( ERR_MSG("IW44Image.empty_rect") );    
+    G_THROW( ERR_MSG("IW44Image.empty_rect") );
   GRect irect(0,0,(iw+subsample-1)/subsample,(ih+subsample-1)/subsample);
   if (rect.xmin<0 || rect.ymin<0 || rect.xmax>irect.xmax || rect.ymax>irect.ymax)
     G_THROW( ERR_MSG("IW44Image.bad_rect") );
-  // Multiresolution rectangles 
+  // Multiresolution rectangles
   // -- needed[i] tells which coeffs are required for the next step
   // -- recomp[i] tells which coeffs need to be computed at this level
   GRect needed[8];
@@ -734,70 +811,8 @@ IW44Image::Map::image(int subsample, const GRect &rect,
   uint64_t datah = work.ymax - work.ymin;     // because Intel C++ compiler optimizes it wrong !
   short *data;
   GPBuffer<short> gdata(data,dataw*datah);
-  // Fill working rectangle
-  // -- loop over liftblocks rows
-  short *ldata = data;
-  int blkw = (bw>>5);
-  const IW44Image::Block *lblock = blocks + (work.ymin>>nlevel)*blkw + (work.xmin>>nlevel);
-  for (int by=work.ymin; by<work.ymax; by+=boxsize)
-    {
-      // -- loop over liftblocks in row
-      const IW44Image::Block *block = lblock;
-      short *rdata = ldata;
-      for (int bx=work.xmin; bx<work.xmax; bx+=boxsize)        
-        {
-          // -- decide how much to load
-          int mlevel = nlevel;
-          if (nlevel>2)
-            if (bx+31<needed[2].xmin || bx>needed[2].xmax ||
-                by+31<needed[2].ymin || by>needed[2].ymax )
-              mlevel = 2;
-          int bmax   = ((1<<(mlevel+mlevel))+15)>>4;
-          int ppinc  = (1<<(nlevel-mlevel));
-          int ppmod1 = (dataw<<(nlevel-mlevel));
-          int ttmod0 = (32 >> mlevel);
-          int ttmod1 = (ttmod0 << 5);
-          // -- get current block
-          short liftblock[1024];
-          block->write_liftblock(liftblock, 0, bmax );
-          // -- copy liftblock into image
-          short *tt = liftblock;
-          short *pp = rdata;
-          for (int ii=0; ii<boxsize; ii+=ppinc,pp+=ppmod1,tt+=ttmod1-32)
-            for (int jj=0; jj<boxsize; jj+=ppinc,tt+=ttmod0)
-              pp[jj] = *tt;
-          // -- next block in row
-          rdata += boxsize;
-          block += 1;
-        }
-      // -- next row of blocks
-      ldata += dataw << nlevel;
-      lblock += blkw;
-    }
-  // Perform reconstruction
-  r = boxsize;
-  for (i=0; i<nlevel; i++)
-    {
-      GRect comp = needed[i];
-      comp.xmin = comp.xmin & ~(r-1);
-      comp.ymin = comp.ymin & ~(r-1);
-      comp.translate(-work.xmin, -work.ymin);
-      // Fast mode shortcuts finer resolution
-      if (fast && i>=4) 
-        {
-          short *pp = data + comp.ymin*dataw;
-          for (int ii=comp.ymin; ii<comp.ymax; ii+=2, pp+=dataw+dataw)
-            for (int jj=comp.xmin; jj<comp.xmax; jj+=2)
-              pp[jj+dataw] = pp[jj+dataw+1] = pp[jj+1] = pp[jj];
-          break;
-        }
-      else
-        {
-          short *pp = data + comp.ymin*dataw + comp.xmin;
-          IW44Image::Transform::Decode::backward(pp, comp.width(), comp.height(), dataw, r, r>>1);
-        }
-      r = r>>1;
-    }
+  load_region_blocks(*this, work, needed, nlevel, data, dataw);
+  reconstruct_region(work, needed, nlevel, data, dataw, fast);
   // Copy result into image
   GRect nrect = rect;
   nrect.translate(-work.xmin, -work.ymin);
