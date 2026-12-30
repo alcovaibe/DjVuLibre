@@ -8,6 +8,7 @@
 #include "JB2Image.h"
 #include "GBitmap.h"
 #include "DjVuDocument.h"
+#include "DjVuDocEditor.h"
 #include "GURL.h"
 #include "DjVuImage.h"
 #include "DjVuFile.h"
@@ -185,6 +186,51 @@ static void page_files(const char *path)
   puts("PASS page file state and public dimensions");
 }
 
+static void editor_roundtrip(const char *path)
+{
+  GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait(GURL::Filename::UTF8(path));
+  check(editor->is_init_ok() && editor->get_pages_num() == 2, "Two-page editor input");
+  const GUTF8String first = editor->page_to_id(0);
+  const GUTF8String second = editor->page_to_id(1);
+  editor->remove_thumbnails();
+  editor->generate_thumbnails(160);
+  check(editor->get_thumbnails_num() == 2 && editor->get_thumbnails_size() == 160,
+        "Generate both page thumbnails");
+  DjVuDocument &doc = *editor;
+  GP<DataPool> original[2] = { doc.get_thumbnail(0, true), doc.get_thumbnail(1, true) };
+  GList<int> pages;
+  pages.append(0);
+  editor->move_pages(pages, 1);
+  GP<ByteStream> data = ByteStream::create();
+  editor->write(data, true);
+  data->seek(0);
+  GP<DjVuDocument> saved = DjVuDocument::create(data);
+  saved->wait_for_complete_init();
+  check(saved->is_init_ok() && saved->page_to_id(0) == second &&
+        saved->page_to_id(1) == first, "Page IDs after moving and saving");
+  for (int i = 0; i < 2; ++i)
+    {
+      GP<DataPool> thumbnail = saved->get_thumbnail(i, true);
+      check(thumbnail && original[1-i], "Extract stored TH44");
+      GP<ByteStream> before = original[1-i]->get_stream();
+      GP<ByteStream> after = thumbnail->get_stream();
+      char left[1024], right[1024];
+      size_t size;
+      do
+        {
+          size = before->readall(left, sizeof(left));
+          check(after->readall(right, sizeof(right)) == size && !memcmp(left, right, size),
+                "Thumbnail must follow its page ID");
+        }
+      while (size == sizeof(left));
+      check(after->tell() > 0, "Empty TH44");
+    }
+  editor->remove_pages(pages);
+  check(editor->get_pages_num() == 1 && editor->page_to_id(0) == first,
+        "Remove the moved page's predecessor");
+  puts("PASS editor thumbnail and page order round trip");
+}
+
 static void sparse_write()
 {
   char bytes[8];
@@ -219,6 +265,7 @@ int main(int argc, char **argv)
         {
           document(argv[1]);
           page_files(argv[1]);
+          editor_roundtrip(argv[1]);
         }
       sparse_write();
     }

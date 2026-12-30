@@ -64,11 +64,10 @@
 #include "DjVuImage.h"
 #include "IFFByteStream.h"
 #include "DataPool.h"
-#include "IW44Image.h"
+#include "DjVuThumbnail.h"
 #include "GOS.h"
 #include "GURL.h"
 #include "DjVuAnno.h"
-#include "GRect.h"
 #include "DjVmNav.h"
 
 #include "debug.h"
@@ -254,6 +253,20 @@ DjVuDocEditor::request_data(const DjVuPort * source, const GURL & url)
    return pool;
 }
 
+// Release an idle decoder without losing edits that exist only in memory.
+// Pass the reference itself so that checking get_count() does not retain it.
+static void
+release_idle_file(GP<DjVuFile> &file, GP<DataPool> &pool)
+{
+  if (file && file->get_count()==1)
+    {
+      DEBUG_MSG("ZEROing file '" << file->get_url() << "'\n");
+      if (file->is_modified())
+        pool=file->get_djvu_data(false);
+      file=0;
+    }
+}
+
 void
 DjVuDocEditor::clean_files_map(void)
       // Will go thru the map of files looking for unreferenced
@@ -273,13 +286,7 @@ DjVuDocEditor::clean_files_map(void)
    for(GPosition pos=files_map;pos;)
    {
       const GP<File> f(files_map[pos]);
-      if (f->file && f->file->get_count()==1)
-      {
-         DEBUG_MSG("ZEROing file '" << f->file->get_url() << "'\n");
-         if (f->file->is_modified())
-            f->pool=f->file->get_djvu_data(false);
-         f->file=0;
-      }
+      release_idle_file(f->file, f->pool);
       if (!f->file && !f->pool)
       {
          DEBUG_MSG("Removing record '" << files_map.key(pos) << "'\n");
@@ -578,6 +585,22 @@ DjVuDocEditor::insert_file(const GURL &file_url, bool is_page,
   return insert_file(file_pool,file_url,is_page,file_pos,name2id,source);
 }
 
+// Use the original trimmed INCL name as the map key and the resolved URL
+// to load the child from the parent file's directory.
+static GURL
+read_include_url(IFFByteStream &input, const GURL &parent, GUTF8String &name)
+{
+  char buffer[1024];
+  int length;
+  while ((length=input.read(buffer, sizeof(buffer))))
+    name+=GUTF8String(buffer, length);
+  while (isspace((unsigned char)name[0]))
+    name=name.substr(1, (unsigned int)-1);
+  while (isspace((unsigned char)name[(int)name.length()-1]))
+    name.setat(name.length()-1, 0);
+  return GURL::UTF8(name, parent.base());
+}
+
 bool
 DjVuDocEditor::insert_file(const GP<DataPool> &file_pool,
   const GURL &file_url, bool is_page,
@@ -692,19 +715,7 @@ DjVuDocEditor::insert_file(const GP<DataPool> &file_pool,
          } else
          {
             GUTF8String name;
-            char buffer[1024];
-            int length;
-            while((length=iff_in.read(buffer, 1024)))
-               name+=GUTF8String(buffer, length);
-            while(isspace((unsigned char)name[0]))
-            {
-              name=name.substr(1,(unsigned int)-1);
-            }
-            while(isspace((unsigned char)name[(int)name.length()-1]))
-            {
-              name.setat(name.length()-1, 0);
-            }
-            const GURL::UTF8 full_url(name,file_url.base());
+            const GURL full_url=read_include_url(iff_in, file_url, name);
             iff_in.close_chunk();
 
             G_TRY {
@@ -913,17 +924,14 @@ DjVuDocEditor::insert_page(GP<DataPool> & _file_pool,
    }
 }
 
-void
-DjVuDocEditor::generate_ref_map(const GP<DjVuFile> & file,
-				GMap<GUTF8String, void *> & ref_map,
-				GMap<GURL, void *> & visit_map)
-      // This private function is used to generate a list (implemented as map)
-      // of files referencing the given file. To get list of all parents
-      // for file with ID 'id' iterate map obtained as
-      // *((GMap<GUTF8String, void *> *) ref_map[id])
+// Build the reverse include graph once per URL. Multiple parents of
+// the same dependency are recorded even if it has already been visited.
+static void
+collect_parents(DjVmDir &directory, const GP<DjVuFile> &file,
+                GMap<GUTF8String, void *> &ref_map, GMap<GURL, void *> &visit_map)
 {
    const GURL url=file->get_url();
-   const GUTF8String id(djvm_dir->name_to_file(url.fname())->get_load_name());
+   const GUTF8String id(directory.name_to_file(url.fname())->get_load_name());
    if (!visit_map.contains(url))
    {
       visit_map[url]=0;
@@ -936,7 +944,7 @@ DjVuDocEditor::generate_ref_map(const GP<DjVuFile> & file,
             // the child being processed
          GURL child_url=child_file->get_url();
          const GUTF8String child_id(
-           djvm_dir->name_to_file(child_url.fname())->get_load_name());
+           directory.name_to_file(child_url.fname())->get_load_name());
          GMap<GUTF8String, void *> * parents=0;
          if (ref_map.contains(child_id))
             parents=(GMap<GUTF8String, void *> *) ref_map[child_id];
@@ -944,9 +952,21 @@ DjVuDocEditor::generate_ref_map(const GP<DjVuFile> & file,
             ref_map[child_id]=parents=new GMap<GUTF8String, void *>();
          (*parents)[id]=0;
             // Second: go recursively
-         generate_ref_map(child_file, ref_map, visit_map);
+         collect_parents(directory, child_file, ref_map, visit_map);
       }
    }
+}
+
+void
+DjVuDocEditor::generate_ref_map(const GP<DjVuFile> & file,
+				GMap<GUTF8String, void *> & ref_map,
+				GMap<GURL, void *> & visit_map)
+      // This private function is used to generate a list (implemented as map)
+      // of files referencing the given file. To get list of all parents
+      // for file with ID 'id' iterate map obtained as
+      // *((GMap<GUTF8String, void *> *) ref_map[id])
+{
+   collect_parents(*djvm_dir, file, ref_map, visit_map);
 }
 
 void
@@ -1067,6 +1087,20 @@ DjVuDocEditor::remove_page(int page_num, bool remove_unref)
    remove_file(djvm_dir->page_to_file(page_num)->get_load_name(), remove_unref);
 }
 
+// Resolve page numbers before edits change the directory's page order.
+static GList<GUTF8String>
+page_ids(DjVmDir &directory, const GList<int> &pages)
+{
+  GList<GUTF8String> ids;
+  for (GPosition pos=pages; pos; ++pos)
+    {
+      const GP<DjVmDir::File> file=directory.page_to_file(pages[pos]);
+      if (file)
+        ids.append(file->get_load_name());
+    }
+  return ids;
+}
+
 void
 DjVuDocEditor::remove_pages(const GList<int> & page_list, bool remove_unref)
 {
@@ -1076,17 +1110,10 @@ DjVuDocEditor::remove_pages(const GList<int> & page_list, bool remove_unref)
       // First we need to translate page numbers to IDs (they will
       // obviously be changing while we're removing pages one after another)
    GP<DjVmDir> djvm_dir=get_djvm_dir();
-   GPosition pos ;
    if (djvm_dir)
    {
-      GList<GUTF8String> id_list;
-      for(pos=page_list;pos;++pos)
-      {
-         GP<DjVmDir::File> frec=djvm_dir->page_to_file(page_list[pos]);
-         if (frec)
-            id_list.append(frec->get_load_name());
-      }
-
+      const GList<GUTF8String> id_list=page_ids(*djvm_dir, page_list);
+      GPosition pos;
       for(pos=id_list;pos;++pos)
       {
          GP<DjVmDir::File> frec=djvm_dir->id_to_file(id_list[pos]);
@@ -1215,13 +1242,7 @@ DjVuDocEditor::move_pages(const GList<int> & _page_list, int shift)
 
    GList<int> page_list=sortList(_page_list);
 
-   GList<GUTF8String> id_list;
-   for(GPosition pos=page_list;pos;++pos)
-   {
-      GP<DjVmDir::File> frec=djvm_dir->page_to_file(page_list[pos]);
-      if (frec)
-         id_list.append(frec->get_load_name());
-   }
+   const GList<GUTF8String> id_list=page_ids(*djvm_dir, page_list);
 
    if (shift<0)
    {
@@ -1331,6 +1352,33 @@ DjVuDocEditor::set_page_title(int page_num, const GUTF8String &title)
 //************************** Shared annotations ******************************
 //****************************************************************************
 
+// Flatten inherited annotations only. Keep the decoder lock through both
+// the replacement and the data-pool rebuild, including the idle-file reset.
+static void
+flatten_page_annotations(DjVuFile &file, const GList<GURL> &ignored)
+{
+  int max_level=0;
+  const GP<ByteStream> merged=file.get_merged_anno(ignored, &max_level);
+  if (!merged || max_level<=0)
+    return;
+
+  GSafeFlags &flags=file.get_safe_flags();
+  GMonitorLock lock(&flags);
+  while (flags & DjVuFile::DECODING)
+    flags.wait();
+
+  const GP<DjVuAnno> annotations=DjVuAnno::create();
+  annotations->decode(merged);
+  const GP<ByteStream> data=ByteStream::create();
+  annotations->encode(data);
+  data->seek(0);
+  file.anno=data;
+  file.rebuild_data_pool();
+  if ((flags & (DjVuFile::DECODE_OK | DjVuFile::DECODE_FAILED |
+                DjVuFile::DECODE_STOPPED))==0)
+    file.anno=0;
+}
+
 void
 DjVuDocEditor::simplify_anno(void (* progress_cb)(float progress, void *),
                              void * cl_data)
@@ -1358,35 +1406,9 @@ DjVuDocEditor::simplify_anno(void (* progress_cb)(float progress, void *),
       GP<DjVuFile> djvu_file=get_djvu_file(page_num);
       if (!djvu_file)
         G_THROW( ERR_MSG("DjVuDocEditor.page_fail") "\t" + GUTF8String(page_num));
-      int max_level=0;
-      GP<ByteStream> anno;
-      anno=djvu_file->get_merged_anno(ignore_list, &max_level);
-      if (anno && max_level>0)
-      {
-            // This is the moment when we try to modify DjVuFile's annotations
-            // Make sure, that it's not being decoded
-         GSafeFlags & file_flags=djvu_file->get_safe_flags();
-         GMonitorLock lock(&file_flags);
-         while(file_flags & DjVuFile::DECODING)
-            file_flags.wait();
-        
-            // Merge all chunks in one by decoding and encoding DjVuAnno
-         const GP<DjVuAnno> dec_anno(DjVuAnno::create());
-         dec_anno->decode(anno);
-         const GP<ByteStream> new_anno(ByteStream::create());
-         dec_anno->encode(new_anno);
-         new_anno->seek(0);
-
-            // And store it in the file
-         djvu_file->anno=new_anno;
-         djvu_file->rebuild_data_pool();
-         if ((file_flags & (DjVuFile::DECODE_OK |
-                            DjVuFile::DECODE_FAILED |
-                            DjVuFile::DECODE_STOPPED))==0)
-            djvu_file->anno=0;
-      }
+      flatten_page_annotations(*djvu_file, ignore_list);
       if (progress_cb)
-    progress_cb((float)(page_num/2.0/pages_num), cl_data);
+        progress_cb((float)(page_num/2.0/pages_num), cl_data);
    }
 
       // Now remove annotations from every file except for
@@ -1522,6 +1544,16 @@ DjVuDocEditor::get_thumbnails_num(void) const
    return cnt;
 }
 
+static int
+thumbnail_short_side(const GP<ByteStream> &data)
+{
+  const GP<IW44Image> image=IW44Image::create_decode(IW44Image::COLOR);
+  image->decode_chunk(data);
+  const int width=image->get_width();
+  const int height=image->get_height();
+  return width<height ? width : height;
+}
+
 int
 DjVuDocEditor::get_thumbnails_size(void) const
 {
@@ -1535,15 +1567,7 @@ DjVuDocEditor::get_thumbnails_size(void) const
    {
      const GPosition pos(thumb_map.contains(page_to_id(page_num)));
      if (pos)
-     {
-       const GP<ByteStream> gstr(thumb_map[pos]->get_stream());
-       GP<IW44Image> iwpix=IW44Image::create_decode(IW44Image::COLOR);
-       iwpix->decode_chunk(gstr);
-      
-       int width=iwpix->get_width();
-       int height=iwpix->get_height();
-       return width<height ? width : height;
-    }
+       return thumbnail_short_side(thumb_map[pos]->get_stream());
   }
   return -1;
 }
@@ -1561,20 +1585,16 @@ DjVuDocEditor::remove_thumbnails(void)
    thumb_map.empty();
 }
 
-void
-DjVuDocEditor::unfile_thumbnails(void)
-      // Will erase all "THUMBNAILS" files from DjVmDir.
-      // This function is useful when filing thumbnails (to get rid of
-      // those files, which currently exist: they need to be replaced
-      // anyway) and when calling DjVuDocument::get_thumbnail() to
-      // be sure, that it will not use wrong information from DjVmDir
+// Invalidate outstanding requests before dropping the THUM entries.
+// Directory updates may trigger callbacks, so the queue lock must be
+// released before touching the directory.
+static void
+discard_thumbnails(GPList<DjVuDocument::ThumbReq> &requests, GCriticalSection &guard,
+                   const GP<DjVmDir> &djvm_dir)
 {
-   DEBUG_MSG("DjVuDocEditor::unfile_thumbnails(): updating DjVmDir\n");
-   DEBUG_MAKE_INDENT(3);
-
    {
-     GCriticalSectionLock lock(&pending.thumbnails_lock);
-     pending.thumbnails.empty();
+     GCriticalSectionLock lock(&guard);
+     requests.empty();
    }
    if((const DjVmDir *)djvm_dir)
    {
@@ -1586,6 +1606,20 @@ DjVuDocEditor::unfile_thumbnails(void)
          djvm_dir->delete_file(f->get_load_name());
      }
    }
+}
+
+void
+DjVuDocEditor::unfile_thumbnails(void)
+      // Will erase all "THUMBNAILS" files from DjVmDir.
+      // This function is useful when filing thumbnails (to get rid of
+      // those files, which currently exist: they need to be replaced
+      // anyway) and when calling DjVuDocument::get_thumbnail() to
+      // be sure, that it will not use wrong information from DjVmDir
+{
+   DEBUG_MSG("DjVuDocEditor::unfile_thumbnails(): updating DjVmDir\n");
+   DEBUG_MAKE_INDENT(3);
+
+   discard_thumbnails(pending.thumbnails, pending.thumbnails_lock, djvm_dir);
 }
 
 void
@@ -1678,6 +1712,19 @@ DjVuDocEditor::file_thumbnails(void)
    }
 }
 
+// Unlike an on-demand request, the editor needs a rewound stream to
+// populate the persistent thumbnail map.
+static GP<DataPool>
+page_thumbnail(const DjVuDocument &document, int page, int width)
+{
+  const GP<DjVuImage> image=document.get_page(page, true);
+  const int height=image->get_height()*width/image->get_width();
+  const GP<ByteStream> data=encode_thumbnail(*image, width, height,
+                                              document.get_thumbnails_gamma());
+  data->seek(0L);
+  return DataPool::create(data);
+}
+
 int
 DjVuDocEditor::generate_thumbnails(int thumb_size, int page_num)
 {
@@ -1689,28 +1736,8 @@ DjVuDocEditor::generate_thumbnails(int thumb_size, int page_num)
       const GUTF8String id(page_to_id(page_num));
       if (!thumb_map.contains(id))
         {
-          const GP<DjVuImage> dimg(get_page(page_num, true));
-         
-          GRect rect(0, 0, thumb_size, dimg->get_height()*thumb_size/dimg->get_width());
-          GP<GPixmap> pm=dimg->get_pixmap(rect, rect, get_thumbnails_gamma());
-          if (!pm)
-            {
-              const GP<GBitmap> bm(dimg->get_bitmap(rect, rect, sizeof(int)));
-              if (bm) 
-                pm = GPixmap::create(*bm);
-              else
-                pm = GPixmap::create(rect.height(), rect.width(), &GPixel::WHITE);
-            }
-          // Store and compress the pixmap
-          const GP<IW44Image> iwpix(IW44Image::create_encode(*pm));
-          const GP<ByteStream> gstr(ByteStream::create());
-          IWEncoderParms parms;
-          parms.slices=97;
-          parms.bytes=0;
-          parms.decibels=0;
-          iwpix->encode_chunk(gstr, parms);
-          gstr->seek(0L);
-          thumb_map[id]=DataPool::create(gstr);
+          const GP<DataPool> thumbnail=page_thumbnail(*this, page_num, thumb_size);
+          thumb_map[id]=thumbnail;
         }
       ++page_num;
    }
@@ -1893,6 +1920,25 @@ DjVuDocEditor::write(
   DjVuDocument::write(gbs,reserved);
 }
 
+// Indirect documents store component data separately. Their index consists
+// of one DIRM and, when present, the navigation chunk.
+static void
+write_indirect_index(IFFByteStream &iff, DjVmDir &directory, const GP<DjVmNav> &nav)
+{
+  iff.put_chunk("FORM:DJVM", 1);
+  iff.put_chunk("DIRM");
+  directory.encode(iff.get_bytestream());
+  iff.close_chunk();
+  if (nav)
+    {
+      iff.put_chunk("NAVM");
+      nav->encode(iff.get_bytestream());
+      iff.close_chunk();
+    }
+  iff.close_chunk();
+  iff.flush();
+}
+
 void
 DjVuDocEditor::save_as(const GURL &where, bool bundled)
 {
@@ -2043,20 +2089,7 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
        DataPool::load_file(save_doc_url);
        const GP<ByteStream> gstr(ByteStream::create(save_doc_url, "wb"));
        const GP<IFFByteStream> giff(IFFByteStream::create(gstr));
-       IFFByteStream &iff=*giff;
-
-       iff.put_chunk("FORM:DJVM", 1);
-       iff.put_chunk("DIRM");
-       djvm_dir->encode(giff->get_bytestream());
-       iff.close_chunk();
-       if (djvm_nav)
-         {
-           iff.put_chunk("NAVM");
-           djvm_nav->encode(iff.get_bytestream());
-           iff.close_chunk();
-         }
-       iff.close_chunk();
-       iff.flush();
+       write_indirect_index(*giff, *djvm_dir, djvm_nav);
 
        // Update the document data pool (not required, but will save memory)
        doc_pool=DataPool::create(save_doc_url);

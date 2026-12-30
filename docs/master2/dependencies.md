@@ -29,3 +29,21 @@ stored thumbnail remains separate from rendering a new one.
 Use a metadata-only XML read and a full decode when comparing output.
 The optimized XML writer still calls a private DjVuImage method through
 the existing friendship. No new public accessor is needed.
+
+## DjVuDocEditor
+
+The editor collects page IDs before changing positions and builds the
+reverse include graph independently of the editor cache. When retiring
+thumbnails it clears requests under the queue lock, then releases the
+lock before touching the directory. Thumbnail generation reuses the
+document encoder. Writing the indirect DIRM and optional NAVM is
+separate from saving individual files.
+
+The optional two-page [regression](../../tests/master2/field-groups.cpp)
+generates both thumbnails, moves page zero, writes a bundled document
+in memory and compares every stored TH44 byte with the thumbnail for
+the original page ID. It also checks the remaining ID after deletion.
+
+```sh
+"$BUILD/tests/master2/field-groups" "$PWD/doc/lizard2002.djvu"
+```
