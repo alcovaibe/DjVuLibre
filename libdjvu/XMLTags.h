@@ -65,6 +65,7 @@
 // From: Leon Bottou, 1/31/2002
 // This is purely Lizardtech stuff.
 
+#include "DjVuOverride.h"
 #include "GContainer.h"
 #include "GString.h"
 
@@ -105,8 +106,7 @@ public:
   void init(XMLByteStream &xmlbs);
   /// Create from an XML bytestream.
   static GP<lt_XMLTags> create(XMLByteStream &xmlbs);
-  /// Non-virtual destructor.
-  ~lt_XMLTags();
+  ~lt_XMLTags() DJVU_OVERRIDE;
 
   inline int get_Line(void) const;
   inline const GUTF8String& get_raw(void) const;
@@ -171,7 +171,6 @@ lt_XMLTags::create(XMLByteStream &xmlbs)
   return retval;
 }
 
-/// Non-virtual destructor.
 inline void
 lt_XMLTags::addtag (GP<lt_XMLTags> x)
 {

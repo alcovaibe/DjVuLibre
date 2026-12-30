@@ -63,6 +63,7 @@
 #endif
 
 
+#include "DjVuOverride.h"
 #include "GThreads.h"
 #include "GURL.h"
 #include "stddef.h"
@@ -142,7 +143,7 @@ class DJVUAPI DjVuPort : public GPEnabled
 {
 public:
    DjVuPort();
-   virtual ~DjVuPort();
+   ~DjVuPort() DJVU_OVERRIDE;
    static void *operator new (size_t sz);
    static void operator delete(void *addr);
 
@@ -278,17 +279,17 @@ class DJVUAPI DjVuSimplePort : public DjVuPort
 {
 public:
       /// Returns 1 if #class_name# is #"DjVuPort"# or #"DjVuSimplePort"#.
-   virtual bool		inherits(const GUTF8String &class_name) const;
+   bool		inherits(const GUTF8String &class_name) const DJVU_OVERRIDE;
 
       /** If #url# is local, it created a \Ref{DataPool}, connects it to the
 	  file with the given name and returns.  Otherwise returns #0#. */
-   virtual GP<DataPool>	request_data(const DjVuPort * source, const GURL & url);
+   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) DJVU_OVERRIDE;
 
       /// Displays error on #stderr#. Always returns 1.
-   virtual bool		notify_error(const DjVuPort * source, const GUTF8String &msg);
+   bool		notify_error(const DjVuPort * source, const GUTF8String &msg) DJVU_OVERRIDE;
    
       /// Displays status on #stderr#. Always returns 1.
-   virtual bool		notify_status(const DjVuPort * source, const GUTF8String &msg);
+   bool		notify_status(const DjVuPort * source, const GUTF8String &msg) DJVU_OVERRIDE;
 };
 
 
@@ -303,12 +304,12 @@ class DJVUAPI DjVuMemoryPort : public DjVuPort
 {
 public:
       /// Returns 1 if #class_name# is #"DjVuPort"# or #"DjVuMemoryPort"#
-   virtual bool		inherits(const GUTF8String &class_name) const;
+   bool		inherits(const GUTF8String &class_name) const DJVU_OVERRIDE;
 
       /** If #url# is one of those, that have been added before by means
 	  of \Ref{add_data}() function, it will return the associated
 	  \Ref{DataPool}. #ZERO# otherwize. */
-   virtual GP<DataPool>	request_data(const DjVuPort * source, const GURL & url);
+   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) DJVU_OVERRIDE;
 
       /** Adds #<url, pool># pair to the internal map. From now on, if
 	  somebody asks for data corresponding to the #url#, it will

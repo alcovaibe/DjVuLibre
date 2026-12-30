@@ -65,6 +65,7 @@
 // From: Leon Bottou, 1/31/2002
 // Almost equal to my initial code.
 
+#include "DjVuOverride.h"
 #include "GContainer.h"
 
 #ifdef HAVE_NAMESPACES
@@ -243,8 +244,7 @@ class ZPCodec : public GPEnabled {
 protected:
   ZPCodec (GP<ByteStream> gbs, const bool encoding, const bool djvucompat=false);
 public:
-  /// Non-virtual destructor.
-  ~ZPCodec();
+  ~ZPCodec() DJVU_OVERRIDE;
   /** Constructs a ZP-Coder.  If argument #encoding# is zero, the ZP-Coder
       object will read code bits from the ByteStream #bs# and return a message
       bit whenever function #decoder# is called.  If flag #encoding# is set

@@ -63,6 +63,7 @@
 #endif
 
 
+#include "DjVuOverride.h"
 #include "IFFByteStream.h"
 #include "GContainer.h"
 #include "Arrays.h"
@@ -118,7 +119,7 @@ public:
    { return new GIFFChunk(name,data); }
 
       /// Destructor
-   virtual ~GIFFChunk(void);
+   ~GIFFChunk(void) DJVU_OVERRIDE;
 
       /// Returns the name of the chunk (without possible #FORM:# or similar prefixes)
    GUTF8String	get_name(void) const;
@@ -259,7 +260,7 @@ public:
    static GP<GIFFManager> create(const GUTF8String &name);
 
       /// Virtual destructor.
-   virtual ~GIFFManager(void);
+   ~GIFFManager(void) DJVU_OVERRIDE;
 
       /// Sets the name of the top level chunk to {\em name}
    void		set_name(const GUTF8String &name);

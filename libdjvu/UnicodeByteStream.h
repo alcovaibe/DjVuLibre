@@ -84,6 +84,7 @@
 */
 //@{
 
+#include "DjVuOverride.h"
 #include "DjVuGlobal.h"
 #include "GString.h"
 #include "ByteStream.h"
@@ -134,23 +135,23 @@ public:
   { return new UnicodeByteStream(bs,encodetype); }
 
   // --- BYTESTREAM INTERFACE
-  ~UnicodeByteStream();
+  ~UnicodeByteStream() DJVU_OVERRIDE;
   /// Sets the encoding type and seek's to position 0.
   void set_encodetype(const GStringRep::EncodeType et=GStringRep::XUTF8);
   void set_encoding(const GUTF8String &encoding);
   /// Simmular to fgets(), except read aheads effect the tell() position.
   virtual GUTF8String gets(size_t const t=0,unsigned long const stopat='\n',bool const inclusive=true); 
   /// Resets the gets buffering as well as physically seeking.
-  virtual int seek(long offset, int whence = SEEK_SET, bool nothrow=false);
+  int seek(long offset, int whence = SEEK_SET, bool nothrow=false) DJVU_OVERRIDE;
   /** Physically reads the specified bytes, and truncate the read ahead buffer.
     */
-  virtual size_t read(void *buffer, size_t size);
+  size_t read(void *buffer, size_t size) DJVU_OVERRIDE;
   /// Not correctly implimented...
-  virtual size_t write(const void *buffer, size_t size);
+  size_t write(const void *buffer, size_t size) DJVU_OVERRIDE;
   /// tell will tell you the read position, including read ahead for gets()...
-  virtual long tell(void) const;
+  long tell(void) const DJVU_OVERRIDE;
   /// Does a flush, and clears the read ahead buffer.
-  virtual void flush(void);
+  void flush(void) DJVU_OVERRIDE;
 
   /// Find out how many lines have been read with gets.
   int get_lines_read(void) const { return linesread; }
@@ -177,7 +178,7 @@ public:
   static GP<XMLByteStream> create(GP<ByteStream> bs);
   static GP<XMLByteStream> create(UnicodeByteStream &bs);
   // --- BYTESTREAM INTERFACE
-  ~XMLByteStream();
+  ~XMLByteStream() DJVU_OVERRIDE;
 };
 
 inline GP<XMLByteStream>

@@ -63,6 +63,7 @@
 #endif
 
 
+#include "DjVuOverride.h"
 #include "DjVuFile.h"
 
 #ifndef macintosh //MCW can't compile
@@ -130,7 +131,7 @@ public:
 	  @param max_size Maximum allowed size of the cache in bytes. */
    static GP<DjVuFileCache> create(const long max_size=5*2*1024*1024);
 
-   virtual ~DjVuFileCache(void);
+   ~DjVuFileCache(void) DJVU_OVERRIDE;
 
       /** Removes file #file# from the cache */
    void		del_file(const DjVuFile * file);
@@ -170,7 +171,7 @@ public:
    class Item : public GPEnabled
 	{
 	public:
-	   virtual ~Item(void);
+	   ~Item(void) DJVU_OVERRIDE;
 	   time_t	get_time(void) const;
 	   GP<DjVuFile>	get_file(void) const;
 	   unsigned int	get_size(void) const;

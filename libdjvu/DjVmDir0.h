@@ -63,6 +63,7 @@
 #endif
 
 
+#include "DjVuOverride.h"
 #include "GString.h"
 
 #ifdef HAVE_NAMESPACES
@@ -122,7 +123,7 @@ public:
 
    static GP<DjVmDir0> create(void) {return new DjVmDir0;}
 
-   virtual ~DjVmDir0(void) {};
+   ~DjVmDir0(void) DJVU_OVERRIDE {};
 
       /// Returns the number of files in the DjVm archive
    int		get_files_num(void) const;
@@ -172,7 +173,7 @@ public:
 	      int offset=-1, int size=-1);
   /// Default constructor
   FileRec(void);
-  virtual ~FileRec(void);
+  ~FileRec(void) DJVU_OVERRIDE;
 };
 
 inline

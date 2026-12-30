@@ -63,6 +63,7 @@
 #endif
 
 
+#include "DjVuOverride.h"
 #include "GThreads.h"
 #include "GString.h"
 #include "GURL.h"
@@ -275,7 +276,7 @@ public:
       */
    static GP<DataPool> create(const GURL &url, int start=0, int length=-1);
 
-   virtual ~DataPool();
+   ~DataPool() DJVU_OVERRIDE;
 
       /** Switches the #DataPool# to slave mode and connects it to the
 	  specified offsets range of the master #DataPool#.

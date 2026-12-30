@@ -123,6 +123,7 @@
 //@{
 
 
+#include "DjVuOverride.h"
 #include "DjVuGlobal.h"
 #include <stddef.h>
 #include <stdlib.h>
@@ -187,10 +188,10 @@ public:
       an IFF file however requires a seekable ByteStream. */
   static GP<IFFByteStream> create(const GP<ByteStream> &bs);
   // --- BYTESTREAM INTERFACE
-  ~IFFByteStream();
-  virtual size_t read(void *buffer, size_t size);
-  virtual size_t write(const void *buffer, size_t size);
-  virtual long tell(void) const;
+  ~IFFByteStream() DJVU_OVERRIDE;
+  size_t read(void *buffer, size_t size) DJVU_OVERRIDE;
+  size_t write(const void *buffer, size_t size) DJVU_OVERRIDE;
+  long tell(void) const DJVU_OVERRIDE;
   // -- NAVIGATING CHUNKS
   /** Enters a chunk for reading.  Function #get_chunk# returns zero when the
       last chunk has already been accessed.  Otherwise it parses a chunk
@@ -266,7 +267,7 @@ public:
       guarantees that pending data have been actually written (i.e. passed to
       the operating system). Class #ByteStream# provides a default
       implementation which does nothing. */
-  virtual void flush(void)
+  void flush(void) DJVU_OVERRIDE
   { ByteStream::Wrapper::flush(); }
   /** This is a simple compare method.  The IFFByteStream may be read for
       the sake of the comparison.  Since IFFByteStreams are non-seekable,

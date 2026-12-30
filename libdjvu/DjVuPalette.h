@@ -63,6 +63,7 @@
 #endif
 
 
+#include "DjVuOverride.h"
 #include "GContainer.h"
 #include "GPixmap.h"
 #include <string.h>
@@ -124,8 +125,7 @@ public:
   /// Generic creator
   static GP<DjVuPalette> create(void) {return new DjVuPalette();}
 
-  /// Non-virtual destructor
-  ~DjVuPalette();
+  ~DjVuPalette() DJVU_OVERRIDE;
   // COPY
   DjVuPalette(const DjVuPalette &ref);
   DjVuPalette& operator=(const DjVuPalette &ref);

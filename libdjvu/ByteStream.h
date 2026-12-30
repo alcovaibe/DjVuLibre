@@ -98,6 +98,7 @@
 //@{
 
 
+#include "DjVuOverride.h"
 #include "Arrays.h"
 #include <stdio.h>
 
@@ -138,7 +139,7 @@ public:
   //@{
 public:
   /** Virtual destructor. */
-  virtual ~ByteStream();
+  ~ByteStream() DJVU_OVERRIDE;
   /** Reads data from a ByteStream.  This function {\em must} be implemented
       by each subclass of #ByteStream#.  At most #size# bytes are read from
       the ByteStream and stored in the memory area pointed to by #buffer#.
@@ -376,18 +377,18 @@ protected:
   Wrapper(void) : bs(0) {}
   Wrapper(const GP<ByteStream> &xbs) : gbs(xbs), bs(xbs) {}
 public:
-  ~Wrapper();
+  ~Wrapper() DJVU_OVERRIDE;
   ByteStream * operator & () const {return bs;}
   ByteStream * operator & () {return bs;}
-  virtual size_t read(void *buffer, size_t size)
+  size_t read(void *buffer, size_t size) DJVU_OVERRIDE
     { return bs->read(buffer,size); }
-  virtual size_t write(const void *buffer, size_t size)
+  size_t write(const void *buffer, size_t size) DJVU_OVERRIDE
     { return bs->write(buffer,size); }
-  virtual long tell(void) const
+  long tell(void) const DJVU_OVERRIDE
     { return bs->tell(); }
-  virtual int seek(long offset, int whence = SEEK_SET, bool nothrow=false)
+  int seek(long offset, int whence = SEEK_SET, bool nothrow=false) DJVU_OVERRIDE
     { return bs->seek(offset,whence,nothrow); }
-  virtual void flush(void)
+  void flush(void) DJVU_OVERRIDE
     { bs->flush(); }
 private:
   // Cancel C++ default stuff

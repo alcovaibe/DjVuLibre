@@ -65,6 +65,7 @@
 // From: Leon Bottou, 1/31/2002
 // Almost equal to my initial code.
 
+#include "DjVuOverride.h"
 #include "GException.h"
 #include "GRect.h"
 #include "GBitmap.h"
@@ -117,7 +118,7 @@ class DJVUAPI GScaler  : public GPEnabled
 protected:  
   GScaler();
 public:
-  virtual ~GScaler();
+  ~GScaler() DJVU_OVERRIDE;
   /** Sets the size of the input image. Argument #w# (resp. #h#) contains the
       horizontal (resp. vertical) size of the input image.  This size is used
       to initialize the internal data structures of the scaler object. */
@@ -187,7 +188,7 @@ protected:
   GBitmapScaler(int inw, int inh, int outw, int outh);
 public:
   /// Virtual destructor.
-  virtual ~GBitmapScaler();
+  ~GBitmapScaler() DJVU_OVERRIDE;
 
   /** Creates an empty GBitmapScaler. You must call functions
       \Ref{GScaler::set_input_size} and \Ref{GScaler::set_output_size} before
@@ -261,7 +262,7 @@ protected:
   GPixmapScaler(int inw, int inh, int outw, int outh);
 public:
   /// Virtual destructor.
-  virtual ~GPixmapScaler();
+  ~GPixmapScaler() DJVU_OVERRIDE;
 
   /** Creates an empty GPixmapScaler. You must call functions
       \Ref{GScaler::set_input_size} and \Ref{GScaler::set_output_size} before

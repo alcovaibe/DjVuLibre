@@ -144,6 +144,7 @@
 //@{
 
 
+#include "DjVuOverride.h"
 #include "ByteStream.h"
 #include "GException.h"
 #include "ZPCodec.h"
@@ -237,9 +238,9 @@ public:
   static GP<ByteStream> create(GP<ByteStream> bs, const int blocksize);
 
   // ByteStream Interface
-  ~BSByteStream();
-  virtual long tell(void) const;
-  virtual void flush(void) = 0;
+  ~BSByteStream() DJVU_OVERRIDE;
+  long tell(void) const DJVU_OVERRIDE;
+  void flush(void) DJVU_OVERRIDE = 0;
 protected:
   // Data
   long            offset;

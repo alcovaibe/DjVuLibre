@@ -63,6 +63,7 @@
 #endif
 
 
+#include "DjVuOverride.h"
 #include "GSmartPointer.h"
 
 #ifdef HAVE_NAMESPACES
@@ -162,8 +163,7 @@ public:
                             int &width, int &height, int &invert);
 
 public:
-  /// Non-virtual destructor.
-  ~MMRDecoder();
+  ~MMRDecoder() DJVU_OVERRIDE;
   /** Create a MMRDecoder object for decoding an image
       of size #width# by #height#. Flag $striped# must be set
       if the image is composed of multiple stripes. */
