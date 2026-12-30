@@ -2,6 +2,8 @@
 // GIFF paths count matching siblings. Positions count all siblings.
 #include "config.h"
 #include "GIFFManager.h"
+#include "DjVuInfo.h"
+#include "DjVuDumpHelper.h"
 #include "GException.h"
 #include <cstdio>
 #include <cstring>
@@ -147,6 +149,49 @@ void short_ids()
         "pad short IDs without truncating longer selectors");
 }
 
+void info_and_dump()
+{
+  unsigned char data[] = {0, 64, 0, 48, 24, 0xff, 0x90, 1, 22, 0};
+  GP<DjVuInfo> info = DjVuInfo::create();
+  const int orientations[] = {0, 0, 2, 0, 0, 3, 1, 0};
+  for (int i=0; i<8; ++i)
+    {
+      data[9] = 0xa0 | i;
+      info->decode(*ByteStream::create(data, sizeof(data)));
+      check(info->orientation == orientations[i] && info->version == 24 && info->dpi == 400,
+            "INFO orientation bits, version and dpi");
+    }
+  info->decode(*ByteStream::create(data, 5));
+  check(info->width == 64 && info->height == 48 && info->dpi == 300 &&
+        info->orientation == 0, "legacy INFO defaults");
+  expect_error([&] { info->decode(*ByteStream::create(data, 4)); }, "DjVuInfo.corrupt_file");
+
+  GP<GIFFManager> doc = GIFFManager::create("FORM:DJVM");
+  TArray<char> payload(4);
+  std::memcpy((char *)payload, data, 5);
+  doc->add_chunk(".DJVM.FORM:DJVU[2]", GIFFChunk::create("INFO", payload));
+  check(doc->get_chunks_number("DJVU") == 3 && !doc->get_chunk("DJVU[1].INFO") &&
+        doc->get_chunk("DJVU[2].INFO"), "automatic creation of missing parent forms");
+  expect_error([&] { doc->add_chunk("DJVU[", leaf("DATA", 'a')); }, "GIFFManager.unmatched");
+  GP<ByteStream> stream = ByteStream::create();
+  doc->save_file(stream);
+  stream->seek(0);
+  GP<ByteStream> dump = DjVuDumpHelper().dump(stream);
+  dump->seek(0);
+  check(dump->getAsUTF8().search("DjVu 64x48, v24") >= 0, "nested INFO dump");
+}
+
+void stdio_modes()
+{
+  FILE *file = std::tmpfile();
+  check(file != nullptr, "stdio mode fixture");
+  expect_error([&] { ByteStream::create(file, "b?", false); }, "ByteStream.bad_mode");
+  GP<ByteStream> stream = ByteStream::create(file, "w+b", true);
+  stream->write8('x');
+  stream->seek(0);
+  check(stream->read8() == 'x', "update mode after rejecting invalid borrowed mode");
+}
+
 void property_order()
 {
   GP<GIFFManager> tree = GIFFManager::create("FORM:TEST");
@@ -177,10 +222,12 @@ int main()
     short_ids();
     child_deletion();
     property_order();
+    info_and_dump();
+    stdio_modes();
   } G_CATCH(ex) {
     std::fprintf(stderr, "%s\n", ex.get_cause());
     return 1;
   } G_ENDCATCH;
-  std::puts("PASS IFF paths, short IDs, deletion, property order and binary data");
+  std::puts("PASS IFF paths, deletion, property order, INFO, chunk dumps and stdio modes");
   return 0;
 }

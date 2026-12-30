@@ -3,6 +3,7 @@
 #include "ByteStream.h"
 #include "DataPool.h"
 #include "DjVmDoc.h"
+#include "DjVuDocument.h"
 #include "DjVuInfo.h"
 #include "IFFByteStream.h"
 #include <cstdio>
@@ -55,6 +56,24 @@ GP<DataPool> page()
   return DataPool::create(bytes);
 }
 
+void directory_positions()
+{
+  typedef DjVmDir::File File;
+  GP<DjVmDir> dir = DjVmDir::create();
+  GP<File> a = File::create("a", "a", "A", File::PAGE);
+  GP<File> b = File::create("b", "b", "B", File::PAGE);
+  GP<File> c = File::create("c", "c", "C", File::PAGE);
+  GP<File> dict = File::create("dict", "dict", "Dictionary", File::INCLUDE);
+  check(dir->insert_file(c) == 0 && dir->insert_file(dict, 0) == 0 &&
+        dir->insert_file(a, 0) == 0 && dir->insert_file(b, 2) == 2,
+        "physical insertion positions");
+  check(dir->get_files_num() == 4 && dir->get_pages_num() == 3 &&
+        dir->pos_to_file(1) == dict && dir->page_to_file(0) == a &&
+        dir->page_to_file(1) == b && dir->page_to_file(2) == c &&
+        a->get_page_num() == 0 && b->get_page_num() == 1 && c->get_page_num() == 2,
+        "renumber pages across non-page components");
+}
+
 void reserved_names()
 {
   typedef DjVmDir::File File;
@@ -79,6 +98,21 @@ void reserved_names()
         second->offset >= first->offset + first->size &&
         copy->get_data(first->get_load_name())->get_length() == first->size,
         "bundle alignment and recorded size");
+  out->seek(0);
+  GP<DjVuDocument> bundle = DjVuDocument::create(out);
+  bundle->wait_for_complete_init();
+  check(bundle->is_init_ok() && bundle->get_doc_type() == DjVuDocument::BUNDLED,
+        "initialize bundled document");
+  GP<DataPool> component = bundle->request_data(0, bundle->page_to_url(1));
+  check(component && component->get_length() == second->size,
+        "read a page through the document component URL");
+  bool rejected = false;
+  G_TRY {
+    bundle->request_data(0, GURL::UTF8("memory://other/a_1.djvu"));
+  } G_CATCH(ex) {
+    rejected = true;
+  } G_ENDCATCH;
+  check(rejected, "reject a component belonging to another bundle");
 }
 }
 
@@ -86,6 +120,7 @@ int main()
 {
   G_TRY {
     sparse_reads();
+    directory_positions();
     reserved_names();
   } G_CATCH(ex) {
     std::fprintf(stderr, "%s\n", ex.get_cause());

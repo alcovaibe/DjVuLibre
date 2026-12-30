@@ -175,3 +175,48 @@ if test -x "$xml"; then
     fi
     echo "PASS: XML page selection and complementary annotation and text flags"
 fi
+
+# A red R6 run on transparent paper, plus escaped PostScript text.
+# 0xfff is transparent and the low 20 bits give the run length.
+{
+    printf 'R6\n# bg-bw fg-color\n64 48 1\n\377\000\000'
+    y=0
+    while test "$y" -lt 48; do
+        printf '\377\360\000\010\000\000\000\010\377\360\000\060'
+        y=$((y + 1))
+    done
+    cat <<'END'
+# T 4:8 24:0 24x8+4+8 (Hello\040A\(B\))
+END
+} > "$work/color.sep"
+"$tools/csepdjvu$ext" "$work/color.sep" "$work/sep.djvu"
+"$tools/djvutxt$ext" --detail=word "$work/sep.djvu" > "$work/word"
+grep -Fq '(word 4 32 28 40 "Hello A(B)")' "$work/word"
+"$tools/djvuextract$ext" "$work/sep.djvu" "BG44=$work/paper.iw44" 2>"$work/extract.log"
+printf 'size\n' > "$work/dimensions"
+test "$("$tools/djvused$ext" -f "$work/dimensions" "$work/sep.djvu")" = 'width=64 height=48'
+test "$("$tools/djvused$ext" -e size "$work/paper.iw44")" = 'width=6 height=4'
+echo "PASS: separated color runs, escaped OCR, and DjVu and IW44 dimensions"
+
+if test "$tiff" = yes; then
+    "$tools/ddjvu$ext" -1 -mode=mask -format=tiff -quality=raw "$work/sep.djvu" "$work/mask.tif"
+    "$tools/cjb2$ext" -dpi 300 "$work/mask.tif" "$work/bitonal.djvu"
+    for file in sep bitonal; do
+        "$tools/ddjvu$ext" -1 -mode=mask -format=pbm "$work/$file.djvu" "$work/$file.pbm"
+    done
+    cmp "$work/sep.pbm" "$work/bitonal.pbm"
+    echo "PASS: bitonal TIFF scanline round trip"
+fi
+
+"$tools/bzz$ext" -e900 < "$work/marks.pbm" > "$work/pipe.bzz"
+"$tools/bzz$ext" -d < "$work/pipe.bzz" > "$work/pipe.pbm"
+cmp "$work/marks.pbm" "$work/pipe.pbm"
+"$tools/djvuserve$ext" "$sample" > "$work/redirect"
+grep -Fqx 'Location: lizard2002.djvu/index.djvu' "$work/redirect"
+PATH_INFO=/lizard2002.djvu PATH_TRANSLATED="$sample" REQUEST_METHOD=HEAD \
+    QUERY_STRING='bundled&download' "$tools/djvuserve$ext" > "$work/head"
+grep -Fqx 'Content-Disposition: attachment; filename="lizard2002.djvu"' "$work/head"
+length=$(wc -c < "$sample")
+grep -Fqx "Content-Length: $((length))" "$work/head"
+test "$(wc -l < "$work/head")" -eq 5
+echo "PASS: BZZ standard streams, bundled redirect and download headers"

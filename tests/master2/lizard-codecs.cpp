@@ -6,6 +6,7 @@
 #include "GBitmap.h"
 #include "GPixmap.h"
 #include "GRect.h"
+#include "GScaler.h"
 #include "IW44Image.h"
 #include "JB2Image.h"
 #include <cstdio>
@@ -62,6 +63,76 @@ void resize_array()
           !a[-2].length() && !a[8].length(), "array overlap and initialization");
   a.empty();
   require(a.size() == 0, "array destruction");
+}
+
+void sort_ranges()
+{
+  GTArray<int> values(-3, 70);
+  values[-3] = 99;
+  values[70] = -99;
+  for (int i = 0; i < 72; ++i)
+    values[i-2] = (71-i) % 9;
+  values.sort(-2, 69);
+  require(values[-3] == 99 && values[70] == -99, "sort range boundaries");
+  for (int i = 0; i < 72; ++i)
+    require(values[i-2] == i/8, "partition and insertion sort with equal keys");
+  values.sort();
+  require(values[-3] == -99 && values[70] == 99, "whole array sort");
+}
+
+void check_crop(const GPixmap &full, const GPixmap &part, const GRect &rect)
+{
+  require((int)part.columns() == rect.width() && (int)part.rows() == rect.height(),
+          "scaled rectangle dimensions");
+  for (int y = 0; y < rect.height(); ++y)
+    for (int x = 0; x < rect.width(); ++x)
+      require(part[y][x] == full[y+rect.ymin][x+rect.xmin], "scaled rectangle pixel");
+}
+
+void scale_regions()
+{
+  GP<GPixmap> src = GPixmap::create(13, 17);
+  for (int y = 0; y < 13; ++y)
+    {
+      GPixel *row = (*src)[y];
+      require(row && src->columns() == 17, "source row for scaling");
+      for (int x = 0; x < 17; ++x)
+        {
+          row[x].r = 13*x;
+          row[x].g = 17*y;
+          row[x].b = 8*(x+y);
+        }
+    }
+  GP<GPixmap> full = GPixmap::create(), part = GPixmap::create();
+  // Partial source tiles and a crop starting inside a destination tile.
+  const GRect down(1, 2, 12, 8), up(2, 1, 24, 19);
+  full->downsample43(src);
+  part->downsample43(src, &down);
+  check_crop(*full, *part, down);
+  full->upsample23(src);
+  part->upsample23(src, &up);
+  check_crop(*full, *part, up);
+
+  const GRect input(0, 0, 17, 13), output(0, 0, 7, 5), tile(1, 2, 5, 3);
+  GP<GPixmapScaler> scaler = GPixmapScaler::create(17, 13, 7, 5);
+  scaler->scale(input, *src, output, *full);
+  GRect needed;
+  scaler->get_input_rect(tile, needed);
+  GP<GPixmap> cropped = GPixmap::create(*src, needed);
+  scaler->scale(needed, *cropped, tile, *part);
+  check_crop(*full, *part, tile);
+
+  GP<GBitmap> mask = GBitmap::create(3, 4);
+  mask->set_grays(3);
+  for (int y = 0; y < 3; ++y)
+    for (int x = 0; x < 4; ++x)
+      (*mask)[y][x] = x % 3;
+  const GRect foreground(1, 3, 4, 3);
+  GP<GPixmap> dst = GPixmap::create(3, 4, &GPixel::BLACK);
+  dst->stencil(mask, src, 2, &foreground, 1.0, GPixel::WHITE);
+  require((*dst)[0][0] == GPixel::BLACK && (*dst)[0][2] == (*src)[1][1] &&
+          (*dst)[1][2] == (*src)[2][1] && (*dst)[0][1].r == 7,
+          "transparent, opaque and half-tone stencil samples");
 }
 
 void palette()
@@ -162,6 +233,8 @@ int main()
 {
   G_TRY {
     resize_array();
+    sort_ranges();
+    scale_regions();
     blits();
     palette();
     dictionary();
@@ -171,6 +244,6 @@ int main()
     ex.perror();
     return 1;
   } G_ENDCATCH;
-  std::puts("PASS array bounds, bitmap blits, palette, JB2 dictionary, masked IW44 and BZZ");
+  std::puts("PASS array bounds and sorting, scaled crops, stencil, blits, palette, JB2, IW44 and BZZ");
   return 0;
 }

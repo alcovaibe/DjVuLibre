@@ -18,6 +18,20 @@ void check(bool ok, const char *why)
     G_THROW(why);
 }
 
+void string_ranges()
+{
+  const GUTF8String word("abcdef");
+  check(word.substr(-3, -1) == "def" && word.substr(-8, 2) == "ab" &&
+        word.substr(2, -2) == "cdef" && word.substr(3, 10) == "def",
+        "relative substring bounds");
+  check(!GStringRep::UTF8::create("abcdef", 3, -5) && !word.substr(9, 2).length() &&
+        !word.substr(0, 0).length(), "empty substring ranges");
+  GP<GStringRep> range = GStringRep::UTF8::create("abcdef", 2, -2);
+  check(range && range->cmp("cde") == 0, "relative end in the byte-string factory");
+  const char bytes[] = {'a', 'b', 'c'};
+  check(GUTF8String(bytes, sizeof(bytes)) == "abc", "bounded byte string");
+}
+
 void unicode()
 {
   // Legacy input also accepts five- and six-byte sequences. A partial
@@ -92,6 +106,13 @@ void expressions()
   miniexp_pprin_r(&io, list, 10);
   check(out == "(a |b c| \n  \"AB\\n\\U0000E9\\U01F600\\0007xZ\" \n  . 3 )",
         "MiniExp wrapped list and long escapes");
+  char tokens[] = "(alpha(12 -3)42abc|x y|\"tail\")";
+  io.data[0] = tokens;
+  list = miniexp_read_r(&io);
+  out.clear();
+  miniexp_prin_r(&io, list);
+  check(out == "(alpha (12 -3) 42abc |x y| \"tail\")",
+        "adjacent MiniExp symbols, numbers and delimiters");
   char truncated[] = "\"unterminated\n123";
   io.data[0] = truncated;
   check(miniexp_read_r(&io) == miniexp_dummy, "unterminated MiniExp string");
@@ -105,12 +126,15 @@ void message_fields()
   const char xml[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
     "<ROOT><!-- > --><BODY><?skip > ?>"
     "<MESSAGE name=\"format\" value=\"%1!+05d! %2!6.3s! %3!#x!\"/>"
+    "<MESSAGE name=\"refs\" number=\"17\" value=\"%0!d! %2!s! %1!s! %3!s! %a %1!\"/>"
     "<MESSAGE name=\"wide\" value=\"%1!99999s!\"/></BODY></ROOT>";
   DjVuMessageLite::AddByteStreamLater(ByteStream::create(xml, sizeof(xml)-1));
   const DjVuMessageLite &messages = DjVuMessageLite::create_lite();
   check(messages.LookUp(ERR_MSG("format") "\t42\tabcdef\t31") == "+0042    abc 0x1f",
         "message field flags, width and precision");
   check(messages.LookUp(ERR_MSG("wide") "\tx").length() == 512, "bounded message width");
+  check(messages.LookUp(ERR_MSG("refs") "\t%2!s!\tend") == "17 end %2!s! %3!s! %a %1!",
+        "missing, literal and unfinished fields, no rescan");
   const char mismatch[] = "<ROOT><CHILD></ROOT>";
   bool rejected = false;
   G_TRY {
@@ -119,6 +143,26 @@ void message_fields()
     rejected = std::strstr(ex.get_cause(), "XMLTags.unmatched_end") != nullptr;
   } G_ENDCATCH;
   check(rejected, "mismatched closing tag");
+}
+
+void annotation_geometry()
+{
+  const int xx[] = {0, 10, 0}, yy[] = {0, 0, 10};
+  GP<GMapPoly> tri = GMapPoly::create(xx, yy, 3);
+  check(tri->does_side_cross_rect(GRect(10, 0, 1, 1), 0) &&
+        tri->does_side_cross_rect(GRect(4, 4, 2, 2), 1) &&
+        tri->does_side_cross_rect(GRect(-1, -1, 1, 1), 2) &&
+        !tri->does_side_cross_rect(GRect(1, 1, 2, 2), 1),
+        "closed rectangle edges, crossing and disjoint sides");
+  GP<DjVuANT> anno = DjVuANT::create();
+  anno->hor_align = DjVuANT::ALIGN_RIGHT;
+  anno->ver_align = DjVuANT::ALIGN_BOTTOM;
+  anno->zoom = DjVuANT::ZOOM_WIDTH;
+  const GUTF8String raw = anno->encode_raw();
+  GP<DjVuANT> copy = DjVuANT::create();
+  copy->decode(*ByteStream::create((const char *)raw, raw.length()));
+  check(copy->hor_align == anno->hor_align && copy->ver_align == anno->ver_align &&
+        copy->zoom == anno->zoom, "alignment and zoom round trip");
 }
 
 void links()
@@ -150,14 +194,16 @@ void links()
 int main()
 {
   G_TRY {
+    string_ranges();
     unicode();
     expressions();
     message_fields();
     links();
+    annotation_geometry();
   } G_CATCH(ex) {
     std::fprintf(stderr, "%s\n", ex.get_cause());
     return 1;
   } G_ENDCATCH;
-  std::puts("PASS UTF-8, MiniExp escapes and wrapping, XML messages and map areas");
+  std::puts("PASS UTF-8 ranges, MiniExp tokens, XML message fields and annotation geometry");
   return 0;
 }

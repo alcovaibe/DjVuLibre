@@ -31,6 +31,10 @@ static int make_tile(const char *path)
     TIFFSetField(image, TIFFTAG_IMAGELENGTH, 8);
     TIFFSetField(image, TIFFTAG_TILEWIDTH, 16);
     TIFFSetField(image, TIFFTAG_TILELENGTH, 16);
+    TIFFSetField(image, TIFFTAG_SOFTWARE, "DjVu (test)");
+    TIFFSetField(image, TIFFTAG_COPYRIGHT, "fallback author");
+    TIFFSetField(image, TIFFTAG_DOCUMENTNAME, "tile title");
+    TIFFSetField(image, TIFFTAG_IMAGEDESCRIPTION, "original subject");
     TIFFSetField(image, TIFFTAG_BITSPERSAMPLE, 8);
     TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, 1);
     TIFFSetField(image, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
@@ -56,7 +60,10 @@ static int check_page(FILE *output)
         return 0;
     return strstr(pdf, "/MediaBox [0.0000 0.0000 144.0000 144.0000]") &&
            strstr(pdf, "144.0000 0.0000 0.0000 96.0000 0.0000 24.0000 cm /Im1_1 Do") &&
-           strstr(pdf, "/FitWindow true") && strstr(pdf, "/Interpolate true");
+           strstr(pdf, "/FitWindow true") && strstr(pdf, "/Interpolate true") &&
+           strstr(pdf, "/Creator (DjVu \\(test\\))\n/Author (fallback author)\n"
+                       "/Title (tile title)\n/Subject (override)\n/Keywords (one,two)\n") &&
+           !strstr(pdf, "original subject");
 }
 
 #ifdef JPEG_SUPPORT
@@ -110,7 +117,8 @@ int main(int argc, char **argv)
 {
     char paper[] = "unknown";
     const char *options[] = {"tiff2pdf", "-p", paper, "-w", "2", "-l", "2",
-                             "-F", "-f", "-b", "-d", "-e", "20261230000000", NULL};
+                             "-Ffbd", "-soverride", "-k", "one,two",
+                             "-e", "20261230000000", "--", NULL};
     TIFFErrorHandler old;
     TIFF *input;
     FILE *output;

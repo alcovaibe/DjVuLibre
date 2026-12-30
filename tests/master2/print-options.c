@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Exercise option parsing through the C API, bypassing djvups prevalidation. */
 #include <libdjvu/ddjvuapi.h>
+#include <libdjvu/miniexp.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -248,6 +250,56 @@ static void check_formats(ddjvu_context_t *ctx, ddjvu_document_t *doc)
     CHECK(!ddjvu_format_create(DDJVU_FORMAT_RGBMASK32, 4, mask32));
 }
 
+/* A single-page file with a legacy ANTa string. A raw tab and an unknown
+   escape select compatibility mode. A quoted double quote stays literal. */
+static void check_legacy_annotation(ddjvu_context_t *ctx)
+{
+    static const char annotation[] = "(metadata (Title \"a\\q\tb\\\"c\"))";
+    static const unsigned char header[] = {
+        'A','T','&','T', 'F','O','R','M', 0,0,0,30 + sizeof(annotation) - 1,
+        'D','J','V','U', 'I','N','F','O', 0,0,0,10,
+        0,16, 0,16, 24,0, 44,1, 22,1,
+        'A','N','T','a', 0,0,0,sizeof(annotation) - 1
+    };
+    ddjvu_document_t *doc = ddjvu_document_create(ctx, NULL, 0);
+    CHECK(doc);
+    ddjvu_stream_write(doc, 0, (const char *)header, sizeof(header));
+    ddjvu_stream_write(doc, 0, annotation, sizeof(annotation) - 1);
+    ddjvu_stream_close(doc, 0, 0);
+    wait_for(ctx, doc, NULL, ddjvu_document_job(doc));
+    miniexp_t anno = ddjvu_document_get_pageanno(doc, 0);
+    CHECK(miniexp_consp(anno));
+    const char *title = ddjvu_anno_get_metadata(anno, miniexp_symbol("Title"));
+    CHECK(title && !strcmp(title, "a\\q\tb\"c"));
+    ddjvu_miniexp_release(doc, anno);
+    ddjvu_document_release(doc);
+}
+
+static void check_fileinfo_prefix(ddjvu_document_t *doc)
+{
+    int files = ddjvu_document_get_filenum(doc);
+    int pages = 0;
+    for (int i = 0; i < files; ++i) {
+        ddjvu_fileinfo_t full, prefix;
+        const char *guard = "untouched";
+        CHECK(ddjvu_document_get_fileinfo(doc, i, &full) == DDJVU_JOB_OK);
+        CHECK(full.id && full.name && full.title && full.size > 0);
+        if (full.type == 'P') {
+            CHECK(full.pageno == pages);
+            ++pages;
+        } else {
+            CHECK(full.pageno == -1);
+        }
+        prefix.id = prefix.name = prefix.title = guard;
+        CHECK(ddjvu_document_get_fileinfo_imp(doc, i, &prefix,
+              offsetof(ddjvu_fileinfo_t, id)) == DDJVU_JOB_OK);
+        CHECK(prefix.type == full.type && prefix.pageno == full.pageno &&
+              prefix.size == full.size && prefix.id == guard &&
+              prefix.name == guard && prefix.title == guard);
+    }
+    CHECK(pages > 0 && pages == ddjvu_document_get_pagenum(doc));
+}
+
 static void check_pageinfo_prefix(ddjvu_document_t *doc)
 {
     ddjvu_pageinfo_t full, prefix;
@@ -273,8 +325,10 @@ int main(int argc, char **argv)
     check_print(ctx, doc);
     check_formats(ctx, doc);
     check_pageinfo_prefix(doc);
+    check_fileinfo_prefix(doc);
     ddjvu_document_release(doc);
+    check_legacy_annotation(ctx);
     ddjvu_context_release(ctx);
-    puts("PASS job progress, page messages, thumbnails, print options, page order, RGB masks, XOR, indexed color and packed tiles");
+    puts("PASS job progress, page messages, thumbnails, print options, page order, RGB masks, XOR, indexed color, packed tiles, file info and legacy annotations");
     return 0;
 }
