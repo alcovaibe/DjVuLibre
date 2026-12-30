@@ -20,7 +20,7 @@ EXTRA_DIST = COPYRIGHT autogen.sh djvulibre.spec
 
 EXTRA_DIST += doc debian win32
 
-EXTRA_DIST += AGENTS.md .gitignore .github/README.md \
+EXTRA_DIST += AGENTS.md .gitignore .clang-tidy .github/README.md \
  docs/master2/README.md docs/master2/p0.md docs/master2/p1.md docs/master2/issues.csv docs/master2/open-issues.md \
  docs/master2/windows-build.md tests/master2/windows-build.py \
  docs/master2/document-tools.md docs/master2/windows-packaging.md \

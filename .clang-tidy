@@ -1,0 +1,3 @@
+Checks: '-*,readability-duplicate-include,readability-redundant-declaration,modernize-use-override,performance-for-range-copy'
+HeaderFilterRegex: '.*'
+WarningsAsErrors: 'modernize-use-override'

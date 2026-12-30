@@ -168,7 +168,7 @@ dependencies above. Use simple directory names without spaces.
 | Tool and tested version | Scope | Output |
 | --- | --- | --- |
 | [CodeQL CLI](https://docs.github.com/en/code-security/concepts/code-scanning/codeql/codeql-cli) 2.27.7, C++ bundle with `codeql/cpp-queries` 1.10.2 (previously tested for quality) | [Five maintainability queries](../../tests/master2/quality.qls) and the standard [extended security suite](https://docs.github.com/en/code-security/concepts/code-scanning/codeql/codeql-query-suites) | `quality.sarif`, `security.sarif`, `database/`, `codeql.log`, `codeql-security.log` |
-| clang-tidy 19.1.7 with `run-clang-tidy` and Bear 3.1.6 | Duplicate includes, redundant declarations, missing override specifiers and copies in range loops | `compile_commands.json`, `clang-tidy.log` |
+| clang-tidy 19.1.7 with `run-clang-tidy` and Bear 3.1.6 | Duplicate includes, redundant declarations, missing override specifiers and range-loop copies in sources and included headers | `compile_commands.json`, `clang-tidy.log`, `header-c++98.log`, `header-c++11.log` |
 | Lizard 1.26.2 | Function metrics under `libdjvu`, `tools` and `xmltools` | `complexity.csv` with cyclomatic complexity in column 2 |
 | ShellCheck 0.10.0 | `autogen.sh` and the fork's shell tests | `shellcheck.log` |
 
@@ -201,19 +201,37 @@ make -C "$work/full" check
 python3 tests/master2/analyze.py "$work/tidy" --only clang-tidy -j 4
 ```
 
-Native `make check` runs [override-dispatch](../../tests/master2/override-dispatch.cpp)
-in both build profiles. It exercises reads and seeks through `ByteStream`
-on copied, read-only and pooled data. It also checks BZZ block boundaries,
-encoder finalization and native string conversion. The test works with
-`NDEBUG` and needs no analysis tools. The separate clang-tidy run checks
-the declarations themselves. On failure inspect `$work/tidy/clang-tidy.log`.
+Native `make check` runs two dispatch tests in both build profiles. They
+work with `NDEBUG` and need no analysis tools.
+
+* [override-dispatch](../../tests/master2/override-dispatch.cpp) exercises
+  reads and seeks through `ByteStream` on copied, read-only and pooled data,
+  BZZ block boundaries, encoder finalization and native string conversion.
+* [header-dispatch](../../tests/master2/header-dispatch.cpp) checks
+  rectangular, oval and polygonal annotations through `GMapArea`. It tests
+  hit detection, copies, transforms and exported coordinates. It also checks
+  that a wrapped IFF stream respects chunk lengths and padding.
+
+The driver and direct clang-tidy invocations share the root
+[.clang-tidy](../../.clang-tidy) configuration. The header filter includes
+all non-system headers reached by the build. A missing override in an
+included header fails the run. Use a C++11 or newer build for the main
+scan. Conditional code is checked only when the build enables it.
 
 The private [DjVuOverride.h](../../libdjvu/DjVuOverride.h) defines
 `DJVU_OVERRIDE` as `override` in C++11 and later, including MSVC 2012+
 with its legacy `__cplusplus` value. In C++98 the macro expands to nothing.
 An override inherits virtual dispatch from its base in either mode.
-Only implementation files include this header. When copying the MiniLisp
-example separately, keep `DjVuOverride.h` alongside `miniexp.cpp`.
+Keep `DjVuOverride.h` with the internal C++ headers or a separate copy of
+`miniexp.cpp`. The two installed API headers have no dependency on it.
+
+Before tracing the build, the driver checks the headers using
+`DJVU_OVERRIDE` together in C++98 and C++11 modes, including the internal
+IW44 subclasses. Clang rejects C++11 extensions in the C++98 probe.
+A temporary header with a deliberately missing override must then trigger
+the expected error. This catches accidental removal of the header filter
+or the error policy. Inspect the two header logs for compatibility failures
+and `clang-tidy.log` for the main scan.
 
 Compared with [47b220a](https://github.com/alcovaibe/DjVuLibre/commit/47b220adf087fbedeb956797966a56960f7f583f),
 the full Linux x86-64 build with clang-tidy 19.1.7 went from 121 missing
@@ -228,8 +246,24 @@ shared and minimal static builds. Native Windows builds were not run.
 The follow-up to [167262b](https://github.com/alcovaibe/DjVuLibre/commit/167262b13fddf8008587e4e2dd9ac6e6cadab218)
 removed the redundant `<stdio.h>` from the Unix and OS/2 block in
 [`GOS.cpp`](../../libdjvu/GOS.cpp). The unconditional include remains.
-The same four clang-tidy checks on the same 79 Linux translation units
-now report zero diagnostics, down from one duplicate include.
+The four checks on the same 79 Linux translation units then reported zero
+diagnostics in the implementation files.
+
+### Header results against a67af7c
+
+With header diagnostics enabled, [a67af7c](https://github.com/alcovaibe/DjVuLibre/commit/a67af7c2cac69338f95ec5de06a5b14df572867a)
+had 170 unique missing overrides in 30 headers. Repeated inclusions
+produced 2,933 diagnostics. The same full Linux build now reports zero
+across the 79 translation units. All 62 active project headers were
+included. `libdjvu/Template.h` is a documentation example.
+
+The C++98 probe also exposed 16 redundant semicolons after declarations
+and inline definitions. Each use of `DJVUEXTERNCAPI` now supplies its own
+terminator in both C and C++. GCC 14 compiled the 30 affected headers
+individually in C++98, C++11 and C++17 modes. The virtual tables, class
+sizes and alignments in the combined header probe matched the baseline.
+Linux x86-64 clients built with old and new headers passed with both
+shared libraries. Native Windows builds were not run.
 
 ### First Linux measurements
 

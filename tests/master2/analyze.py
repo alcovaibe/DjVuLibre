@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = {
@@ -17,8 +18,6 @@ TOOLS = {
     'lizard': ['lizard'],
     'shellcheck': ['shellcheck'],
 }
-CHECKS = ('-*,readability-duplicate-include,readability-redundant-declaration,'
-          'modernize-use-override,performance-for-range-copy')
 
 
 def git(*args):
@@ -55,7 +54,37 @@ def codeql(src, out, jobs):
     return counts['quality'], counts['security']
 
 
+def check_header_overrides(src, out):
+    """Verify both macro expansions and catch a disabled header filter."""
+    with tempfile.TemporaryDirectory(dir=out) as directory:
+        probe = Path(directory)
+        unit = probe / 'probe.cpp'
+        include = src / 'libdjvu'
+        headers = [h for h in sorted(include.glob('*.h'))
+                   if b'DJVU_OVERRIDE' in h.read_bytes()]
+        # Use the same guard as IW44Image.cpp to see both codec subclasses.
+        unit.write_text('#define IW44IMAGE_IMPLIMENTATION\n' +
+                        ''.join(f'#include "{h.name}"\n' for h in headers))
+        cmd = ['clang-tidy', '-quiet', f'--config-file={src / ".clang-tidy"}',
+               unit, '--', '-DHAVE_CONFIG_H', f'-I{src}', f'-I{include}']
+        for standard in ('c++98', 'c++11'):
+            run(probe, out / f'header-{standard}.log', *cmd, f'-std={standard}',
+                '-Werror=c++11-extensions')
+
+        # A missing specifier in an included header must fail for this rule.
+        unit.write_text('#include "probe.h"\n')
+        (probe / 'probe.h').write_text(
+            'struct Base { virtual void change(); };\n'
+            'struct Child : Base { void change(); };\n')
+        result = subprocess.run([*cmd, '-std=c++11'], cwd=probe, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if not result.returncode or not re.search(
+                r'probe\.h:\d+:\d+: error: .*\[modernize-use-override\b', result.stdout):
+            raise ValueError(f'Expected an override error in probe.h\n{result.stdout}')
+
+
 def tidy(src, out, jobs):
+    check_header_overrides(src, out)
     db = out / 'compile_commands.json'
     run(src, out / 'bear.log', 'bear', '--output', db, '--', 'make', f'-j{jobs}')
     files = {str((Path(entry['directory']) / entry['file']).resolve())
@@ -64,8 +93,7 @@ def tidy(src, out, jobs):
         raise ValueError('Bear captured no compilation commands')
     log = out / 'clang-tidy.log'
     run(src, log, 'run-clang-tidy', '-p', out, '-j', str(jobs), '-quiet',
-        '-warnings-as-errors=modernize-use-override',
-        '-config', json.dumps({'Checks': CHECKS}))
+        '-config-file', src / '.clang-tidy')
     warnings = re.findall(r'warning: .*?\[([\w.-]+)\]$', log.read_text(), re.M)
     return {'translation_units': len(files), 'diagnostics': dict(Counter(warnings))}
 
