@@ -1,7 +1,7 @@
 # Function complexity after the C++11 migration
 
-The [second pass](#second-pass-at-90b442b) covers the next 25 functions
-and records the latest verification results.
+The [third pass](#third-pass-at-4333771) brings 50 functions within the
+review threshold. The first two passes below record earlier measurements.
 
 ## First pass at d26db61
 
@@ -310,3 +310,172 @@ DLL export. After relinking, the export names matched on x86 (3,052),
 x64 (3,053) and ARM64 (3,055). All DjVuLibre imports from 17 tools and
 a C client resolved on each target. These checks cover cross-compilation
 and linking. Native Windows execution and MSVC were not tested.
+
+## Third pass at 4333771
+
+A fresh measurement of [4333771](https://github.com/alcovaibe/DjVuLibre/commit/4333771bbd6c913428e007e59593739ad2826121)
+found 96 functions above CCN 15. The previous report of 100 predates
+the intervening refactoring. Both sides of this comparison use Lizard
+1.26.2, the same three directories and the same threshold.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Functions counted | 3,848 | 3,957 |
+| CCN above 15 | 96 | 46 |
+| Maximum CCN | 30 | 20 |
+| Selected functions above 15 | 50 | 0 |
+| New functions above 15 | — | 0 |
+
+### Selection and results
+
+Run the [analysis commands](#reproduce-the-checks) on each revision.
+For the table, filter the baseline CSV to column 2 greater than 15.
+Sort by descending CCN, then by relative path (column 7) and numeric
+start line (column 10). Take the first 50, including the first three
+of seven tied at 20. The locations below refer to the baseline.
+Match overloads by signature. The file-local XML helper
+`make_child_layer` dropped top-level `const` on three by-value parameters.
+The remaining 46 entries have identical paths, signatures and CCNs.
+
+| Rank | Source and original line | Function | Before | After |
+| ---: | --- | --- | ---: | ---: |
+| 1 | `libdjvu/DataPool.cpp:1110` | `DataPool::get_data` | 30 | 11 |
+| 2 | `libdjvu/GBitmap.cpp:636` | `GBitmap::blit` | 30 | 14 |
+| 3 | `libdjvu/IW44EncodeCodec.cpp:1087` | `IW44Image::Codec::Encode::estimate_decibel` | 30 | 3 |
+| 4 | `libdjvu/JB2Image.cpp:1353` | `JB2Dict::JB2Codec::code` | 30 | 14 |
+| 5 | `libdjvu/XMLParser.cpp:638` | `make_child_layer` | 30 | 10 |
+| 6 | `libdjvu/miniexp.cpp:1834` | `read_c_string` | 30 | 6 |
+| 7 | `tools/cjb2.cpp:732` | `main` | 30 | 4 |
+| 8 | `libdjvu/ddjvuapi.cpp:3417` | `subset_outline` | 29 | 10 |
+| 9 | `tools/csepdjvu.cpp:1443` | `csepdjvu_page` | 29 | 14 |
+| 10 | `tools/csepdjvu.cpp:1703` | `main` | 29 | 14 |
+| 11 | `tools/tiff2pdf.c:1975` | `t2p_read_tiff_size` | 29 | 12 |
+| 12 | `libdjvu/DjVuAnno.cpp:1170` | `DjVuANT::get_map_areas` | 28 | 5 |
+| 13 | `libdjvu/GString.cpp:1911` | `GStringRep::UTF8toUCS4` | 28 | 12 |
+| 14 | `libdjvu/IW44Image.cpp:689` | `IW44Image::Map::image` | 28 | 14 |
+| 15 | `libdjvu/XMLTags.cpp:186` | `lt_XMLTags::init` | 28 | 14 |
+| 16 | `tools/cpaldjvu.cpp:359` | `cpaldjvu` | 28 | 6 |
+| 17 | `tools/djvused.cpp:272` | `ParsingByteStream::get_token` | 28 | 4 |
+| 18 | `tools/tiff2pdf.c:3144` | `t2p_process_jpeg_strip` | 28 | 15 |
+| 19 | `libdjvu/DjVmDir.cpp:443` | `DjVmDir::encode` | 27 | 15 |
+| 20 | `libdjvu/DjVuMessageLite.cpp:253` | `check_body` | 27 | 11 |
+| 21 | `libdjvu/IW44EncodeCodec.cpp:668` | `interpolate_mask` | 27 | 10 |
+| 22 | `libdjvu/miniexp.cpp:1482` | `printer_t::print` | 27 | 11 |
+| 23 | `tools/jb2tune.cpp:230` | `tune_jb2image` | 27 | 9 |
+| 24 | `libdjvu/DjVmDoc.cpp:282` | `DjVmDoc::write` | 26 | 10 |
+| 25 | `libdjvu/GContainer.cpp:170` | `GArrayBase::resize` | 26 | 12 |
+| 26 | `libdjvu/IW44EncodeCodec.cpp:768` | `forward_mask` | 26 | 3 |
+| 27 | `libdjvu/DjVuPalette.cpp:223` | `DjVuPalette::compute_palette` | 25 | 15 |
+| 28 | `libdjvu/miniexp.cpp:1064` | `print_c_string` | 25 | 4 |
+| 29 | `xmltools/djvutoxml.cpp:90` | `main` | 25 | 14 |
+| 30 | `libdjvu/BSEncodeByteStream.cpp:806` | `BSByteStream::Encode::encode` | 24 | 14 |
+| 31 | `libdjvu/DjVuDocEditor.cpp:2036` | `DjVuDocEditor::save_as` | 24 | 14 |
+| 32 | `libdjvu/DjVuToPS.cpp:2067` | `append_page_range` | 24 | 3 |
+| 33 | `libdjvu/GUnicode.cpp:276` | `GStringRep::Unicode::create` | 24 | 14 |
+| 34 | `libdjvu/JB2Image.cpp:951` | `JB2Dict::JB2Codec::code_record` | 24 | 11 |
+| 35 | `libdjvu/ddjvuapi.cpp:3312` | `ddjvu_savejob_s::parse_pagespec` | 24 | 1 |
+| 36 | `tools/djvutxt.cpp:188` | `parse_pagespec` | 24 | 2 |
+| 37 | `tools/jb2cmp/frames.cpp:194` | `donut_transform_pixel` | 24 | 2 |
+| 38 | `libdjvu/JB2Image.cpp:1526` | `JB2Dict::LibRect::compute_bounding_box` | 23 | 15 |
+| 39 | `tools/csepdjvu.cpp:764` | `CRLEImage::make_ccs_from_ccids` | 23 | 2 |
+| 40 | `libdjvu/DataPool.cpp:522` | `DataPool::BlockList::add_range` | 22 | 9 |
+| 41 | `libdjvu/DjVuImage.cpp:1217` | `do_bitmap` | 22 | 15 |
+| 42 | `libdjvu/DjVuImage.cpp:1291` | `do_pixmap` | 22 | 15 |
+| 43 | `libdjvu/GBitmap.cpp:561` | `GBitmap::blit` | 22 | 11 |
+| 44 | `tools/cpaldjvu.cpp:575` | `main` | 22 | 2 |
+| 45 | `tools/djvused.cpp:1643` | `construct_djvutxt_sub` | 22 | 12 |
+| 46 | `tools/jb2cmp/frames.cpp:145` | `donut_connectivity_test` | 22 | 1 |
+| 47 | `libdjvu/BSEncodeByteStream.cpp:283` | `_BSort::quicksort3r` | 21 | 9 |
+| 48 | `libdjvu/DjVuDocEditor.cpp:611` | `DjVuDocEditor::insert_file` | 20 | 15 |
+| 49 | `libdjvu/XMLParser.cpp:319` | `area_shape` | 20 | 14 |
+| 50 | `libdjvu/ddjvuapi.cpp:1415` | `ddjvu_document_get_pageinfo_imp` | 20 | 6 |
+
+### Design and regression coverage
+
+* **Documents and streams.** The data pool splits missing intervals,
+  merges adjacent runs and unregisters a waiting reader on every exit.
+  The bundled writer uses the same header when measuring offsets and
+  when writing the document. Directory flags still precede strings.
+  The editor handles include aliases and indirect saves separately.
+  [Document tests](../../tests/master2/lizard-documents.cpp) cover gaps,
+  overlapping writes, nested pools, reserved names, titles and offsets.
+* **Page selection and rendering.** [PageRange.h](../../libdjvu/PageRange.h)
+  shares number parsing and ordered iteration across printing, saving and
+  text extraction. Printing retains its own missing-endpoint rule.
+  Save jobs clamp to page one and select by mask. The other callers
+  preserve order and repetitions. Outline remapping retains headings
+  with surviving children. Bitmap and pixmap rendering share reduction
+  tests but retain their different scale choices. The [C test](../../tests/master2/print-options.c)
+  checks that the original three-field page-info prefix leaves later
+  fields untouched.
+* **Codecs and containers.** The [codec checks](../../tests/master2/lizard-codecs.cpp)
+  cover array growth, raw and compressed bitmap placement, palette
+  splits, direct and refined JB2 shapes, masked IW44 and BZZ runs.
+  JB2 always adds new shapes to the library, so the encoder no longer
+  counts future uses to decide whether to add them. IW44 preserves the
+  summation and partition order used to choose the stopping slice.
+* **Text and XML.** [Text tests](../../tests/master2/lizard-text.cpp)
+  exercise UTF-8 consumption, encoding aliases, MiniExp escapes, wrapping,
+  malformed strings, XML messages and annotation shapes. The string
+  reader releases its temporary buffer before reporting a malformed
+  expression. XML layer construction retains child order and separators.
+* **Command-line tools and TIFF.** [Executable checks](../../tests/master2/build-check.sh)
+  cover encoder options, comma-separated inputs, OCR tokens, page ranges
+  and XML layer selection. The [glyph test](../../tests/master2/switch-frames.cpp)
+  checks all 19,683 three-level neighborhoods and an in-place glyph.
+  [TIFF checks](../../tests/master2/tiff-page.c) exercise JPEG frame
+  height, restart interval and marker placement when JPEG is available.
+
+All five groups run through `make check` in applicable native builds.
+The internal range parser is distributed with the sources. Installed
+headers, compiler requirements and runtime dependencies stay unchanged.
+
+### Results and compatibility
+
+The [reproduction steps](#reproduce-the-checks) use the same threshold
+and build profiles as the previous passes. The numbers below compare
+the selected change with `4333771`.
+
+| Check | Result |
+| --- | --- |
+| Linux x86-64, C++11, full and minimal | Both passed `make check` before and after the change. Installed builds passed 20 and 16 smoke groups respectively. |
+| Rendering and text | Six documents, 219 pages. Pixels and extracted text matched. |
+| JB2 encoding | 29 cases for each of three tools in both builds. Encoded files and lossless rasters matched. |
+| TIFF and PDF | 14 TIFF groups and 657 PDF page comparisons passed. |
+| Linux symbols | Identical names and types for 2,864 dynamic and 2,867 distinct static definitions. |
+| Headers and layouts | 38 header probes passed. 72 vtables and 262 class sizes and alignments matched in both C++11 and C++17. |
+| LLVM-MinGW | The DLL export lists matched for x86 (3,052), x64 (3,053) and ARM64 (3,055). Imports resolved for 17 tools and a C client on each target. Windows execution remains untested. |
+
+In separate comparisons, the new document, codec and text tests were
+compiled with the old headers and run with both libraries. An additional
+harness enumerated the 19,608 strings of length zero through five over
+`0`, `2`, `$`, `-`, comma, space and `x` for five pages. Acceptance and
+page selection matched the earlier parsers. Printing handles the empty
+selector in its caller. Other one-off checks matched 40 XML document
+pairs, 200 IW44 encodes and 1,200 regional decodes, 100 JB2 cases,
+2,400 raster operations and 48 BZZ streams.
+
+Inlining affected two Windows exports and the GCC static archive during
+development. [LegacyExports.cpp](../../libdjvu/LegacyExports.cpp) keeps
+typed references to `DjVuInfo::create` and the reader list search on
+LLVM-MinGW. [DataPool.cpp](../../libdjvu/DataPool.cpp) keeps both weak
+`Incrementor` destructor variants in the GCC ELF archive without adding
+exports to the shared library.
+
+C11 and C++98 clients built with upstream 3.5.28, 3.5.29 and 3.5.30.1
+ran with the new shared library. All 152 public C and 25 C++ MiniExp
+definitions compared by the API 23 check matched. The 90 other upstream
+definitions previously absent or different remain outside that guarantee.
+See the [private cache client limits](cxx11.md#private-cache-clients).
+
+The configured clang-tidy checks passed for 80 translation units and
+the C++11 and C++17 header runs. ShellCheck passed for five scripts.
+The [five CodeQL maintainability queries](../../tests/master2/quality.qls)
+still reported the same 50 classes with many dependencies. The final
+comparison showed changes for `DjVmDoc` (39 to 38), `DjVuANT` (37 to 27)
+and `GMapImpl` (12 to 11). An intermediate build counted 12 for
+`GMapImpl` and 32 for `DjVuPalette` instead of the final 11 and 31.
+These counts are independent of Lizard's per-function CCN.
+
+`make distcheck` passed. The gzip, bzip2 and xz source archives contained
+the same 480 files, including all 457 tracked files.

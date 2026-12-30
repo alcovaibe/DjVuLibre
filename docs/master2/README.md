@@ -157,12 +157,10 @@ sandbox. Its limits apply independently of the [library checks](p0.md).
 
 ## Local static analysis
 
-The [function complexity report](complexity.md) covers two Lizard passes
-since the C++11 baseline at d26db61. The
-[second pass](complexity.md#second-pass-at-90b442b) brings all 25 remaining
-functions above CCN 30 down to 15 or less. Across the tree, 100 functions
-still score between 16 and 30. The report lists each change, the mandatory
-regressions and the checks for binary compatibility.
+The [third Lizard pass](complexity.md#third-pass-at-4333771) reduced
+the number of functions above CCN 15 from 96 to 46. The maximum fell
+from 30 to 20. The report lists each selected function, its measurements
+and the mandatory regression checks.
 
 The [fourth dependency review](dependencies.md#fourth-pass-after-75c0d6a)
 records 65 findings before and 50 after, with 15 classes reaching ten
