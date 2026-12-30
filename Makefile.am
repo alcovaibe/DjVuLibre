@@ -21,7 +21,7 @@ EXTRA_DIST = COPYRIGHT autogen.sh djvulibre.spec
 EXTRA_DIST += doc debian win32
 
 EXTRA_DIST += AGENTS.md .gitignore .github/README.md \
- docs/master2/README.md docs/master2/issues.csv docs/master2/open-issues.md \
+ docs/master2/README.md docs/master2/p0.md docs/master2/issues.csv docs/master2/open-issues.md \
  docs/master2/windows-build.md tests/master2/windows-build.py \
  docs/master2/document-tools.md docs/master2/windows-packaging.md \
  tests/master2/windows-vm.py tests/master2/windows-pe.py \
@@ -34,8 +34,14 @@ EXTRA_DIST += AGENTS.md .gitignore .github/README.md \
  tests/master2/palette-regression.py tests/master2/xml-regression.py \
  tests/master2/header-matrix.py tests/master2/read.c tests/master2/smoke.sh
 
-check-local:
+check_PROGRAMS = tests/master2/decoder-limits
+tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
+tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_decoder_limits_LDADD = libdjvu/libdjvulibre.la
+
+check-local: $(check_PROGRAMS)
 	if test "x$(build)" = "x$(host)"; then \
+	  ./tests/master2/decoder-limits$(EXEEXT) || exit 1; \
 	  $(SHELL) "$(top_srcdir)/tests/master2/build-check.sh" \
 	    "$(abs_top_builddir)" "$(abs_top_srcdir)" "$(EXEEXT)"; \
 	else \

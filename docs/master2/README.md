@@ -27,6 +27,7 @@ For a new downstream problem, search [fork issues](https://github.com/alcovaibe/
 | reproduced, partial, observed | Confirmed defect, partial match or observed limitation |
 | not-reproduced | The tested sample passed. The original report remains open for review |
 | review-advisory | Public advisory requiring downstream assessment |
+| guarded | Downstream resource limit tested on valid samples. Upstream status and release review remain independent |
 | upstream-change | An upstream change exists. Downstream verification is pending |
 | verified | A fix was tested on the commit recorded in the last column |
 
@@ -100,6 +101,15 @@ profiles. Booting firmware alone cannot verify a Windows application.
 Follow the [package checklist](windows-packaging.md) on a disposable guest
 before making installer claims.
 
+### Decoder resource limits
+
+See the [master2 P0 work log](p0.md) for per-decoder limits, compatibility
+trade-offs, issue references and steps to repeat the boundary checks. Each
+entry accompanies one implementation commit. The tests use small valid
+documents under standard and deliberately reduced build-time limits.
+The `guarded` state records the local protection. Reserve `verified_at_commit`
+for a separately verified revision. Do not edit imported tickets.
+
 ### Limited Linux reader
 
 Use a trusted Linux install and a local document. These examples send a
@@ -115,8 +125,7 @@ python3 tests/master2/limited-read.py "$prefix" pgm "$src/doc/lizard2002.djvu" >
 The first page of all six bundled documents produced identical text and
 grayscale output with and without these limits. Large legitimate pages may
 exceed them. CPU time does not limit wall time. This wrapper provides no
-sandbox, changes no library defaults and leaves the [P0 reports](open-issues.md#stage-2-release-review)
-unresolved.
+sandbox. Its limits apply independently of the [library checks](p0.md).
 
 ## Local static analysis
 

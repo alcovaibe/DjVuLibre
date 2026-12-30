@@ -70,6 +70,7 @@
 // -------------------^  not my spelling mistake (Leon Bottou)
 
 #include "IW44Image.h"
+#include "DecodeLimits.h"
 #include "ZPCodec.h"
 #include "GBitmap.h"
 #include "GPixmap.h"
@@ -1321,6 +1322,12 @@ IW44Image::TertiaryHeader::decode(GP<ByteStream> gbs, int major, int minor)
   xlo = gbs->read8();
   yhi = gbs->read8();
   ylo = gbs->read8();
+  // Both the bitmap and pixmap decoders read this header before creating
+  // any maps. Match Map's padding and check the grid without multiplying.
+  const unsigned int columns = (((xhi << 8) | xlo) + 31u) / 32u;
+  const unsigned int rows = (((yhi << 8) | ylo) + 31u) / 32u;
+  if (!columns || !rows || columns > DJVU_MAX_IW44_BLOCKS / rows)
+    G_THROW("IW44Image: invalid dimensions or block limit exceeded");
   crcbdelay = 0;
   if (major== 1 && minor>=2)
     crcbdelay = gbs->read8();

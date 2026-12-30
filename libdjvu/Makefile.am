@@ -17,7 +17,7 @@ libdjvulibre_la_SOURCES = Arrays.cpp BSByteStream.cpp			\
  JPEGDecoder.cpp MMRDecoder.cpp MMX.cpp UnicodeByteStream.cpp		\
  XMLParser.cpp XMLTags.cpp ZPCodec.cpp atomic.cpp ddjvuapi.cpp		\
  debug.cpp miniexp.cpp Arrays.h BSByteStream.h ByteStream.h		\
- DataPool.h DjVmDir.h DjVmDir0.h DjVmDoc.h DjVmNav.h DjVuAnno.h		\
+ DataPool.h DecodeLimits.h DjVmDir.h DjVmDir0.h DjVmDoc.h DjVmNav.h DjVuAnno.h \
  DjVuDocEditor.h DjVuDocument.h DjVuDumpHelper.h DjVuErrorList.h	\
  DjVuFile.h DjVuFileCache.h DjVuGlobal.h DjVuImage.h DjVuInfo.h		\
  DjVuMessage.h DjVuMessageLite.h DjVuNavDir.h DjVuPalette.h		\

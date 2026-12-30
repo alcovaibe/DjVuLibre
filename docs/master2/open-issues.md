@@ -83,10 +83,10 @@ These are read-only findings from [DjView 78e9f40](https://sourceforge.net/p/djv
 
 ## Stage 2 release review
 
-These three historical records carry metadata only. The optional [limited reader](README.md#limited-linux-reader) constrains a single process. It leaves all three release decisions open.
+These historical records carry metadata only. The [P0 work log](p0.md) tracks downstream changes separately. The optional [limited reader](README.md#limited-linux-reader) constrains one Linux process. It remains independent of the decoder checks.
 
 | Issue | Local state | Evidence and scope | Next decision or acceptance check |
 | --- | --- | --- | --- |
-| [#49](https://github.com/alcovaibe/DjVuLibre/issues/49) SourceForge bug 375 | P0 review-advisory | [CVE-2026-149827](https://security-tracker.debian.org/tracker/CVE-2026-149827) maps to SourceForge bug 375. Debian unstable listed it as unfixed on 30 December 2026. | Keep the release review open. Verify a published correction on the exact downstream revision before changing status. |
+| [#49](https://github.com/alcovaibe/DjVuLibre/issues/49) SourceForge bug 375 | P0 guarded | [CVE-2026-149827](https://security-tracker.debian.org/tracker/CVE-2026-149827) · Both IW44 paths check the padded block grid before allocating the first map. See the [limits and tests](p0.md#iw44). | Check representative large-format scans before release. Track upstream changes separately. |
 | [#50](https://github.com/alcovaibe/DjVuLibre/issues/50) SourceForge bug 376 | P0 review-advisory | [CVE-2026-149828](https://security-tracker.debian.org/tracker/CVE-2026-149828) maps to SourceForge bug 376. Debian unstable listed it as unfixed on 30 December 2026. | Keep the release review open. Verify a published correction on the exact downstream revision before changing status. |
 | [#51](https://github.com/alcovaibe/DjVuLibre/issues/51) SourceForge bug 377 | P0 review-advisory | [CVE-2026-149826](https://security-tracker.debian.org/tracker/CVE-2026-149826) maps to SourceForge bug 377. Debian unstable listed it as unfixed on 30 December 2026. | Keep the release review open. Verify a published correction on the exact downstream revision before changing status. |
