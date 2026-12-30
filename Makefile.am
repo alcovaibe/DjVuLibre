@@ -63,6 +63,8 @@ EXTRA_DIST += docs/master2/mfb.md tests/master2/mfb.py
 
 EXTRA_DIST += docs/master2/source-snapshot.md tests/master2/source-snapshot.py
 
+EXTRA_DIST += docs/master2/pdf-labels.md tests/master2/pdf-labels.py
+
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)

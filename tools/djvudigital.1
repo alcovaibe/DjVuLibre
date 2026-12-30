@@ -190,6 +190,29 @@ PDF file contains a hidden text layer that
 is not recognized by Ghostscript and therefore
 not passed to the djvudigital backend.
 .TP
+.B "--page-labels"
+Transfer logical page labels from the PDF PageLabels number tree to
+DjVu page titles. Ordinary whole-document PDF conversions do this
+automatically when the input starts with %PDF-, labels are usable
+and Python 3, pypdf 6, djvu-bookmarks.py and djvused are available.
+Specifying this option makes transfer mandatory. Missing or invalid
+labels then cause an error.
+The converter requires a new output path and temporary space for the
+separated stream and DjVu copies. It checks the page count, outline
+and transferred titles before publishing the new file.
+This feature supports plain PDF files, with no
+.BR --sepfile ,
+.B --gsarg
+or
+.B --cseparg
+options. Use
+.B --recover-bookmarks
+to replace the outline in the same conversion.
+.TP
+.B "--no-page-labels"
+Disable the PDF label transfer step. Any titles supplied by the
+Ghostscript device itself remain in the output.
+.TP
 .B "--recover-bookmarks"
 Rebuild the outline from local destinations in an uncompressed PDF input.
 A missing view coordinate, including a missing top parameter for /FitH,

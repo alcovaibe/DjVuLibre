@@ -32,7 +32,9 @@ djvudigital --recover-bookmarks source.pdf recovered.djvu
 
 Use a plain PDF input and a new destination. This mode needs temporary
 space for a separated stream and the generated document. It cannot be
-combined with `--sepfile`. Without the switch the helper is never run.
+combined with `--sepfile`. Without this switch the existing outline
+is preserved. The helper also transfers [PDF page labels](pdf-labels.md)
+by default when available.
 
 ## Destination and output rules
 

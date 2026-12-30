@@ -248,6 +248,8 @@ sepfile=
 popplertext=0
 popplermeta=0
 recovermarks=
+pagelabels=auto
+rawargs=
 
 for n
 do
@@ -333,6 +335,12 @@ do
           fi
           csepargs="$csepargs -t"
           ;;
+      --page-labels)
+          pagelabels=yes
+          ;;
+      --no-page-labels)
+          pagelabels=no
+          ;;
       --recover-bookmarks)
           recovermarks=yes
           ;;
@@ -371,9 +379,11 @@ do
           gsarg0=" -dFgImgColors=`getarg $n` $gsarg0"
           ;;
       --gsarg=*)
+          rawargs=yes
           gsarg0=" `getargs $n` $gsarg0"
           ;;
       --cseparg=*)
+          rawargs=yes
           csepargs="$csepargs `getargs $n`"
           ;;
       -*)
@@ -421,21 +431,38 @@ then
     fi
 fi
 
-# Keep intermediate output private until the recovered outline has been read back.
-if [ -n "$recovermarks" ]
+# Match physical pages only for whole-document conversions. Custom
+# backend options can reorder pages while leaving the count unchanged.
+bookmarks="$(dirname "$0")/djvu-bookmarks.py"
+if [ "$pagelabels" = auto ]; then
+    pagelabels=no
+    if [ -z "$sepfile$rawargs" ] && [ -n "$djvused" ] && [ -x "$bookmarks" ] &&
+       [ -f "$infile" ] && [ "$(dd if="$infile" bs=5 count=1 2>/dev/null)" = '%PDF-' ] &&
+       "$bookmarks" --has-page-labels -- "$infile" >/dev/null 2>&1; then
+        pagelabels=yes
+    fi
+fi
+if [ "$pagelabels" = yes ] && [ -n "$rawargs" ]; then
+    echo "djvudigital: --page-labels requires original page order without custom backend arguments" >&2
+    exit 10
+fi
+
+# Keep intermediate output private until all requested edits are verified.
+navigation=
+if [ -n "$recovermarks" ] || [ "$pagelabels" = yes ]
 then
+    navigation=yes
     case "$infile" in
       *.gz|*.GZ) usage ;;
     esac
     if [ -n "$sepfile" ] || [ -z "$djvused" ]; then
-        echo "djvudigital: --recover-bookmarks needs djvused and DjVu output" >&2
+        echo "djvudigital: PDF navigation needs djvused and DjVu output" >&2
         exit 10
     fi
     if [ -e "$outfile" ] || [ -L "$outfile" ]; then
         echo "djvudigital: refusing to replace $outfile" >&2
         exit 10
     fi
-    bookmarks="$(dirname "$0")/djvu-bookmarks.py"
     if [ ! -x "$bookmarks" ]; then
         echo "djvudigital: missing djvu-bookmarks.py beside djvudigital" >&2
         exit 10
@@ -454,7 +481,7 @@ fi
 if [ "$sepfile" = "yes" ] 
 then
   backend="$outfile"
-elif [ -n "$recovermarks" ]
+elif [ -n "$navigation" ]
 then
   backend="$tempdir/generated.sep"
 else
@@ -489,7 +516,7 @@ case "$infile" in
         ;;
 esac
 gsstatus=$?
-if [ -n "$recovermarks" ]; then
+if [ -n "$navigation" ]; then
     [ "$gsstatus" -eq 0 ] || exit "$gsstatus"
     # Split the requested csepdjvu switches, without expanding filename patterns.
     set -f
@@ -742,7 +769,14 @@ EOF
     $run "$djvused" $dsedverbosity -f "$dsedscript" -s "$outfile" || exit $?
 fi
 
-# Step 7 -- optional local PDF bookmarks, after any Poppler edits
-if [ -n "$recovermarks" ]; then
-    DJVUSED="$djvused" $run "$bookmarks" -- "$infile" "$outfile" "$destination"
+# Step 7 -- transfer PDF navigation after Poppler edits.
+if [ -n "$navigation" ]; then
+    set -- -- "$infile" "$outfile" "$destination"
+    if [ -n "$recovermarks" ]; then
+        set -- --recover-bookmarks "$@"
+    fi
+    if [ "$pagelabels" = yes ]; then
+        set -- --page-labels "$@"
+    fi
+    DJVUSED="$djvused" $run "$bookmarks" "$@"
 fi
