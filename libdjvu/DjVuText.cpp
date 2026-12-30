@@ -62,8 +62,7 @@
 
 #include "DjVuText.h"
 #include "DecodeLimits.h"
-#include "IFFByteStream.h"
-#include "BSByteStream.h"
+#include "DjVuPageChunks.h"
 #include "debug.h"
 #include <ctype.h>
 
@@ -663,51 +662,29 @@ DjVuTXT::get_memory_usage() const
 //******************************** DjVuText *********************************
 //***************************************************************************
 
+static void
+read_hidden_text(GP<DjVuTXT> &txt, const PagePayload &payload)
+{
+  if (txt)
+    G_THROW( ERR_MSG("DjVuText.dupl_text") );
+  txt = DjVuTXT::create();
+  txt->decode(payload.open());
+}
+
 void
 DjVuText::decode(const GP<ByteStream> &gbs)
 {
-  GUTF8String chkid;
-  GP<IFFByteStream> giff=IFFByteStream::create(gbs);
-  IFFByteStream &iff=*giff;
-  while( iff.get_chunk(chkid) )
-  {
-    if (chkid == "TXTa")
-    {
-      if (txt)
-        G_THROW( ERR_MSG("DjVuText.dupl_text") );
-      txt = DjVuTXT::create();
-      txt->decode(iff.get_bytestream());
-    }
-    else if (chkid == "TXTz")
-    {
-      if (txt)
-        G_THROW( ERR_MSG("DjVuText.dupl_text") );
-      txt = DjVuTXT::create();
-      const GP<ByteStream> gbsiff=BSByteStream::create(iff.get_bytestream());
-      txt->decode(gbsiff);
-    }
-    // Add decoding of other chunks here
-    iff.close_chunk();
-  }
+  read_page_chunks(gbs, "TXTa", "TXTz", txt, read_hidden_text);
 }
 
 void
 DjVuText::encode(const GP<ByteStream> &gbs)
 {
   if (txt)
-  {
-    const GP<IFFByteStream> giff=IFFByteStream::create(gbs);
-    IFFByteStream &iff=*giff;
-    iff.put_chunk("TXTz");
-    {
-      GP<ByteStream> gbsiff=BSByteStream::create(iff.get_bytestream(),50);
-      txt->encode(gbsiff);
-    }
-    iff.close_chunk();
-  }
-  // Add encoding of other chunks here
+    write_page_chunk(gbs, "TXTz", txt, [](DjVuTXT &value, const GP<ByteStream> &output) {
+      value.encode(output);
+    });
 }
-
 
 GP<DjVuText>
 DjVuText::copy(void) const

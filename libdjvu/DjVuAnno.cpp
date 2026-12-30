@@ -63,8 +63,7 @@
 #include "DjVuAnno.h"
 #include "GContainer.h"
 #include "GException.h"
-#include "IFFByteStream.h"
-#include "BSByteStream.h"
+#include "DjVuPageChunks.h"
 #include "GMapAreas.h"
 
 #include "debug.h"
@@ -252,6 +251,16 @@ static GUTF8String make_c_string(GUTF8String string)
 }
 
 
+// A nested list shares the parent's column counter. Top-level objects
+// start a fresh line-width calculation when column is null.
+static void
+print_annotation_list(const GPList<GLObject> &items, ByteStream &out,
+                      int compact, int indent = 0, int *column = nullptr)
+{
+  for (GPosition pos = items; pos; ++pos)
+    items[pos]->print(out, compact, indent, column);
+}
+
 void
 GLObject::print(ByteStream & str, int compact, int indent, int * cur_pos) const
 {
@@ -291,9 +300,7 @@ GLObject::print(ByteStream & str, int compact, int indent, int * cur_pos) const
   *cur_pos+=strlen(to_print)+1;
   if (type==LIST)
   {
-    int indent=*cur_pos-strlen(to_print);
-    for(GPosition pos=list;pos;++pos)
-      list[pos]->print(str, compact, indent, cur_pos);
+    print_annotation_list(list, str, compact, *cur_pos-strlen(to_print), cur_pos);
     str.write(") ", 2);
     *cur_pos+=2;
   }
@@ -379,19 +386,23 @@ GLObject::get_name(void) const
    return name;
 }
 
+static GP<GLObject>
+annotation_argument(const GPList<GLObject> &items, int index, const GUTF8String &name)
+{
+  if (index >= items.size())
+    G_THROW( ERR_MSG("DjVuAnno.too_few") "\t"+name);
+  GPosition pos = items;
+  for (int i = 0; i < index && pos; ++i)
+    ++pos;
+  return items[pos];
+}
+
 GP<GLObject>
 GLObject::operator[](int n) const
 {
-   if (type!=LIST)
-   {
-      throw_can_not_convert_to(LIST);
-   }
-   if (n>=list.size()) G_THROW( ERR_MSG("DjVuAnno.too_few") "\t"+name);
-   int i;
-   GPosition pos;
-   for(i=0, pos=list;i<n && pos;i++, ++pos)
-   		continue;
-   return list[pos];
+  if (type != LIST)
+    throw_can_not_convert_to(LIST);
+  return annotation_argument(list, n, name);
 }
 
 GPList<GLObject> &
@@ -470,10 +481,9 @@ annotation_string(const char *&start, bool compat)
 }
 
 
-GLToken
-GLParser::get_token(const char * & start)
+static GLToken
+annotation_token(const char *&start, bool compat)
 {
-   skip_white_space(start);
    char c = *start;
    if (c == '(' || c == ')')
      {
@@ -503,74 +513,70 @@ GLParser::get_token(const char * & start)
      G_THROW(ByteStream::EndOfFile);
    else
      return GLToken(GLToken::OBJECT, new GLObject(GLObject::SYMBOL, str));
-} 
+}
+
+GLToken
+GLParser::get_token(const char *&start)
+{
+  skip_white_space(start);
+  return annotation_token(start, compat);
+}
+
+static GUTF8String
+annotation_list_name(const GLToken &token, const char *parent)
+{
+  if (token.type != GLToken::OBJECT)
+    G_THROW(GUTF8String(ERR_MSG("DjVuAnno.no_paren") "\t") + parent);
+  if (token.object->get_type() == GLObject::NUMBER)
+    G_THROW(GUTF8String(ERR_MSG("DjVuAnno.no_number") "\t") + parent);
+  if (token.object->get_type() == GLObject::STRING)
+    G_THROW(GUTF8String(ERR_MSG("DjVuAnno.no_string") "\t") + parent);
+  return token.object->get_symbol();
+}
+
+// Build a list from the token source selected for this input. Legacy
+// annotations can end without closing parentheses. Finish each pending
+// list on EOF, but propagate all other parsing errors.
+template<class NextToken>
+static void
+read_annotation_list(const char *parent, GPList<GLObject> &items,
+                     const char *&start, NextToken next)
+{
+  DEBUG_MSG("GLParse::parse(): Parsing contents of object '" << parent << "'\n");
+  DEBUG_MAKE_INDENT(3);
+  for (;;)
+    {
+      const GLToken token = next(start);
+      if (token.type == GLToken::CLOSE_PAR)
+        return;
+      if (token.type == GLToken::OBJECT)
+        {
+          items.append(token.object);
+          continue;
+        }
+      if (isspace((unsigned char)*start))
+        G_THROW(GUTF8String(ERR_MSG("DjVuAnno.paren") "\t") + parent);
+      const GUTF8String name = annotation_list_name(next(start), parent);
+      GPList<GLObject> children;
+      G_TRY
+        {
+          read_annotation_list(name, children, start, next);
+        }
+      G_CATCH(exc)
+        {
+          if (exc.cmp_cause(ByteStream::EndOfFile))
+            G_RETHROW;
+        }
+      G_ENDCATCH;
+      items.append(new GLObject(name, children));
+    }
+}
 
 void
-GLParser::parse(const char * cur_name, GPList<GLObject> & list,
-		const char * & start)
+GLParser::parse(const char *cur_name, GPList<GLObject> &items, const char *&start)
 {
-  DEBUG_MSG("GLParse::parse(): Parsing contents of object '" << cur_name << "'\n");
-  DEBUG_MAKE_INDENT(3);
-  
-  while(1)
-  {
-    GLToken token=get_token(start);
-    if (token.type==GLToken::OPEN_PAR)
-    {
-      if (isspace((unsigned char)(*start)))
-      {
-        GUTF8String mesg=GUTF8String( ERR_MSG("DjVuAnno.paren") "\t")+cur_name;
-        G_THROW(mesg);
-      }
-      
-      GLToken tok=get_token(start);
-      GP<GLObject> object=tok.object;	// This object should be SYMBOL
-      // We will convert it to LIST later
-      if (tok.type!=GLToken::OBJECT || object->get_type()!=GLObject::SYMBOL)
-      {
-        if (tok.type==GLToken::OPEN_PAR ||
-          tok.type==GLToken::CLOSE_PAR)
-        {
-          GUTF8String mesg=GUTF8String( ERR_MSG("DjVuAnno.no_paren") "\t")+cur_name;
-          G_THROW(mesg);
-        }
-        if (tok.type==GLToken::OBJECT)
-        {
-          GLObject::GLObjectType type=object->get_type();
-          if (type==GLObject::NUMBER)
-          {
-            GUTF8String mesg( ERR_MSG("DjVuAnno.no_number") "\t");
-            mesg += cur_name;
-            G_THROW(mesg);
-          }
-          else if (type==GLObject::STRING)
-          {
-            GUTF8String mesg( ERR_MSG("DjVuAnno.no_string") "\t");
-            mesg += cur_name;
-            G_THROW(mesg);
-          }
-        }
-      }
-      
-      // OK. Get the object contents
-      GPList<GLObject> new_list;
-      G_TRY
-      {
-        parse(object->get_symbol(), new_list, start);
-      } 
-      G_CATCH(exc)
-      {
-        if (exc.cmp_cause(ByteStream::EndOfFile))
-          G_RETHROW;
-      } 
-      G_ENDCATCH;
-      list.append(new GLObject(object->get_symbol(), new_list));
-      continue;
-    }
-    if (token.type==GLToken::CLOSE_PAR) 
-      return;
-    list.append(token.object);
-  }
+  read_annotation_list(cur_name, items, start,
+                       [this](const char *&cursor) { return get_token(cursor); });
 }
 
 void 
@@ -621,27 +627,32 @@ GLParser::parse(const char * str)
 }
 
 void
-GLParser::print(ByteStream & str, int compact)
+GLParser::print(ByteStream &str, int compact)
 {
-   for(GPosition pos=list;pos;++pos)
-      list[pos]->print(str, compact);
+  print_annotation_list(list, str, compact);
+}
+
+static GP<GLObject>
+find_annotation(const GPList<GLObject> &items, const char *name, bool last)
+{
+  GP<GLObject> result;
+  for (GPosition pos = items; pos; ++pos)
+    {
+      const GP<GLObject> &item = items[pos];
+      if (item->get_type() == GLObject::LIST && item->get_name() == name)
+        {
+          result = item;
+          if (!last)
+            break;
+        }
+    }
+  return result;
 }
 
 GP<GLObject>
-GLParser::get_object(const char * name, bool last)
+GLParser::get_object(const char *name, bool last)
 {
-   GP<GLObject> object;
-   for(GPosition pos=list;pos;++pos)
-   {
-      GP<GLObject> obj=list[pos];
-      if (obj->get_type()==GLObject::LIST &&
-	  obj->get_name()==name)
-      {
-	 object=obj;
-	 if (!last) break;
-      }
-   }
-   return object;
+  return find_annotation(list, name, last);
 }
 
 //***************************************************************************
@@ -1453,62 +1464,32 @@ DjVuAnno::writeParam(ByteStream &str_out) const
 }
 
 
+static void
+read_annotation(GP<DjVuANT> &ant, const PagePayload &payload)
+{
+  const GP<ByteStream> input = payload.open();
+  if (ant)
+    ant->merge(*input);
+  else
+    {
+      ant = DjVuANT::create();
+      ant->decode(*input);
+    }
+}
+
 void
 DjVuAnno::decode(const GP<ByteStream> &gbs)
 {
-  GUTF8String chkid;
-  GP<IFFByteStream> giff=IFFByteStream::create(gbs);
-  IFFByteStream &iff=*giff;
-  while( iff.get_chunk(chkid) )
-  {
-    if (chkid == "ANTa")
-    {
-      if (ant) {
-        ant->merge(*iff.get_bytestream());
-      } else {
-        ant=DjVuANT::create();
-        ant->decode(*iff.get_bytestream());
-      }
-    }
-    else if (chkid == "ANTz")
-    {
-      GP<ByteStream> gbsiff=BSByteStream::create(giff->get_bytestream());
-      if (ant) {
-        ant->merge(*gbsiff);
-      } else {
-        ant=DjVuANT::create();
-        ant->decode(*gbsiff);
-      }
-    }
-    // Add decoding of other chunks here
-    iff.close_chunk();
-  }
+  read_page_chunks(gbs, "ANTa", "ANTz", ant, read_annotation);
 }
 
 void
 DjVuAnno::encode(const GP<ByteStream> &gbs)
 {
-  GP<IFFByteStream> giff=IFFByteStream::create(gbs);
-  IFFByteStream &iff=*giff;
-  if (ant)
-    {
-#if 0
-      iff.put_chunk("ANTa");
-      ant->encode(iff);
-      iff.close_chunk();
-#else
-      iff.put_chunk("ANTz");
-      {
-//	 GP<ByteStream> bsbinput = giff.get_bytestream();
-	 GP<ByteStream> bsb = BSByteStream::create(giff->get_bytestream(), 50);
-	 ant->encode(*bsb);
-      }
-      iff.close_chunk();
-#endif
-    }
-  // Add encoding of other chunks here
+  write_page_chunk(gbs, "ANTz", ant, [](DjVuANT &value, const GP<ByteStream> &output) {
+    value.encode(*output);
+  });
 }
-
 
 GP<DjVuAnno>
 DjVuAnno::copy(void) const

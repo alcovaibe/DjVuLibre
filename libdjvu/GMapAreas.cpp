@@ -283,19 +283,27 @@ static GUTF8String make_c_string(GUTF8String string)
   return buffer;
 }
 
+static void require_valid_area(const char *error)
+{
+  if (error[0])
+    G_THROW(error);
+}
+
+static GUTF8String print_link(const GUTF8String &url, const GUTF8String &target)
+{
+  const GUTF8String quoted_url = make_c_string(url);
+  const GUTF8String quoted_target = make_c_string(target);
+  // Compare the encoded target to preserve the existing wire format.
+  if (quoted_target == GMapArea::TARGET_SELF)
+    return quoted_url;
+  return GUTF8String('(') + GMapArea::URL_TAG + " " + quoted_url + " " + quoted_target + ")";
+}
+
 GUTF8String
 GMapArea::print(void)
 {
-      // Make this hard check to make sure, that *no* illegal GMapArea
-      // can be stored into a file.
-   const char * const errors=check_object();
-   if (errors[0])
-   {
-     G_THROW(errors);
-   }
-   
-   GUTF8String url1 = make_c_string((GUTF8String)url);
-   GUTF8String target1 = make_c_string(target);
+   require_valid_area(check_object());
+   const GUTF8String URL = print_link(url, target);
    GUTF8String comment1 = make_c_string(comment);
    
    GUTF8String border_color_str;
@@ -345,15 +353,6 @@ GMapArea::print(void)
 	      (hilite_color & 0xff));
    }
    
-   GUTF8String URL;
-   if (target1==TARGET_SELF)
-   {
-      URL=url1;
-   }else
-   {
-      URL=left+URL_TAG+space+url1+space+target1+right;
-   }
-
    GUTF8String total=left+MAPAREA_TAG+space+URL+space+comment1+space+gma_print()+border_type_str;
    if (border_always_visible)
      total+=space+left+BORDER_AVIS_TAG+right;
@@ -391,14 +390,18 @@ GMapArea::unmap(GRectMapper &mapper)
 */
 
 
+static void append_point(GList<int> &coords, int x, int y)
+{
+  coords.append(x);
+  coords.append(y);
+}
+
 /// Virtual function generating a list of defining coordinates
 /// (default are the opposite corners of the enclosing rectangle)
 void GMapArea::get_coords( GList<int> & CoordList ) const
 {
-  CoordList.append( get_xmin() );
-  CoordList.append( get_ymin() );
-  CoordList.append( get_xmax() );
-  CoordList.append( get_ymax() );
+  append_point(CoordList, get_xmin(), get_ymin());
+  append_point(CoordList, get_xmax(), get_ymax());
 }
 
 
@@ -717,9 +720,7 @@ GMapPoly::GMapPoly(const int * _xx, const int * _yy, int _points, bool _open) :
       xx[i]=_xx[i]; yy[i]=_yy[i];
    }
    optimize_data();
-   char const * const res=check_data();
-   if (res[0])
-     G_THROW(res);
+   require_valid_area(check_data());
 }
 
 int      
@@ -761,10 +762,7 @@ GMapPoly::gma_print(void)
 void GMapPoly::get_coords( GList<int> & CoordList ) const
 {
   for(int i = 0 ; i < points ; i++)
-  {
-    CoordList.append( xx[i] );
-    CoordList.append( yy[i] );
-  }
+    append_point(CoordList, xx[i], yy[i]);
 }
 
 void 

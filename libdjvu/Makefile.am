@@ -20,7 +20,7 @@ libdjvulibre_la_SOURCES = Arrays.cpp BSByteStream.cpp			\
  DataPool.h DecodeLimits.h DjVmDir.h DjVmDir0.h DjVmDoc.h DjVmNav.h DjVuAnno.h \
  DjVuDocEditor.h DjVuDocument.h DjVuDumpHelper.h DjVuErrorList.h	\
  DjVuFile.h DjVuFileCache.h DjVuGlobal.h DjVuImage.h DjVuInfo.h		\
- DjVuMessage.h DjVuMessageLite.h DjVuNavDir.h DjVuPalette.h \
+ DjVuMessage.h DjVuMessageLite.h DjVuNavDir.h DjVuPageChunks.h DjVuPalette.h \
  DjVuPort.h DjVuText.h DjVuThumbnail.h DjVuToPS.h GBitmap.h GContainer.h GException.h	\
  GIFFManager.h GMapAreas.h GOS.h GPixmap.h GRect.h GScaler.h		\
  GSmartPointer.h GString.h GThreads.h GURL.h IFFByteStream.h		\

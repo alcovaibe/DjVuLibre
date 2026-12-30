@@ -314,6 +314,9 @@
     <ClInclude Include="..\..\..\libdjvu\IFFByteStream.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\libdjvu\DjVuPageChunks.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\libdjvu\IW44CodecHelpers.h">
       <Filter>Header Files</Filter>
     </ClInclude>
