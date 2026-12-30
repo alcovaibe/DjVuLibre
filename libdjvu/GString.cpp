@@ -230,11 +230,16 @@ GStringRep::UTF8::toThis(
   return rep?(rep->toUTF8(true)):rep;
 }
 
+// The factories already know their output encoding. They can format directly
+// from fmt without allocating a temporary string representation for it.
+static GP<GStringRep>
+format_string(const GStringRep &target, const char *fmt, va_list args);
+
 GP<GStringRep> 
 GStringRep::UTF8::create(const char fmt[],va_list& args)
 { 
-  const GP<GStringRep> s(create(fmt));
-  return (s?(s->vformat(args)):s);
+  GStringRep::UTF8 target;
+  return format_string(target, fmt, args);
 }
 
 #if !HAS_WCHAR
@@ -442,8 +447,8 @@ GStringRep::Native::toThis(
 GP<GStringRep> 
 GStringRep::Native::create(const char fmt[],va_list &args)
 { 
-  const GP<GStringRep> s(create(fmt));
-  return (s?(s->vformat(args)):s);
+  GStringRep::Native target;
+  return format_string(target, fmt, args);
 }
 
 int
@@ -1467,96 +1472,65 @@ GStringRep::toEscaped( const bool tosevenbit ) const
 }
 
 
-static const GMap<GUTF8String,GUTF8String> &
-BasicMap( void )
+// A caller can override a built-in name, even with an empty replacement.
+// Initialize the fallback table once, after checking the caller's map.
+static const GUTF8String *
+named_entity(const GMap<GUTF8String,GUTF8String> &custom, const GUTF8String &key)
 {
-  static GMap<GUTF8String,GUTF8String> Basic;
-  if (! Basic.size())
-    {
-      Basic["lt"]   = GUTF8String('<');
-      Basic["gt"]   = GUTF8String('>');
-      Basic["amp"]  = GUTF8String('&');
-      Basic["apos"] = GUTF8String('\47');
-      Basic["quot"] = GUTF8String('\42');
-    }
-  return Basic;
+  if (!key.length())
+    return nullptr;
+  const GPosition found = custom.contains(key);
+  if (found)
+    return &custom[found];
+
+  static const GMap<GUTF8String,GUTF8String> basic = [] {
+    GMap<GUTF8String,GUTF8String> map;
+    map["lt"] = GUTF8String('<');
+    map["gt"] = GUTF8String('>');
+    map["amp"] = GUTF8String('&');
+    map["apos"] = GUTF8String('\'');
+    map["quot"] = GUTF8String('"');
+    return map;
+  }();
+  const GPosition fallback = basic.contains(key);
+  return fallback ? &basic[fallback] : nullptr;
+}
+
+// Keep the historical strtoul semantics for numeric character references.
+static GUTF8String
+numeric_entity(const char *digits)
+{
+  const bool hex = digits[0] == 'x' || digits[0] == 'X';
+  const unsigned long value = strtoul(hex ? digits+1 : digits, nullptr, hex ? 16 : 10);
+  unsigned char bytes[7];
+  const unsigned char *end = GStringRep::UCS4toUTF8(value, bytes);
+  return GUTF8String((const char *)bytes, end-bytes);
 }
 
 GUTF8String
 GUTF8String::fromEscaped( const GMap<GUTF8String,GUTF8String> ConvMap ) const
 {
-  GUTF8String ret;                  // Build output string here
-  int start_locn = 0;           // Beginning of substring to skip
-  int amp_locn;                 // Location of a found ampersand
-
-  while( (amp_locn = search( '&', start_locn )) > -1 )
-  {
-      // Found the next apostrophe
-      // Locate the closing semicolon
-    const int semi_locn = search( ';', amp_locn );
-      // No closing semicolon, exit and copy
-      //  the rest of the string.
-    if( semi_locn < 0 )
-      break;
-    ret += substr( start_locn, amp_locn - start_locn );
-    int const len = semi_locn - amp_locn - 1;
-    if(len)
+  GUTF8String ret;
+  int start = 0;
+  int amp;
+  while ((amp = search('&', start)) >= 0)
     {
-      GUTF8String key = substr( amp_locn+1, len);
-      //DEBUG_MSG( "key = '" << key << "'\n" );
-      char const * s=key;
-      if( s[0] == '#')
-      {
-        unsigned long value;
-        char *ptr=0;
-        if(s[1] == 'x' || s[1] == 'X')
-        {
-          value=strtoul((char const *)(s+2),&ptr,16);
-        }else
-        {
-          value=strtoul((char const *)(s+1),&ptr,10);
-        }
-        if(ptr)
-        {
-          unsigned char utf8char[7];
-          unsigned char const * const end=GStringRep::UCS4toUTF8(value,utf8char);
-          ret+=GUTF8String((char const *)utf8char,(size_t)end-(size_t)utf8char);
-        }else
-        {
-          ret += substr( amp_locn, semi_locn - amp_locn + 1 );
-        }
-      }else
-      {  
-        GPosition map_entry = ConvMap.contains( key );
-        if( map_entry )
-        {                           // Found in the conversion map, substitute
-          ret += ConvMap[map_entry];
-        } else
-        {
-          static const GMap<GUTF8String,GUTF8String> &Basic = BasicMap();
-          GPosition map_entry = Basic.contains( key );
-          if ( map_entry )
-          {
-            ret += Basic[map_entry];
-          }else
-          {
-            ret += substr( amp_locn, len+2 );
-          }
-        }
-      }
-    }else
-    {
-      ret += substr( amp_locn, len+2 );
+      const int semi = search(';', amp);
+      if (semi < 0)
+        break;
+      ret += substr(start, amp-start);
+      const GUTF8String key = substr(amp+1, semi-amp-1);
+      const char *name = key;
+      if (*name == '#')
+        ret += numeric_entity(name+1);
+      else if (const GUTF8String *replacement = named_entity(ConvMap, key))
+        ret += *replacement;
+      else
+        ret += substr(amp, semi-amp+1);
+      start = semi+1;
     }
-    start_locn = semi_locn + 1;
-//    DEBUG_MSG( "ret = '" << ret << "'\n" );
-  }
-
-                                // Copy the end of the string to the output
-  ret += substr( start_locn, length()-start_locn );
-
-//  DEBUG_MSG( "Unescaped string is '" << ret << "'\n" );
-  return (ret == *this)?(*this):ret;
+  ret += substr(start, length()-start);
+  return (ret == *this) ? *this : ret;
 }
 
 GUTF8String
@@ -1614,17 +1588,16 @@ GStringRep::UTF8::create_format(const char fmt[],...)
   return create(fmt,args);
 }
 
-GP<GStringRep>
-GStringRep::vformat(va_list args) const
+static GP<GStringRep>
+format_string(const GStringRep &target, const char *fmt, va_list args)
 {
   GP<GStringRep> retval;
-  if(size)
+  if (fmt && *fmt)
   {
-    char const * const fmt=data;
     int buflen=32768;
     char *buffer;
     GPBuffer<char> gbuffer(buffer,buflen);
-    ChangeLocale locale(LC_NUMERIC,(isNative()?0:"C"));
+    GStringRep::ChangeLocale locale(LC_NUMERIC, target.isNative() ? 0 : "C");
     // Format string
 #ifdef USE_VSNPRINTF
     while(USE_VSNPRINTF(buffer, buflen, fmt, args)<0)
@@ -1644,10 +1617,15 @@ GStringRep::vformat(va_list args) const
         G_THROW( ERR_MSG("GString.overwrite") );
       }
 #endif
-    retval=strdup((const char *)buffer);
+    retval = target.strdup(buffer);
   }
-  // Go altering the string
   return retval;
+}
+
+GP<GStringRep>
+GStringRep::vformat(va_list args) const
+{
+  return format_string(*this, size ? data : nullptr, args);
 }
 
 int 
@@ -1665,15 +1643,21 @@ GStringRep::search(char c, int from) const
   return retval;
 }
 
+// Unlike search(char), these searches reject offsets before the first byte.
+static int
+checked_search_start(int from, int size)
+{
+  if (from < 0)
+    from += size;
+  if (from < 0)
+    G_THROW(ERR_MSG("GString.bad_subscript"));
+  return from;
+}
+
 int 
 GStringRep::search(char const *ptr, int from) const
 {
-  if(from<0)
-  {
-    from+=size;
-    if(from<0)
-      G_THROW( ERR_MSG("GString.bad_subscript") );
-  }
+  from = checked_search_start(from, size);
   int retval=(-1);
   if (from>=0 && from<size)
   {
@@ -1687,12 +1671,7 @@ GStringRep::search(char const *ptr, int from) const
 int 
 GStringRep::rsearch(char c, int from) const
 {
-  if(from<0)
-  {
-    from+=size;
-    if(from<0)
-      G_THROW( ERR_MSG("GString.bad_subscript") );
-  }
+  from = checked_search_start(from, size);
   int retval=(-1);
   if ((from>=0) && (from<size))
   {
@@ -1706,12 +1685,7 @@ GStringRep::rsearch(char c, int from) const
 int 
 GStringRep::rsearch(char const *ptr, int from) const
 {
-  if(from<0)
-  {
-    from+=size;
-    if(from<0)
-      G_THROW( ERR_MSG("GString.bad_subscript") );
-  }
+  from = checked_search_start(from, size);
   int retval=(-1);
   for(int loc=from;(loc=search(ptr,loc)) >= 0;++loc)
     retval=loc;
@@ -1721,12 +1695,7 @@ GStringRep::rsearch(char const *ptr, int from) const
 int
 GStringRep::contains(const char accept[],int from) const
 {
-  if(from<0)
-  {
-    from+=size;
-    if(from<0)
-      G_THROW( ERR_MSG("GString.bad_subscript") );
-  }
+  from = checked_search_start(from, size);
   int retval=(-1);
   if (accept && accept[0] && from>=0 && from<size)
   {

@@ -390,6 +390,24 @@ find_locale(const GUTF8String &locale, const GList<LocaleMap> &maps,
     }
 }
 
+static void
+collect_profile_paths(GList<GURL> &realpaths)
+{
+  GList<GURL> roots, localized;
+  GList<LocaleMap> maps;
+  profile_roots(roots);
+  read_locale_maps(roots, maps);
+  find_locale(message_locale(), maps, roots, localized);
+  if (localized.isempty())
+    find_locale("C", maps, roots, localized);
+
+  GMap<GUTF8String, void *> seen;
+  for (GPosition pos = localized; pos; ++pos)
+    appendPath(localized[pos], seen, realpaths);
+  for (GPosition pos = roots; pos; ++pos)
+    appendPath(roots[pos], seen, realpaths);
+}
+
 GList<GURL>
 DjVuMessage::GetProfilePaths(void)
 {
@@ -397,20 +415,9 @@ DjVuMessage::GetProfilePaths(void)
   static GList<GURL> realpaths;
   if (first)
     {
+      // Loading a locale map can itself trigger a message lookup.
       first = false;
-      GList<GURL> roots, localized;
-      GList<LocaleMap> maps;
-      profile_roots(roots);
-      read_locale_maps(roots, maps);
-      find_locale(message_locale(), maps, roots, localized);
-      if (localized.isempty())
-        find_locale("C", maps, roots, localized);
-
-      GMap<GUTF8String, void *> seen;
-      for (GPosition pos = localized; pos; ++pos)
-        appendPath(localized[pos], seen, realpaths);
-      for (GPosition pos = roots; pos; ++pos)
-        appendPath(roots[pos], seen, realpaths);
+      collect_profile_paths(realpaths);
     }
   return realpaths;
 }
@@ -516,16 +523,24 @@ parse(GMap<GUTF8String,GP<lt_XMLTags> > &retval)
 }
 
 
+// A lookup while parsing the catalog must see the same object. Publish it
+// before init() and let only the caller that installed it start parsing.
+static DjVuMessage *
+install_catalog(GP<DjVuMessageLite> &slot, DjVuMessage *(*factory)())
+{
+  if (slot)
+    return nullptr;
+  DjVuMessage *catalog = factory();
+  slot = catalog;
+  return catalog;
+}
+
 const DjVuMessageLite &
 DjVuMessage::create_full(void)
 {
-  GP<DjVuMessageLite> &static_message=getDjVuMessageLite();
-  if(!static_message)
-  {
-    DjVuMessage *mesg=new DjVuMessage;
-    static_message=mesg;
-    mesg->init();
-  }
+  DjVuMessage *catalog = install_catalog(getDjVuMessageLite(), [] { return new DjVuMessage; });
+  if (catalog)
+    catalog->init();
   return DjVuMessageLite::create_lite();
 }
 
