@@ -384,6 +384,41 @@ inform(ddjvu_page_t *page, int pageno)
 }
 
 
+#if HAVE_TIFF
+/* PDF uses the same encoder for its temporary TIFF. The first available
+   codec wins, except that raw output suppresses all compression. */
+static int
+select_tiff_compression(ddjvu_format_style_t style, char format, int quality)
+{
+  if (quality >= 1000)
+    return COMPRESSION_NONE;
+# ifdef CCITT_SUPPORT
+  if (style == DDJVU_FORMAT_MSBTOLSB && TIFFFindCODEC(COMPRESSION_CCITT_T6))
+    return COMPRESSION_CCITT_T6;
+# endif
+# ifdef JPEG_SUPPORT
+  if (style != DDJVU_FORMAT_MSBTOLSB && quality > 0 && quality <= 100
+      && TIFFFindCODEC(COMPRESSION_JPEG))
+    return COMPRESSION_JPEG;
+# endif
+# ifdef ZIP_SUPPORT
+  if ((format == 'f' || quality == 900) && TIFFFindCODEC(COMPRESSION_DEFLATE))
+    return COMPRESSION_DEFLATE;
+# endif
+# ifdef LZW_SUPPORT
+  /* Some older libtiff versions advertise LZW but only support decoding. */
+  if (quality == 901 && TIFFFindCODEC(COMPRESSION_LZW))
+    return COMPRESSION_LZW;
+# endif
+# ifdef PACKBITS_SUPPORT
+  if (TIFFFindCODEC(COMPRESSION_PACKBITS))
+    return COMPRESSION_PACKBITS;
+# endif
+  return COMPRESSION_NONE;
+}
+#endif
+
+
 void
 render(ddjvu_page_t *page, int pageno)
 {
@@ -483,46 +518,9 @@ render(ddjvu_page_t *page, int pageno)
     case 'f':
     case 't':
 #if HAVE_TIFF
-      compression = COMPRESSION_NONE;
-      if (flag_quality >= 1000)
-        break;
-# ifdef CCITT_SUPPORT
-      if (style==DDJVU_FORMAT_MSBTOLSB 
-          && TIFFFindCODEC(COMPRESSION_CCITT_T6))
-        compression = COMPRESSION_CCITT_T6;
-# endif
-# ifdef JPEG_SUPPORT
-      if (compression == COMPRESSION_NONE 
-          && style!=DDJVU_FORMAT_MSBTOLSB 
-          && flag_quality>0 && flag_quality<=100
-          && TIFFFindCODEC(COMPRESSION_JPEG))
-        compression = COMPRESSION_JPEG;
-# endif
-# ifdef ZIP_SUPPORT
-      if (compression == COMPRESSION_NONE
-          && (flag_format == 'f' || flag_quality == 900)
-          && TIFFFindCODEC(COMPRESSION_DEFLATE))
-        /* All pdf engines understand deflate. */
-        compression = COMPRESSION_DEFLATE;
-# endif
-# ifdef LZW_SUPPORT
-      if (compression == COMPRESSION_NONE
-          && flag_quality == 901
-          && TIFFFindCODEC(COMPRESSION_LZW))
-        /* Because of patents that are now expired, some versions
-           of libtiff only support lzw decoding and trigger an error
-           condition when trying to encode. Unfortunately we cannot
-           know this in advance and select another compression scheme. */
-        compression = COMPRESSION_LZW;
-# endif
-# ifdef PACKBITS_SUPPORT
-      if (compression == COMPRESSION_NONE 
-          && TIFFFindCODEC(COMPRESSION_PACKBITS))
-        /* This mediocre default produces the most portable tiff files. */
-        compression = COMPRESSION_PACKBITS;
-# endif
+      compression = select_tiff_compression(style, flag_format, flag_quality);
       break;
-#endif      
+#endif
     case '4':
       style = DDJVU_FORMAT_MSBTOLSB; 
       break;

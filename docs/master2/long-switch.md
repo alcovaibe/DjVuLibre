@@ -67,3 +67,19 @@ rank calculation are unchanged. Repeat the preceding test. During this
 review all 19,683 three-color neighborhoods and all 65,536 binary 4×4
 glyphs matched 46a91b3. The two steps also matched in 16 byte comparisons
 of cjb2 output across two build profiles and four compression settings.
+
+## Extract TIFF codec selection from ddjvu format dispatch
+
+[ddjvu.cpp, line 481](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/ddjvu.cpp#L481)
+contained a 41-line compression decision. The file-local selector
+honors the raw override and returns the first applicable codec in
+Group 4, JPEG, Deflate, LZW and PackBits order, then falls back to
+uncompressed data. The temporary PDF raster retains its preference
+for Deflate over LZW. The test checks eleven TIFF tags and five PDF
+combinations in the full profile and both disabled-format diagnostics
+in the small profile. Run with the matching installation for each.
+
+```sh
+python3 tests/master2/switch-ddjvu.py "$PREFIX" full
+python3 tests/master2/switch-ddjvu.py "$SMALL_PREFIX" small
+```
