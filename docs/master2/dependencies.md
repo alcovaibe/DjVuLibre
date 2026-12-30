@@ -2,19 +2,141 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
-The baseline has 77 class dependency results. This review starts with
-the seven highest counts from the full Linux build, including both
-classes at 48. CodeQL counts distinct source types per class, including
-base classes, field types, function signatures, template types and
-uses in method bodies. A result stays open above ten dependencies.
-A lower count can still leave a result open.
+## Second pass after 5e861f0
 
-Keep the public API, binary layout and existing exported C++ methods.
-Separate the work done inside those methods without lowering the
-threshold or excluding files. The [quality suite](../../tests/master2/quality.qls)
-covers five maintainability checks. The counts here describe coupling
-at class level. Moving an operation out of one class need not remove a
-library dependency or a source file include.
+The full Linux x86-64 build at
+[5e861f0](https://github.com/alcovaibe/DjVuLibre/commit/5e861f07796ae4d62c969fe3d0f5c2f1a362df21)
+had 76 findings in the [five-query suite](../../tests/master2/quality.qls).
+After the second pass there are **74**. All are from
+`cpp/architecture/classes-with-many-dependencies`. The query reports
+a class above ten distinct source types. Two classes reached ten and
+no class crossed the threshold in the other direction. The comparison
+uses CodeQL CLI 2.27.7 and `codeql/cpp-queries` 1.10.2 throughout.
+
+| Class | At 5e861f0 | Now | Of which in declarations | Above 10 |
+| --- | ---: | ---: | ---: | --- |
+| DjVuDocument | 72 | 65 | 46 | Yes |
+| DjVuDocEditor | 66 | 57 | 30 | Yes |
+| DjVuFile | 63 | 60 | 43 | Yes |
+| DjVuImage | 34 | 30 | 28 | Yes |
+| lt_XMLParser::Impl | 32 | 10 | 8 | No |
+| DjVuToPS | 26 | 22 | 17 | Yes |
+| DjVuImageNotifier | 11 | 10 | 9 | No |
+| ddjvu_savejob_s | 10 | 10 | 7 | No |
+
+The first six rows total 293 before and 244 after. The image notifier
+was an additional finding in the same source file. The save job had
+already reached ten. A type shared by several classes counts once
+per class. The metric includes template specializations and uses in
+method bodies. Moving an operation can lower the count for a class
+without eliminating a library dependency or a source file include.
+Use the [query below](#first-pass-measurements) on a full build to
+include classes at or below ten. A partial build can instantiate fewer
+templates and give different counts.
+
+### Implementation boundaries
+
+* **Document.** The IFF cursor stays open across initialization events.
+  The header reader publishes DIRM before reading the optional NAVM.
+  DIR0 has a separate step for discovering the first page. URL lookup,
+  TH44 indexing and output traversal use the same directory rules for
+  both the reader and editor. Converting to DJVM still calls the
+  editor's virtual URL lookup. Adding a file to the cache no longer
+  traverses a newly constructed empty list.
+* **Editor.** Batch operations keep the IDs of selected pages while
+  positions change. A reverse include map owns its parent sets until
+  removal finishes, including exception exits. Selection, standalone,
+  bundled and compressed output have separate writers. A successful
+  write updates the active file cache under the existing lock.
+* **File.** The shared chunk scanner distinguishes headers read from
+  chunks fully consumed. A successful early lookup leaves an unknown
+  count unknown. INCL decoding and both unlink paths trim line breaks
+  identically. Traversal distinguishes the root from included files and
+  repeated visits. An ignored annotation source still visits its children.
+* **Image.** Layer readers rewind nonempty results. Chunk classification
+  gives the initial layout event priority over redisplay. The legacy
+  single-page reader and URL lookup share a source policy. A foreign
+  URL still raises `DjVuImage.not_decode`. Mask blending and coordinate
+  transforms run separately from layer selection.
+* **XML.** The parser owns an import session with a document/file cache,
+  codebase and lock. Each object applies information, annotation map,
+  metadata, hidden text and finally OCR. Empty OCR output preserves the
+  explicit text. Failed saves retain the cache for retry.
+* **PostScript.** The page sequence owns its cursor and resets it after
+  booklet reordering. The decoder uses references to the registered
+  callbacks. Page zero denotes a blank and has no image from which to
+  read hidden text. A text-enabled print now skips that lookup and still
+  emits the blank page.
+
+### Compatibility and tests
+
+The public C and C++ headers, virtual interfaces and shared library
+SONAME `libdjvulibre.so.21` are unchanged. Nine nonvirtual methods
+declared only in `XMLParser.cpp` became file-local operations. Linux
+previously exported those implementation symbols even though the
+header contained only a forward declaration of `Impl`. Consumers
+binding to those private names directly must migrate to the parser
+interface. The removed methods are `get_file`, `parse_anno`,
+`parse_meta`, `parse_text`, `ChangeInfo`, `ChangeAnno`, `ChangeMeta`,
+`ChangeText` and `ChangeTextOCR`.
+
+| GNU nm measurement | At 5e861f0 | Now |
+| --- | ---: | ---: |
+| Defined dynamic name/type pairs | 2,857 | 2,848 |
+| Distinct global archive name/type pairs | 2,862 | 2,853 |
+| Global archive definitions including duplicates | 3,919 | 3,908 |
+
+Both sets lost exactly the nine symbols above. The archive also lost
+two duplicate weak definitions of the GUTF8String copy constructor.
+Both names remain available. On this build `Impl` still occupies 384
+bytes and the file map, document map, codebase and lock start at
+offsets 16, 64, 112 and 280. The 68 protected member paths compile
+with C++98. Clients with old and current headers were run against both
+shared libraries over six documents, 219 pages in total. The C client
+linked to the previous version also ran against the updated library.
+Windows checks covered project metadata only.
+
+Run these commands from the source root with matching out-of-tree
+build and install directories. The XML driver uses the full build.
+
+```sh
+make -C "$BUILD" check
+python3 tests/master2/xml-regression.py "$PREFIX" "$PWD" --build "$BUILD"
+bash tests/master2/compare.sh "$BEFORE" "$PREFIX" "$PWD"
+```
+
+Native `make check` now runs the editor round trip and the
+[page tests](../../tests/master2/page-operations.cpp) on the bundled
+two-page fixture. The [XML session client](../../tests/master2/xml-session.cpp)
+uses three disposable pages to exercise both parse overloads, discard,
+repeated save and OCR replacement. The full and minimal smoke tests
+passed 20 and 16 groups respectively. Additional before/after checks
+matched 55 PS/EPS outputs (ignoring the creation timestamp), 25 XML
+cases, 14 JPEG renders and 14 document writes covering all five
+document types.
+
+### Remaining design decisions
+
+The five remaining classes each have more than ten dependencies in
+their declarations alone. The declaration count includes protected
+and private types. Removing private data members can change the size
+of an object allocated by an existing client. Changing protected
+functions can affect subclasses even when no data moves.
+
+For the next pass, separate pending file and thumbnail queues from
+document initialization, and distinguish the editor's active file cache
+from page selection. For DjVuFile keep source lifetime, decoder
+ownership and wait conditions together when changing include traversal.
+For DjVuImage and DjVuToPS most remaining types already occur in method
+signatures. A smaller public interface there would require a migration
+plan for existing C++ callers. Keep the current headers and exercise
+old binaries against the new library before any such transition.
+
+## First pass from b25aab9 to 5e861f0
+
+The original baseline had 77 class dependency results. The first
+pass covered the seven highest counts, including both classes at 48.
+The notes and measurements below describe that revision.
 
 ## DjVuDocument
 
@@ -123,7 +245,7 @@ the legacy selection without bookmarks and an indirect input.
 python3 tests/master2/document-regression.py "$PREFIX" "$PWD"
 ```
 
-## Measurements and remaining work
+## First pass measurements
 
 CodeQL CLI 2.27.7 and `codeql/cpp-queries` 1.10.2 analyzed a clean
 full C++ build on Linux x86-64. The same five queries reported 77
@@ -168,21 +290,21 @@ private predicate declared(Class c, Class d) {
 from Class c
 where c.fromSource() and
   (c.getName() in ["DjVuDocument", "DjVuDocEditor", "DjVuFile", "DjVuImage",
-                   "DjVuToPS", "ddjvu_savejob_s"]
+                   "DjVuToPS", "DjVuImageNotifier", "ddjvu_savejob_s"]
    or c.getName() = "Impl" and c.getFile().getBaseName() = "XMLParser.cpp")
 select c, c.getMetrics().getEfferentSourceCoupling(),
   count(Class d | d.fromSource() and c.getMetrics().getAClassDependency() = d
                   and declared(c, d))
 ```
 
-Six classes still exceed ten even when considering only those
+At 5e861f0 six classes exceeded ten even when considering only those
 declarations. Further work needs a design for which state and
 interfaces can move behind a smaller boundary. For example, changing
 the layout of DjVuDocument also affects subclasses compiled with the
 current headers. An ABI migration needs its own review. The changes
 here retain those declarations.
 
-## Compatibility checks
+## First pass compatibility checks
 
 Both full and small builds run `make check`, the installed smoke tests
 and the document regressions. Use the [field layout command](field-groups.md#source-and-binary-compatibility)
@@ -192,7 +314,7 @@ for offsets and protected access. To compare installed builds run
 bash tests/master2/compare.sh "$BEFORE" "$PREFIX" "$PWD"
 ```
 
-The two installed C headers, shared library SONAME
+At 5e861f0 the two installed C headers, shared library SONAME
 `libdjvulibre.so.21` and 2,857 dynamic symbol names and types match
 the baseline. The static archives have the same 2,862 distinct name
 and type pairs. There are 3,919 definitions instead of 3,920. One

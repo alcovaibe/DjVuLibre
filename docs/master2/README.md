@@ -140,7 +140,9 @@ sandbox. Its limits apply independently of the [library checks](p0.md).
 
 ## Local static analysis
 
-See the [dependency review](dependencies.md) for the first seven classes and the remaining coupling.
+The [second dependency review](dependencies.md#second-pass-after-5e861f0)
+records 74 remaining class findings, the XML implementation symbol
+changes and the checks for existing clients.
 
 See the [field grouping review](field-groups.md) for the seven large types, tests and compatibility notes.
 
