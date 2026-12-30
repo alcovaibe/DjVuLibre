@@ -78,6 +78,8 @@ def check_compression(run, folder, profile):
     ]
     for page, options, codec, marker in pdfs:
         log = run("ddjvu", "-verbose", "-format=pdf", *options, f"{page}.djvu", "out.pdf")
+        if b"TIFFWriteDirectorySec" in log:
+            raise ValueError(f"{page} {options} unexpected TIFF directory diagnostic: {log!r}")
         data = (folder / "out.pdf").read_bytes()
         if b"Producing " + codec + b" file." not in log or not data.startswith(b"%PDF-"):
             raise ValueError(f"{page} {options} incorrect temporary TIFF codec or PDF header")

@@ -66,13 +66,65 @@ and both converters were compiled against the new libraries. All seven
 converter groups passed again. The installed command also passed the
 same TIFF, PDF, scanline and RLE cases with these shared libraries loaded.
 
-## Known PDF diagnostic
+## PDF directory diagnostics after the C++11 migration
 
-Both libtiff versions reported `TIFFWriteDirectorySec` at directory
-offset zero during some PDF conversions, including those from the
-baseline source. The converter calls `TIFFWriteDirectory` to reset its
-encoder while the callbacks discard TIFF directory writes to keep them
-out of the PDF. During this step, seeking to the virtual end with an
-offset of zero returns zero. The diagnostic remains visible. The tests
-above cover the specified files and output comparisons. This type
-migration leaves the virtual stream's behavior unchanged.
+The full build at [342f1ab](https://github.com/alcovaibe/DjVuLibre/commit/342f1abffb34a3cd216c6f1f2a77c376ad2e2308)
+returned success even when libtiff reported a directory at offset zero.
+Two independent messages had the same prefix, `TIFFWriteDirectorySec`.
+
+* The converter requested a TIFF directory to reset the encoder after each
+  image or tile. Its callbacks discarded the directory and returned zero
+  for a seek to the end of the virtual file. That offset is reserved for
+  the TIFF header. Returning a fixed nonzero offset would leave libtiff
+  looking for a previous directory that the converter never stored.
+* The intermediate TIFF used Deflate tag 32946, which libtiff warns about.
+  The PDF path now prefers tag 8 when available. It still accepts both
+  tags on input. A user requesting a standalone ZIP-compressed TIFF gets
+  the same tag 32946 as before and may still see the legacy-tag warning.
+
+The PDF writer now appends objects sequentially. Compressed data eligible
+for copying bypasses the encoder. Each image or tile requiring encoding
+gets an independent libtiff handle for one strip. The callbacks count its
+private TIFF header before attaching the PDF stream. A seek reports the
+virtual position without moving the real file. The stream length counts
+only the encoded bytes. After the synchronous `TIFFWriteEncodedStrip`
+call, the converter detaches the PDF, sets the handle to read-only and
+closes it. This releases codec state without flushing a TIFF directory.
+Tag setup and strip failures propagate to the caller. The converter
+does not install a libtiff message filter.
+
+### Reproduce and verify
+
+The native `make check` uses the compiled probe to detect PDF support,
+exports both pages of lizard2002 with raw and ZIP settings and checks
+the image and page counts. Unexpected stderr fails the test even when
+the command returns success. The new test failed on the old binary
+and also caught the remaining Deflate warning after the first fix.
+
+Run the two converter checks above with the reference source at
+`342f1ab`. For the installed comparison set `OLD_PREFIX` to an installation
+of that revision built with the same codecs. Use Poppler, Pillow, pypdf
+and pypdfium2. Omit `--pdfium` to skip the second PDF reader.
+
+```sh
+python3 tests/master2/pdf-native.py "$PREFIX" "$PWD" --baseline "$OLD_PREFIX" --pdfium
+```
+
+On Linux x86-64 with GCC 14.2, C++11 and the pinned codecs, native checks
+went from 21 to 22. All 20 full smoke groups passed. The comparison
+exports six documents at 215 × 300 with raw and JPEG quality 85 plus OCR,
+and ZIP without OCR. Poppler compares grayscale renders scaled to 225
+pixels and the extracted text. The test also checks cross-reference
+offsets and stream lengths. The 219 pages in each of the three settings
+gave 657 matching page results. Across 18 PDFs the directory diagnostics
+fell from 876 to zero (657 offset errors and 219 Deflate warnings).
+The separate 96 dpi checks compare the first two pages of each book
+with and without OCR.
+
+The eight direct converter groups passed with libtiff 4.7.0 and 4.7.2.
+They include a new three-page fixture with different dimensions, exact
+RGB pixels in order, and forced raw and Deflate encoding. Earlier JPEG,
+CCITT and edge-tile coverage remains active. All 11 TIFF cases, five
+PDF cases, three scanline comparisons and seven RLE rows also passed.
+Only private tool code changed. Both installed headers and all 2,864
+shared library names and types matched the baseline.

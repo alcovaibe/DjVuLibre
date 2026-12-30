@@ -396,6 +396,10 @@ select_tiff_compression(ddjvu_format_style_t style, char format, int quality)
     return COMPRESSION_JPEG;
 # endif
 # ifdef ZIP_SUPPORT
+  // Use the standard Deflate tag for the private PDF intermediate.
+  // Keep the historical tag in TIFF files requested by the caller.
+  if (format == 'f' && TIFFFindCODEC(COMPRESSION_ADOBE_DEFLATE))
+    return COMPRESSION_ADOBE_DEFLATE;
   if ((format == 'f' || quality == 900) && TIFFFindCODEC(COMPRESSION_DEFLATE))
     return COMPRESSION_DEFLATE;
 # endif
@@ -466,7 +470,7 @@ report_tiff_compression(int compression)
     fprintf(stderr,i18n("Producing TIFF/JPEG file.\n"));
 # endif
 # ifdef ZIP_SUPPORT
-  else if (compression == COMPRESSION_DEFLATE)
+  else if (compression == COMPRESSION_DEFLATE || compression == COMPRESSION_ADOBE_DEFLATE)
     fprintf(stderr,i18n("Producing TIFF/DEFLATE file.\n"));
 # endif
 # ifdef PACKBITS_SUPPORT
@@ -496,7 +500,7 @@ write_tiff(char *image, int rowsize, ddjvu_rect_t rrect,
     if (compression != COMPRESSION_JPEG)
 # endif
 # ifdef ZIP_SUPPORT
-      if (compression != COMPRESSION_DEFLATE)
+      if (compression != COMPRESSION_DEFLATE && compression != COMPRESSION_ADOBE_DEFLATE)
 # endif
         TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, (uint32_t)64);
   if (style == DDJVU_FORMAT_MSBTOLSB) {

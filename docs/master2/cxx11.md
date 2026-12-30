@@ -139,5 +139,5 @@ C++ subclass or every toolchain.
 [Analysis versions and commands](analysis-tools.md) describe the checks.
 The five CodeQL maintainability queries reported the same 74 classes
 above ten dependencies. The four enabled clang-tidy rules reported zero
-diagnostics. See [TIFF migration notes](tiff-types.md) for a pre-existing
-runtime diagnostic in the PDF path.
+diagnostics. The [PDF follow-up](tiff-types.md#pdf-directory-diagnostics-after-the-c11-migration)
+records both libtiff diagnostics, their fixes and the all-page comparison.

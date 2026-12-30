@@ -29,4 +29,20 @@ if test "$tiff" = yes; then
     done
     "$probe" "$work/page.tiff" "$work/page.ppm"
     echo "PASS: TIFF field widths, two strip byte counts and PPM pixel equality"
+
+    pdf=$("$probe" --pdf)
+    if test "$pdf" = yes; then
+        # A successful exit alone missed libtiff errors on each page.
+        for quality in raw zip; do
+            if ! "$tools/ddjvu$ext" -format=pdf -size=57x97 -aspect=no -quality="$quality" \
+                    "$src/doc/lizard2002.djvu" "$work/$quality.pdf" 2>"$work/pdf.log" ||
+                    test -s "$work/pdf.log"; then
+                cat "$work/pdf.log" >&2
+                exit 1
+            fi
+            test "$(LC_ALL=C grep -ac '^/Subtype /Image ' "$work/$quality.pdf")" = 2
+            LC_ALL=C grep -aq '^/Count 2 ' "$work/$quality.pdf"
+        done
+        echo "PASS: two-page PDF exports with raw and zip settings, no diagnostics"
+    fi
 fi

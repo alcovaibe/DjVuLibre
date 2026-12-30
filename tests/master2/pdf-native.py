@@ -44,11 +44,44 @@ def compact(s):
     return "".join(s.split())
 
 
+def compare_exports(books, baseline, prefix, work):
+    """Compare every rendered page and OCR stream with an installed reference."""
+    diagnostics = 0
+    total = 0
+    for book in books:
+        for quality, options in (("raw", ["-pdftext"]), ("zip", []), ("85", ["-pdftext"])):
+            outputs = []
+            for name, root in (("old", baseline), ("new", prefix)):
+                dest = work / (name + ".pdf")
+                env = dict(os.environ, LC_ALL="C.UTF-8")
+                env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+                    str(root / "lib"), str(root / "lib64"), env.get("LD_LIBRARY_PATH"))))
+                result = subprocess.run([root / "bin/ddjvu", "-format=pdf", "-size=215x300",
+                                         "-quality=" + quality, *options, book, dest],
+                                        env=env, capture_output=True, timeout=180)
+                check(result.returncode == 0 and (name == "old" or not result.stderr),
+                      f"{book.name} {quality} {name}: {result.stderr!r}")
+                diagnostics += result.stderr.count(b"TIFFWriteDirectorySec")
+                verify_xref(dest)
+                pixels = subprocess.check_output(["pdftoppm", "-scale-to", "225", "-gray", dest],
+                                                 timeout=90)
+                text = subprocess.check_output(["pdftotext", "-raw", dest, "-"], timeout=90)
+                check(pixels.startswith(b"P5") and bool(text.strip()) == bool(options),
+                      f"Missing pixels or unexpected OCR for {dest}")
+                outputs.append((pixels, text))
+            check(outputs[0] == outputs[1], f"{book.name} {quality} raster or text changed")
+            total += outputs[1][1].count(b"\f")
+    check(total == 3 * 219, f"Unexpected PDF page count: {total}")
+    print(f"PASS {total} PDF pages, identical pixels and text, "
+          f"TIFFWriteDirectorySec diagnostics {diagnostics} -> 0")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("--pdfium", action="store_true", help="also check with pypdfium2")
+    parser.add_argument("--baseline", type=Path, help="installed full prefix for all-page comparison")
     args = parser.parse_args()
     prefix = args.prefix.resolve()
     books = sorted((args.source.resolve() / "doc").glob("*.djvu"))
@@ -59,6 +92,8 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        if args.baseline:
+            compare_exports(books, args.baseline.resolve(), prefix, work)
 
         def run(*cmd):
             result = subprocess.run(cmd, cwd=work, env=env, capture_output=True, timeout=90)

@@ -63,9 +63,7 @@
 # include <unistd.h>
 #endif
 
-#ifdef HAVE_FCNTL_H
-# include <fcntl.h>
-#endif
+#include <fcntl.h>
 
 #ifndef TIFFSafeMultiply
 #  define TIFFSafeMultiply(t,v,m) \
@@ -465,8 +463,7 @@ typedef struct {
 /* State shared by the custom TIFF write and seek callbacks. */
 typedef struct {
 	FILE *file;
-	int disabled;
-	tsize_t written;
+	toff_t position;
 } T2P_OUTPUT;
 
 /* The conversion owns the page arrays and embeds its state in one allocation. */
@@ -542,8 +539,6 @@ int t2p_process_jpeg_strip(unsigned char*, tsize_t*, unsigned char*, tsize_t, ts
 #endif
 static
 void t2p_tile_collapse_left(tdata_t, tsize_t, uint32_t, uint32_t, uint32_t);
-static
-void t2p_write_advance_directory(T2P*, TIFF*);
 static
 tsize_t t2p_sample_planar_separate_to_contig(T2P*, unsigned char*, unsigned char*, tsize_t);
 static
@@ -635,20 +630,6 @@ tsize_t t2p_write_pdf_trailer(T2P*, TIFF*);
 	if ((t2p) != NULL) (t2p)->t2p_error = T2P_ERR_ERROR; \
 } while(0)
 
-static void
-t2p_disable(TIFF *tif)
-{
-	T2P *t2p = (T2P*) TIFFClientdata(tif);
-	t2p->output.disabled = 1;
-}
-
-static void
-t2p_enable(TIFF *tif)
-{
-	T2P *t2p = (T2P*) TIFFClientdata(tif);
-	t2p->output.disabled = 0;
-}
-
 /*
  * Procs for TIFFClientOpen
  */
@@ -675,6 +656,7 @@ t2pWriteFile(TIFF *tif, tdata_t data, tmsize_t size)
 	return -1;
 }
 
+#ifdef OJPEG_SUPPORT
 static toff_t
 t2pSeekFile(TIFF *tif, toff_t offset, int whence)
 {
@@ -685,37 +667,38 @@ t2pSeekFile(TIFF *tif, toff_t offset, int whence)
 	return -1;
 }
 
-static tmsize_t 
+#endif
+
+static tmsize_t
 t2p_readproc(thandle_t handle, tdata_t data, tmsize_t size) 
 {
 	(void) handle, (void) data, (void) size;
 	return -1;
 }
 
-static tmsize_t 
-t2p_writeproc(thandle_t handle, tdata_t data, tmsize_t size) 
+static tmsize_t
+t2p_writeproc(thandle_t handle, tdata_t data, tmsize_t size)
 {
-	T2P *t2p = (T2P*) handle;
-	if (t2p->output.disabled <= 0 && t2p->output.file) {
-		tsize_t written = fwrite(data, 1, size, t2p->output.file);
-		t2p->output.written += written;
-		return written;
-	}
-	return size; 
+	T2P_OUTPUT *sink = (T2P_OUTPUT *)handle;
+	if (size < 0)
+		return -1;
+	/* Count the virtual TIFF header, but attach the PDF only afterwards. */
+	if (sink->file)
+		size = (tmsize_t)fwrite(data, 1, (size_t)size, sink->file);
+	sink->position += size;
+	return size;
 }
 
-static toff_t 
-t2p_seekproc(thandle_t handle, toff_t offset, int whence) 
-{ 
-	T2P *t2p = (T2P*) handle;
-	if (t2p->output.disabled <= 0 && t2p->output.file) {
-#if HAVE_FSEEKO
-	return fseeko(t2p->output.file, (off_t) offset, whence);
-#else            
-	return fseek(t2p->output.file, (long) offset, whence);
-#endif
-    }
-	return offset;
+static toff_t
+t2p_seekproc(thandle_t handle, toff_t offset, int whence)
+{
+	T2P_OUTPUT *sink = (T2P_OUTPUT *)handle;
+	/* A single strip is append-only. Never seek the underlying PDF. */
+	if (whence == SEEK_SET && offset == sink->position)
+		return offset;
+	if ((whence == SEEK_END || whence == SEEK_CUR) && offset == 0)
+		return sink->position;
+	return (toff_t)-1;
 }
 
 static int 
@@ -726,10 +709,9 @@ t2p_closeproc(thandle_t handle)
 }
 
 static toff_t 
-t2p_sizeproc(thandle_t handle) 
+t2p_sizeproc(thandle_t handle)
 {
-	(void) handle;
-	return -1;
+	return ((T2P_OUTPUT *)handle)->position;
 }
 
 static int 
@@ -743,6 +725,26 @@ static void
 t2p_unmapproc(thandle_t handle, void *data, toff_t offset)
 { 
 	(void) handle, (void) data, (void) offset;
+}
+
+static TIFF *
+t2p_open_output(T2P_OUTPUT *sink, const char *name)
+{
+	sink->file = NULL;
+	sink->position = 0;
+	return TIFFClientOpen(name, "w", (thandle_t)sink,
+		t2p_readproc, t2p_writeproc, t2p_seekproc, t2p_closeproc,
+		t2p_sizeproc, t2p_mapproc, t2p_unmapproc);
+}
+
+static void
+t2p_close_output(TIFF *tif)
+{
+	/* TIFFWriteEncodedStrip finishes the codec before returning. Release
+	   its state without flushing a TIFF directory into the PDF stream. */
+	((T2P_OUTPUT *)TIFFClientdata(tif))->file = NULL;
+	TIFFSetMode(tif, O_RDONLY);
+	TIFFClose(tif);
 }
 
 #if defined(OJPEG_SUPPORT) || defined(JPEG_SUPPORT)
@@ -1048,14 +1050,8 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
 	/*
 	 * Output
 	 */
-	t2p->output.disabled = 0;
+	output = t2p_open_output(&t2p->output, outfilename);
 	t2p->output.file = outputfile;
-
-	output = TIFFClientOpen(outfilename, "w", (thandle_t) t2p,
-				t2p_readproc, t2p_writeproc, t2p_seekproc, 
-				t2p_closeproc, t2p_sizeproc, 
-				t2p_mapproc, t2p_unmapproc);
-
 	if (output == NULL) {
 		TIFFError(TIFF2PDF_MODULE,
 			  "Can't initialize output descriptor");
@@ -1066,7 +1062,6 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
 	 * Validate
 	 */
 	t2p_validate(t2p);
-	t2pSeekFile(output, (toff_t) 0, SEEK_SET);
 
 	/*
 	 * Write
@@ -1083,7 +1078,7 @@ fail:
 	ret = EXIT_FAILURE;
 success:
 	if (output != NULL)
-		TIFFClose(output);
+		t2p_close_output(output);
 	if (t2p != NULL)
 		t2p_free(t2p);
 	return ret;
@@ -2367,35 +2362,121 @@ int t2p_tile_is_bottom_edge(T2P_TILES tiles, ttile_t tile){
 
 #ifdef JPEG_SUPPORT
 /* Copy YCbCr parameters before enabling the output JPEG codec. */
-static void
+static int
 t2p_copy_jpeg_sampling(T2P *t2p, TIFF *input, TIFF *output)
 {
 	uint16_t hor = 0, ver = 0;
 	float *reference;
 
 	if (t2p->image.photometric != PHOTOMETRIC_YCBCR)
-		return;
-	if (TIFFGetField(input, TIFFTAG_YCBCRSUBSAMPLING, &hor, &ver) && hor && ver)
-		TIFFSetField(output, TIFFTAG_YCBCRSUBSAMPLING, hor, ver);
-	if (TIFFGetField(input, TIFFTAG_REFERENCEBLACKWHITE, &reference))
-		TIFFSetField(output, TIFFTAG_REFERENCEBLACKWHITE, reference);
+		return 1;
+	if (TIFFGetField(input, TIFFTAG_YCBCRSUBSAMPLING, &hor, &ver) && hor && ver &&
+	    !TIFFSetField(output, TIFFTAG_YCBCRSUBSAMPLING, hor, ver))
+		return 0;
+	return !TIFFGetField(input, TIFFTAG_REFERENCEBLACKWHITE, &reference) ||
+	       TIFFSetField(output, TIFFTAG_REFERENCEBLACKWHITE, reference);
 }
 
 /* JPEG pseudo-tags are available only after TIFFTAG_COMPRESSION. */
-static void
+static int
 t2p_set_jpeg_options(T2P *t2p, TIFF *output)
 {
-	TIFFSetField(output, TIFFTAG_JPEGTABLESMODE, 0);
+	if (!TIFFSetField(output, TIFFTAG_JPEGTABLESMODE, 0))
+		return 0;
 	if (t2p->color.space & (T2P_CS_RGB | T2P_CS_LAB)) {
-		TIFFSetField(output, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR);
-		TIFFSetField(output, TIFFTAG_JPEGCOLORMODE,
-			t2p->image.photometric == PHOTOMETRIC_YCBCR
-			? JPEGCOLORMODE_RAW : JPEGCOLORMODE_RGB);
+		int mode = t2p->image.photometric == PHOTOMETRIC_YCBCR
+			? JPEGCOLORMODE_RAW : JPEGCOLORMODE_RGB;
+		if (!TIFFSetField(output, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR) ||
+		    !TIFFSetField(output, TIFFTAG_JPEGCOLORMODE, mode))
+			return 0;
 	}
-	if (t2p->options.quality != 0)
-		TIFFSetField(output, TIFFTAG_JPEGQUALITY, t2p->options.quality);
+	return !t2p->options.quality ||
+	       TIFFSetField(output, TIFFTAG_JPEGQUALITY, t2p->options.quality);
 }
 #endif
+
+static int
+t2p_set_strip_compression(T2P *t2p, TIFF *input, TIFF *encoder)
+{
+	switch (t2p->codec.compression) {
+	case T2P_COMPRESS_NONE:
+		return TIFFSetField(encoder, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+#ifdef CCITT_SUPPORT
+	case T2P_COMPRESS_G4:
+		return TIFFSetField(encoder, TIFFTAG_COMPRESSION, COMPRESSION_CCITTFAX4);
+#endif
+#ifdef JPEG_SUPPORT
+	case T2P_COMPRESS_JPEG:
+		return t2p_copy_jpeg_sampling(t2p, input, encoder) &&
+		       TIFFSetField(encoder, TIFFTAG_COMPRESSION, COMPRESSION_JPEG) &&
+		       t2p_set_jpeg_options(t2p, encoder);
+#endif
+#ifdef ZIP_SUPPORT
+	case T2P_COMPRESS_ZIP:
+		if (!TIFFSetField(encoder, TIFFTAG_COMPRESSION, COMPRESSION_DEFLATE))
+			return 0;
+		if (t2p->options.quality % 100 != 0 &&
+		    !TIFFSetField(encoder, TIFFTAG_PREDICTOR, t2p->options.quality % 100))
+			return 0;
+		return t2p->options.quality / 100 == 0 ||
+		       TIFFSetField(encoder, TIFFTAG_ZIPQUALITY, t2p->options.quality / 100);
+#endif
+	default:
+		return 0;
+	}
+}
+
+static int
+t2p_set_strip_layout(const T2P_IMAGE *image, TIFF *encoder, uint32_t width, uint32_t height)
+{
+	return TIFFSetField(encoder, TIFFTAG_PHOTOMETRIC, image->photometric) &&
+	       TIFFSetField(encoder, TIFFTAG_BITSPERSAMPLE, image->bits_per_sample) &&
+	       TIFFSetField(encoder, TIFFTAG_SAMPLESPERPIXEL, image->samples_per_pixel) &&
+	       TIFFSetField(encoder, TIFFTAG_IMAGEWIDTH, width) &&
+	       TIFFSetField(encoder, TIFFTAG_IMAGELENGTH, height) &&
+	       TIFFSetField(encoder, TIFFTAG_ROWSPERSTRIP, height) &&
+	       TIFFSetField(encoder, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) &&
+	       TIFFSetField(encoder, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
+}
+
+/* Each PDF image or tile is an independent stream. Give it a fresh
+   encoder so that no TIFF directories need to be written or linked.
+   A tile uses the strip size of its cropped output rectangle. */
+static tsize_t
+t2p_encode_strip(T2P *t2p, TIFF *input, TIFF *output, unsigned char *buffer,
+                 tsize_t size, uint32_t width, uint32_t height)
+{
+	T2P_OUTPUT sink;
+	toff_t start;
+	tsize_t written = 0;
+	TIFF *encoder = t2p_open_output(&sink, TIFFFileName(output));
+	if (!encoder) {
+		TIFFError(TIFF2PDF_MODULE, "Cannot initialize strip encoder for %s",
+		          TIFFFileName(output));
+		t2p->t2p_error = T2P_ERR_ERROR;
+		return 0;
+	}
+	if (!t2p_set_strip_layout(&t2p->image, encoder, width, height) ||
+	    !t2p_set_strip_compression(t2p, input, encoder))
+		goto fail;
+
+	if (size == -1)
+		size = TIFFStripSize(encoder);
+	start = sink.position;
+	sink.file = t2p->output.file;
+	if (size <= 0 || TIFFWriteEncodedStrip(encoder, 0, buffer, size) != size)
+		goto fail;
+	written = (tsize_t)(sink.position - start);
+	t2p_close_output(encoder);
+	return written;
+
+fail:
+	TIFFError(TIFF2PDF_MODULE, "Error encoding image from %s for PDF %s",
+	          TIFFFileName(input), TIFFFileName(output));
+	t2p->t2p_error = T2P_ERR_ERROR;
+	t2p_close_output(encoder);
+	return 0;
+}
 
 /*
 	This function reads the raster image data from the input TIFF for an image and writes 
@@ -2885,89 +2966,16 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 	}
 
 dataready:
-
-	t2p_disable(output);
-	TIFFSetField(output, TIFFTAG_PHOTOMETRIC, t2p->image.photometric);
-	TIFFSetField(output, TIFFTAG_BITSPERSAMPLE, t2p->image.bits_per_sample);
-	TIFFSetField(output, TIFFTAG_SAMPLESPERPIXEL, t2p->image.samples_per_pixel);
-	TIFFSetField(output, TIFFTAG_IMAGEWIDTH, t2p->image.width);
-	TIFFSetField(output, TIFFTAG_IMAGELENGTH, t2p->image.length);
-	TIFFSetField(output, TIFFTAG_ROWSPERSTRIP, t2p->image.length);
-	TIFFSetField(output, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
-	TIFFSetField(output, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
-
-	switch(t2p->codec.compression){
-	case T2P_COMPRESS_NONE:
-		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
-		break;
-#ifdef CCITT_SUPPORT
-	case T2P_COMPRESS_G4:
-		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_CCITTFAX4);
-		break;
-#endif /* ifdef CCITT_SUPPORT */
+	bufferoffset = t2p->image.data_size;
 #ifdef JPEG_SUPPORT
-	case T2P_COMPRESS_JPEG:
-		t2p_copy_jpeg_sampling(t2p, input, output);
-		if (!TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_JPEG)) {
-			TIFFError(TIFF2PDF_MODULE,
-				"Unable to use JPEG compression for input %s and output %s",
-				TIFFFileName(input), TIFFFileName(output));
-			_TIFFfree(buffer);
-			t2p->t2p_error = T2P_ERR_ERROR;
-			return 0;
-		}
-		t2p_set_jpeg_options(t2p, output);
-		break;
-#endif /* ifdef JPEG_SUPPORT */
-#ifdef ZIP_SUPPORT
-	case T2P_COMPRESS_ZIP:
-		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_DEFLATE);
-		if(t2p->options.quality%100 != 0){
-			TIFFSetField(output, 
-				TIFFTAG_PREDICTOR, 
-				t2p->options.quality % 100);
-		}
-		if(t2p->options.quality/100 != 0){
-			TIFFSetField(output, 
-				TIFFTAG_ZIPQUALITY, 
-				(t2p->options.quality / 100));
-		}
-		break;
-#endif /* ifdef ZIP_SUPPORT */
-	default:
-		break;
-	}
-
-	t2p_enable(output);
-	t2p->output.written = 0;
-#ifdef JPEG_SUPPORT
-	if(t2p->codec.compression == T2P_COMPRESS_JPEG
-	   && t2p->image.photometric == PHOTOMETRIC_YCBCR){
-		bufferoffset = TIFFWriteEncodedStrip(output, (tstrip_t)0,
-						     buffer,
-						     stripsize * stripcount); 
-	} else
-#endif /* ifdef JPEG_SUPPORT */
-        {
-		bufferoffset = TIFFWriteEncodedStrip(output, (tstrip_t)0,
-						     buffer,
-						     t2p->image.data_size);
-	}
-	if (buffer != NULL) {
-		_TIFFfree(buffer);
-		buffer=NULL;
-	}
-
-	if (bufferoffset == (tsize_t)-1) {
-		TIFFError(TIFF2PDF_MODULE, 
-			  "Error writing encoded strip to output PDF %s", 
-			  TIFFFileName(output));
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return(0);
-	}
-	
-	written = t2p->output.written;
-	return(written);
+	if (t2p->codec.compression == T2P_COMPRESS_JPEG &&
+	    t2p->image.photometric == PHOTOMETRIC_YCBCR)
+		bufferoffset = stripsize * stripcount;
+#endif
+	written = t2p_encode_strip(t2p, input, output, buffer, bufferoffset,
+		t2p->image.width, t2p->image.length);
+	_TIFFfree(buffer);
+	return written;
 }
 
 /*
@@ -3298,98 +3306,16 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 			t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength);
 	}
 
-
-	t2p_disable(output);
-	TIFFSetField(output, TIFFTAG_PHOTOMETRIC, t2p->image.photometric);
-	TIFFSetField(output, TIFFTAG_BITSPERSAMPLE, t2p->image.bits_per_sample);
-	TIFFSetField(output, TIFFTAG_SAMPLESPERPIXEL, t2p->image.samples_per_pixel);
-	if(t2p_tile_is_right_edge(t2p->tiff_tiles[t2p->pdf_page], tile) == 0){
-		TIFFSetField(
-			output, 
-			TIFFTAG_IMAGEWIDTH, 
-			t2p->tiff_tiles[t2p->pdf_page].tiles_tilewidth);
-	} else {
-		TIFFSetField(
-			output, 
-			TIFFTAG_IMAGEWIDTH, 
-			t2p->tiff_tiles[t2p->pdf_page].tiles_edgetilewidth);
+	{
+		const T2P_TILES *tiles = &t2p->tiff_tiles[t2p->pdf_page];
+		uint32_t width = t2p_tile_is_right_edge(*tiles, tile)
+			? tiles->tiles_edgetilewidth : tiles->tiles_tilewidth;
+		uint32_t height = t2p_tile_is_bottom_edge(*tiles, tile)
+			? tiles->tiles_edgetilelength : tiles->tiles_tilelength;
+		written = t2p_encode_strip(t2p, input, output, buffer, -1, width, height);
 	}
-	if(t2p_tile_is_bottom_edge(t2p->tiff_tiles[t2p->pdf_page], tile) == 0){
-		TIFFSetField(
-			output, 
-			TIFFTAG_IMAGELENGTH, 
-			t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength);
-		TIFFSetField(
-			output, 
-			TIFFTAG_ROWSPERSTRIP, 
-			t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength);
-	} else {
-		TIFFSetField(
-			output, 
-			TIFFTAG_IMAGELENGTH, 
-			t2p->tiff_tiles[t2p->pdf_page].tiles_edgetilelength);
-		TIFFSetField(
-			output, 
-			TIFFTAG_ROWSPERSTRIP, 
-			t2p->tiff_tiles[t2p->pdf_page].tiles_edgetilelength);
-	}
-	TIFFSetField(output, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
-	TIFFSetField(output, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
-
-	switch(t2p->codec.compression){
-	case T2P_COMPRESS_NONE:
-		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
-		break;
-#ifdef CCITT_SUPPORT
-	case T2P_COMPRESS_G4:
-		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_CCITTFAX4);
-		break;
-#endif
-#ifdef JPEG_SUPPORT
-	case T2P_COMPRESS_JPEG:
-		t2p_copy_jpeg_sampling(t2p, input, output);
-		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_JPEG);
-		t2p_set_jpeg_options(t2p, output);
-		break;
-#endif
-#ifdef ZIP_SUPPORT
-	case T2P_COMPRESS_ZIP:
-		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_DEFLATE);
-		if(t2p->options.quality%100 != 0){
-			TIFFSetField(output, 
-				TIFFTAG_PREDICTOR, 
-				t2p->options.quality % 100);
-		}
-		if(t2p->options.quality/100 != 0){
-			TIFFSetField(output, 
-				TIFFTAG_ZIPQUALITY, 
-				(t2p->options.quality / 100));
-		}
-		break;
-#endif
-	default:
-		break;
-	}
-
-	t2p_enable(output);
-	t2p->output.written = 0;
-	bufferoffset = TIFFWriteEncodedStrip(output, (tstrip_t) 0, buffer,
-					     TIFFStripSize(output)); 
-	if (buffer != NULL) {
-		_TIFFfree(buffer);
-		buffer = NULL;
-	}
-	if (bufferoffset == -1) {
-		TIFFError(TIFF2PDF_MODULE, 
-			  "Error writing encoded tile to output PDF %s", 
-			  TIFFFileName(output));
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return(0);
-	}
-	
-	written = t2p->output.written;
-	
-	return(written);
+	_TIFFfree(buffer);
+	return written;
 }
 
 #ifdef OJPEG_SUPPORT
@@ -3803,28 +3729,6 @@ void t2p_tile_collapse_left(
 	return;
 }
 
-
-/*
- * This function calls TIFFWriteDirectory on the output after blanking its
- * output by replacing the read, write, and seek procedures with empty
- * implementations, then it replaces the original implementations.
- */
-
-static
-void
-t2p_write_advance_directory(T2P* t2p, TIFF* output)
-{
-	t2p_disable(output);
-	if(!TIFFWriteDirectory(output)){
-		TIFFError(TIFF2PDF_MODULE, 
-			"Error writing virtual directory to output PDF %s", 
-			TIFFFileName(output));
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return;
-	}
-	t2p_enable(output);
-	return;
-}
 
 static
 tsize_t t2p_sample_planar_separate_to_contig(
@@ -5634,46 +5538,10 @@ t2p_write_text_fonts(T2P *t2p, TIFF *output, tsize_t written)
 }
 
 /*
-
-  This function writes a PDF to a file given a pointer to a TIFF.
-
-  The idea with using a TIFF* as output for a PDF file is that the file 
-  can be created with TIFFClientOpen for memory-mapped use within the TIFF 
-  library, and TIFFWriteEncodedStrip can be used to write compressed data to 
-  the output.  The output is not actually a TIFF file, it is a PDF file.  
-
-  The optional OCR callback writes text directly to the binary output file.
-  The raster path uses t2pWriteFile and TIFFWriteEncodedStrip to write to
-  the output TIFF file.  When libtiff would otherwise be writing data to the 
-  output file, the write procedure of the TIFF structure is replaced with an 
-  empty implementation.
-
-  The first argument to the function is an initialized and validated T2P 
-  context struct pointer.
-
-  The second argument to the function is the TIFF* that is the input that has 
-  been opened for reading and no other functions have been called upon it.
-
-  The third argument to the function is the TIFF* that is the output that has 
-  been opened for writing.  It has to be opened so that it hasn't written any 
-  data to the output.  If the output is seekable then it's OK to seek to the 
-  beginning of the file.  The function only writes to the output PDF and does 
-  not seek.  See the example usage in the main() function.
-
-	TIFF* output = TIFFOpen("output.pdf", "w");
-	assert(output != NULL);
-
-	if(output->tif_seekproc != NULL){
-		t2pSeekFile(output, (toff_t) 0, SEEK_SET);
-	}
-
-  This function returns the file size of the output PDF file.  On error it 
-  returns zero and the t2p->t2p_error variable is set to T2P_ERR_ERROR.
-
-  After this function completes, call t2p_free on t2p, TIFFClose on input, 
-  and TIFFClose on output.
-*/
-
+ * Write PDF objects sequentially to the output callbacks. The OCR writer
+ * shares the FILE. Only images requiring compression use a strip encoder.
+ * Return the PDF length, or zero with t2p_error set on failure.
+ */
 static
 tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 
@@ -5802,7 +5670,6 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 				streamlen=written;
 				t2p_read_tiff_size_tile(t2p, input, i2);
 				written += t2p_readwrite_pdf_image_tile(t2p, input, output, i2);
-				t2p_write_advance_directory(t2p, output);
 				if(t2p->t2p_error!=T2P_ERR_OK){return(0);}
 				streamlen=written-streamlen;
 				written += t2p_write_pdf_stream_end(output);
@@ -5825,7 +5692,6 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 			streamlen=written;
 			t2p_read_tiff_size(t2p, input);
 			written += t2p_readwrite_pdf_image(t2p, input, output);
-			t2p_write_advance_directory(t2p, output);
 			if(t2p->t2p_error!=T2P_ERR_OK){return(0);}
 			streamlen=written-streamlen;
 			written += t2p_write_pdf_stream_end(output);
@@ -5846,7 +5712,6 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 	t2p->pdf.start_xref = written;
 	written += t2p_write_pdf_xreftable(t2p, output);
 	written += t2p_write_pdf_trailer(t2p, output);
-	t2p_disable(output);
 
 	return(written);
 }

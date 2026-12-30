@@ -53,6 +53,14 @@ int main(int argc, char **argv)
         puts("yes");
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--pdf")) {
+#if HAVE_TIFF2PDF
+        puts("yes");
+#else
+        puts("no");
+#endif
+        return 0;
+    }
     if (argc != 3)
         return 2;
     image = TIFFOpen(argv[1], "r");

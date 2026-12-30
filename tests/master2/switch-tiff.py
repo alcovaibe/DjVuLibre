@@ -28,17 +28,39 @@ def compile_converter(source, build, exe, *, reference=False):
                    check=True)
 
 
-def convert(image, *options, unchanged=True):
+def convert_pages(image, *options, unchanged=True):
     def run(exe):
-        subprocess.run([exe, image, "out.pdf", "-e", "20261230000000", *options],
-                       check=True, stdout=subprocess.PIPE)
+        result = subprocess.run([exe, image, "out.pdf", "-e", "20261230000000", *options],
+                                capture_output=True)
+        if result.returncode or (exe == "./current" and result.stderr):
+            raise AssertionError(f"{exe} {image} {options}: {result.stderr!r}")
         return Path("out.pdf").read_bytes()
 
     data = run("./current")
     if args.baseline and unchanged and data != run("./reference"):
         raise AssertionError(f"PDF bytes differ for {image} with {options}")
-    page, = PdfReader(io.BytesIO(data)).pages
+    return PdfReader(io.BytesIO(data), strict=True).pages
+
+
+def convert(image, *options, unchanged=True):
+    page, = convert_pages(image, *options, unchanged=unchanged)
     return [obj.get_object() for obj in page["/Resources"]["/XObject"].values()]
+
+
+def multipage():
+    images = [Image.new("RGB", size, color) for size, color in
+              [((57, 97), "red"), ((35, 29), "blue"), ((91, 48), "green")]]
+    images[0].save("pages.tif", save_all=True, append_images=images[1:])
+    for option, expected in (("-d", None), ("-z", "/FlateDecode")):
+        pages = convert_pages("pages.tif", "-n", option)
+        assert len(pages) == len(images)
+        for page, image in zip(pages, images):
+            obj, = page["/Resources"]["/XObject"].values()
+            obj = obj.get_object()
+            assert obj.get("/Filter") == expected
+            assert (obj["/Width"], obj["/Height"]) == image.size
+            assert obj.get_data() == image.tobytes()
+    print("PASS three pages in order with exact RGB pixels, raw and Deflate")
 
 
 def colors():
@@ -189,6 +211,7 @@ if __name__ == "__main__":
         if args.baseline:
             compile_converter(args.baseline.resolve(), build, Path(work) / "reference", reference=True)
         os.chdir(work)
+        multipage()
         colors()
         jpeg_strips()
         jpeg_tiles()
