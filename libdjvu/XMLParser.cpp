@@ -292,255 +292,215 @@ lt_XMLParser::Impl::ChangeInfo(DjVuFile &dfile,const int dpi,const double gamma)
   }
 }
 
-void
-lt_XMLParser::Impl::ChangeAnno(
-  const int width, const int height,
-  DjVuFile &dfile, 
-  const lt_XMLTags &map )
+typedef GMap<GUTF8String,GUTF8String> XMLAttributes;
+
+// AREA coordinates start in the upper left. A circle ends with a single
+// radius, which is scaled separately on the two axes.
+static void
+area_coordinates(const XMLAttributes &args, GList<int> &coords,
+                 int height, double ws, double hs)
 {
-  dfile.resume_decode(true);
+  GPosition pos=args.contains("coords");
+  if (!pos)
+    return;
+  GList<int> raw;
+  intList(args[pos],raw);
+  for (GPosition p=raw; p; ++p)
+  {
+    const int x=raw[p];
+    const int y=(++p) ? raw[p] : x;
+    coords.append((int)(ws*(double)x+0.5));
+    coords.append(height-1-(int)(hs*(double)y+0.5));
+    if (!p)
+      break;
+  }
+}
+
+static GP<GMapArea>
+area_shape(const XMLAttributes &args, const GList<int> &coords, int w, int h)
+{
+  GPosition pos=args.contains("shape");
+  GUTF8String shape;
+  if (pos)
+    shape=args[pos];
+  if (shape == "default")
+    return GP<GMapArea>(GMapRect::create(GRect(0,0,w,h)));
+  if (shape == "poly")
+  {
+    GP<GMapPoly> p=GMapPoly::create();
+    for(GPosition poly_pos=coords;poly_pos;++poly_pos)
+    {
+      int x=coords[poly_pos];
+      if(! ++poly_pos)
+        break;
+      int y=coords[poly_pos];
+      p->add_vertex(x,y);
+    }
+    p->close_poly();
+    return GP<GMapArea>(p);
+  }
+  int xx[4], i=0;
+  for (GPosition p=coords; p && i<4; ++p)
+    xx[i++]=coords[p];
+  if (shape == "circle")
+  {
+    if (i!=4)
+      G_THROW(ERR_MSG("XMLAnno.bad_circle"));
+    const int rx=xx[2], ry=h-xx[3]-1;
+    return GP<GMapArea>(GMapOval::create(GRect(xx[0]-rx,xx[1]-ry,2*rx,2*ry)));
+  }
+  const bool oval=(shape == "oval");
+  if (!oval && shape.length() && shape != "rect")
+    G_THROW((ERR_MSG("XMLAnno.unknown_shape") "\t")+shape);
+  if (i!=4)
+  {
+    if (oval)
+      G_THROW(ERR_MSG("XMLAnno.bad_oval"));
+    G_THROW(ERR_MSG("XMLAnno.bad_rect"));
+  }
+  const int xmin=xx[0]>xx[2] ? xx[2] : xx[0];
+  const int xmax=xx[0]>xx[2] ? xx[0] : xx[2];
+  const int ymin=xx[1]>xx[3] ? xx[3] : xx[1];
+  const int ymax=xx[1]>xx[3] ? xx[1] : xx[3];
+  GRect rect(xmin,ymin,xmax-xmin,ymax-ymin);
+  if (oval)
+    return GP<GMapArea>(GMapOval::create(rect));
+  return GP<GMapArea>(GMapRect::create(rect));
+}
+
+static void
+set_area_attributes(GMapArea &area, const XMLAttributes &args)
+{
+  GPosition pos;
+  if((pos=args.contains("href")))
+  {
+    area.url=args[pos];
+  }
+  if((pos=args.contains("target")))
+  {
+    area.target=args[pos];
+  }
+  if((pos=args.contains("alt")))
+  {
+    area.comment=args[pos];
+  }
+  if((pos=args.contains("bordertype")))
+  {
+    GUTF8String b=args[pos];
+    static const GMap<GUTF8String,GMapArea::BorderType> typeMap=BorderTypeMap();
+    if((pos=typeMap.contains(b)))
+    {
+      area.border_type=typeMap[pos];
+    }else
+    {
+      G_THROW( (ERR_MSG("XMLAnno.unknown_border") "\t")+b );
+    }
+  }
+  area.border_always_visible=!!args.contains("visible");
+  if((pos=args.contains("bordercolor")))
+  {
+    area.border_color=convertToColor(args[pos]);
+  }
+  if((pos=args.contains("highlight")))
+  {
+    area.hilite_color=convertToColor(args[pos]);
+  }
+  if((pos=args.contains("border")))
+  {
+    area.border_width=args[pos].toInt();
+  }
+}
+
+static void
+replace_map_areas(DjVuANT &ant, const GPList<lt_XMLTags> &areas,
+                  const DjVuInfo &info, int width, int height)
+{
+  const int h=info.height, w=info.width;
+  const double ws=width ? (double)w/width : 1.0;
+  const double hs=height ? (double)h/height : 1.0;
+  for (GPosition pos=areas; pos; ++pos)
+  {
+    if (!areas[pos])
+      continue;
+    const XMLAttributes &args=areas[pos]->get_args();
+    GList<int> coords;
+    area_coordinates(args,coords,h,ws,hs);
+    GP<GMapArea> a=area_shape(args,coords,w,h);
+    if (a)
+    {
+      set_area_attributes(*a,args);
+      ant.map_areas.append(a);
+    }
+  }
+}
+
+// Keep non-map annotations from the original page when replacing its links.
+static void
+merge_annotation_map(DjVuFile &dfile, const lt_XMLTags &map, int width, int height)
+{
   const GP<DjVuInfo> info(dfile.info);
   const GP<DjVuAnno> ganno(DjVuAnno::create());
   DjVuAnno &anno=*ganno;
-  GPosition map_pos;
-  map_pos=map.contains(areatag);
-  if(dfile.contains_anno())
+  GPosition map_pos=map.contains(areatag);
+  if (dfile.contains_anno())
   {
     GP<ByteStream> annobs=dfile.get_merged_anno();
-    if(annobs)
+    if (annobs)
     {
       anno.decode(annobs);
-      if(anno.ant && info)
-      {
+      if (anno.ant && info)
         anno.ant->map_areas.empty();
-      }
     }
-//    dfile.remove_anno();
   }
-  if(info && map_pos)
+  if (info && map_pos)
   {
-    const int h=info->height;
-    const int w=info->width;
-    double ws=1.0;
-    double hs=1.0;
-    if(width && width != w)
-    {
-      ws=((double)w)/((double)width); 
-    }
-    if(height && height != h)
-    {
-      hs=((double)h)/((double)height); 
-    }
-    if(!anno.ant)
-    {
+    if (!anno.ant)
       anno.ant=DjVuANT::create();
-    }
-    GPList<GMapArea> &map_areas=anno.ant->map_areas;
-    map_areas.empty();
-    GPList<lt_XMLTags> gareas=map[map_pos];
-    for(GPosition pos=gareas;pos;++pos)
-    {
-      if(gareas[pos])
-      {
-        lt_XMLTags &areas=*(gareas[pos]);
-        GMap<GUTF8String,GUTF8String> args(areas.get_args());
-        GList<int> coords;
-        // ******************************************************
-        // Parse the coords attribute:  first read the raw data into
-        // a list, then scale the x, y data into another list.  For
-        // circles, you also get a radius element with (looks like an x
-        // with no matching y).
-        // ******************************************************
-        {
-          GPosition coords_pos=args.contains("coords");
-          if(coords_pos)
-          {
-            GList<int> raw_coords;
-            intList(args[coords_pos],raw_coords);
-            for(GPosition raw_pos=raw_coords;raw_pos;++raw_pos)
-            {
-              const int r=raw_coords[raw_pos];
-              const int x=(int)(ws*(double)r+0.5);
-              coords.append(x);
-              int y=h-1;
-              if(! ++raw_pos)
-              {
-                y-=(int)(hs*(double)r+0.5);
-              }else
-              {
-                y-=(int)(hs*(double)raw_coords[raw_pos]+0.5);
-              }
-              coords.append(y);
-//            DjVuPrintMessage("Coords (%d,%d)\n",x,y);
-            }
-          }
-        }
-        GUTF8String shape;
-        {
-          GPosition shape_pos=args.contains("shape");
-          if(shape_pos)
-          {
-            shape=args[shape_pos];
-          }
-        }
-        GP<GMapArea> a;
-        if(shape == "default")
-        {
-          GRect rect(0,0,w,h);
-          a=GMapRect::create(rect);
-        }else if(!shape.length() || shape == "rect")
-        {
-          int xx[4];
-          int i=0;
-          for(GPosition rect_pos=coords;(rect_pos)&&(i<4);++rect_pos,++i)
-          {
-            xx[i]=coords[rect_pos];
-          }
-          if(i!=4)
-          {
-            G_THROW( ERR_MSG("XMLAnno.bad_rect") );
-          }
-          int xmin,xmax; 
-          if(xx[0]>xx[2])
-          {
-            xmax=xx[0];
-            xmin=xx[2];
-          }else
-          {
-            xmin=xx[0];
-            xmax=xx[2];
-          }
-          int ymin,ymax; 
-          if(xx[1]>xx[3])
-          {
-            ymax=xx[1];
-            ymin=xx[3];
-          }else
-          {
-            ymin=xx[1];
-            ymax=xx[3];
-          }
-          GRect rect(xmin,ymin,xmax-xmin,ymax-ymin);
-          a=GMapRect::create(rect);
-        }else if(shape == "circle")
-        {
-          int xx[4];
-          int i=0;
-          GPosition rect_pos=coords.lastpos();
-          if(rect_pos)
-          {
-            coords.append(coords[rect_pos]);
-            for(rect_pos=coords;(rect_pos)&&(i<4);++rect_pos)
-            {
-              xx[i++]=coords[rect_pos];
-            }
-          }
-          if(i!=4)
-          {
-            G_THROW( ERR_MSG("XMLAnno.bad_circle") );
-          }
-          int x=xx[0],y=xx[1],rx=xx[2],ry=(h-xx[3])-1;
-          GRect rect(x-rx,y-ry,2*rx,2*ry);
-          a=GMapOval::create(rect);
-        }else if(shape == "oval")
-        {
-          int xx[4];
-          int i=0;
-          for(GPosition rect_pos=coords;(rect_pos)&&(i<4);++rect_pos,++i)
-          {
-            xx[i]=coords[rect_pos];
-          }
-          if(i!=4)
-          {
-            G_THROW( ERR_MSG("XMLAnno.bad_oval") );
-          }
-          int xmin,xmax; 
-          if(xx[0]>xx[2])
-          {
-            xmax=xx[0];
-            xmin=xx[2];
-          }else
-          {
-            xmin=xx[0];
-            xmax=xx[2];
-          }
-          int ymin,ymax; 
-          if(xx[1]>xx[3])
-          {
-            ymax=xx[1];
-            ymin=xx[3];
-          }else
-          {
-            ymin=xx[1];
-            ymax=xx[3];
-          }
-          GRect rect(xmin,ymin,xmax-xmin,ymax-ymin);
-          a=GMapOval::create(rect);
-        }else if(shape == "poly")
-        {
-          GP<GMapPoly> p=GMapPoly::create();
-          for(GPosition poly_pos=coords;poly_pos;++poly_pos)
-          {
-            int x=coords[poly_pos];
-            if(! ++poly_pos)
-              break;
-            int y=coords[poly_pos];
-            p->add_vertex(x,y);
-          }
-          p->close_poly();
-          a=p;
-        }else
-        {
-          G_THROW( ( ERR_MSG("XMLAnno.unknown_shape") "\t")+shape );
-        }
-        if(a)
-        {
-          GPosition pos;
-          if((pos=args.contains("href")))
-          {
-            a->url=args[pos];
-          }
-          if((pos=args.contains("target")))
-          {
-            a->target=args[pos];
-          }
-          if((pos=args.contains("alt")))
-          {
-            a->comment=args[pos];
-          }
-          if((pos=args.contains("bordertype")))
-          {
-            GUTF8String b=args[pos];
-            static const GMap<GUTF8String,GMapArea::BorderType> typeMap=BorderTypeMap();
-            if((pos=typeMap.contains(b)))
-            {
-              a->border_type=typeMap[pos];
-            }else
-            {
-              G_THROW( (ERR_MSG("XMLAnno.unknown_border") "\t")+b );
-            }
-          }
-          a->border_always_visible=!!args.contains("visible");
-          if((pos=args.contains("bordercolor")))
-          {
-            a->border_color=convertToColor(args[pos]);
-          }
-          if((pos=args.contains("highlight")))
-          {
-            a->hilite_color=convertToColor(args[pos]);
-          }
-          if((pos=args.contains("border")))
-          {
-             a->border_width=args[pos].toInt(); //atoi(args[pos]);
-          }
-          map_areas.append(a);
-        }
-      }
-    }
+    replace_map_areas(*anno.ant,map[map_pos],*info,width,height);
   }
   dfile.set_modified(true);
   dfile.anno=ByteStream::create();
   anno.encode(dfile.anno);
+}
+
+void
+lt_XMLParser::Impl::ChangeAnno(
+  const int width, const int height,
+  DjVuFile &dfile, const lt_XMLTags &map)
+{
+  dfile.resume_decode(true);
+  merge_annotation_map(dfile,map,width,height);
+}
+
+static void
+resolve_page_id(DjVuDocument &doc, GUTF8String &id)
+{
+  // PAGE is the component ID emitted by djvutoxml. A decimal ID
+  // can also be a valid position, so try exact page IDs first.
+  GP<DjVmDir> dir;
+  if(doc.get_doc_type()==DjVuDocument::BUNDLED ||
+     doc.get_doc_type()==DjVuDocument::INDIRECT)
+    dir=doc.get_djvm_dir();
+  GP<DjVmDir::File> entry;
+  if(dir && id.length())
+    entry=dir->id_to_file(id);
+  if(entry)
+  {
+    if(!entry->is_page())
+      G_THROW( ERR_MSG("XMLAnno.bad_page") );
+  }
+  else if(!id.length())
+    id=doc.page_to_id(0);
+  else if(dir || !doc.get_id_list().contains(id))
+  {
+    if(!id.is_int())
+      G_THROW( ERR_MSG("XMLAnno.bad_page") );
+    int end=0;
+    const long number=id.toLong(0,end,10);
+    if(number<1 || number>doc.get_pages_num())
+      G_THROW( ERR_MSG("XMLAnno.bad_page") );
+    id=doc.page_to_id((int)number-1);
+  }
 }
 
 GP<DjVuFile>
@@ -563,32 +523,7 @@ lt_XMLParser::Impl::get_file(const GURL &url,GUTF8String id)
       }
       m_docs[url.get_string()]=doc;
     }
-    // PAGE is the component ID emitted by djvutoxml. A decimal ID
-    // can also be a valid position, so try exact page IDs first.
-    GP<DjVmDir> dir;
-    if(doc->get_doc_type()==DjVuDocument::BUNDLED ||
-       doc->get_doc_type()==DjVuDocument::INDIRECT)
-      dir=doc->get_djvm_dir();
-    GP<DjVmDir::File> entry;
-    if(dir && id.length())
-      entry=dir->id_to_file(id);
-    if(entry)
-    {
-      if(!entry->is_page())
-        G_THROW( ERR_MSG("XMLAnno.bad_page") );
-    }
-    else if(!id.length())
-      id=doc->page_to_id(0);
-    else if(dir || !doc->get_id_list().contains(id))
-    {
-      if(!id.is_int())
-        G_THROW( ERR_MSG("XMLAnno.bad_page") );
-      int end=0;
-      const long number=id.toLong(0,end,10);
-      if(number<1 || number>doc->get_pages_num())
-        G_THROW( ERR_MSG("XMLAnno.bad_page") );
-      id=doc->page_to_id((int)number-1);
-    }
+    resolve_page_id(*doc,id);
   }
   const GURL fileurl(doc->id_to_url(id));
   GPosition dpos(m_files.contains(fileurl.get_string()));
@@ -607,6 +542,78 @@ lt_XMLParser::Impl::get_file(const GURL &url,GUTF8String id)
   return dfile;
 }
   
+namespace {
+struct ObjectParams
+{
+  GURL url;
+  int width, height;
+  GUTF8String gamma, dpi, page, do_ocr;
+};
+}
+
+// PARAM elements override earlier values, whether supplied by name or
+// together in a flags attribute.
+static void
+read_params(const lt_XMLTags &object, ObjectParams &params)
+{
+  GPosition pos=object.contains(paramtag);
+  if (!pos)
+    return;
+  const GPList<lt_XMLTags> &tags=object[pos];
+  for (GPosition loc=tags; loc; ++loc)
+  {
+    const XMLAttributes &args=tags[loc]->get_args();
+    GPosition key=args.contains("name");
+    GPosition val=args.contains("value");
+    if (!key || !val)
+      continue;
+    const GUTF8String name=args[key].downcase();
+    const GUTF8String &value=args[val];
+    if (name == "flags")
+    {
+      XMLAttributes flags;
+      lt_XMLTags::ParseValues(value,flags,true);
+      if (flags.contains("page")) params.page=flags["page"];
+      if (flags.contains("dpi")) params.dpi=flags["dpi"];
+      if (flags.contains("gamma")) params.gamma=flags["gamma"];
+      if (flags.contains("ocr")) params.do_ocr=flags["ocr"];
+    }
+    else if (name == "page") params.page=value;
+    else if (name == "dpi") params.dpi=value;
+    else if (name == "gamma") params.gamma=value;
+    else if (name == "ocr") params.do_ocr=value;
+  }
+}
+
+static bool
+read_object_params(const lt_XMLTags &object, const GURL &base,
+                   const GURL *override_url, ObjectParams &params)
+{
+  const XMLAttributes &args=object.get_args();
+  GURL codebase;
+  GPosition pos=args.contains("codebase");
+  if (pos)
+    codebase=GURL::UTF8(args[pos]);
+  else if (base.is_dir())
+    codebase=base;
+  else
+    codebase=GURL::Filename::UTF8(GOS::cwd());
+  GPosition data=args.contains("data");
+  if (!data)
+    return false;
+  GPosition type=args.contains("type");
+  if (type && args[type] != mimetype)
+    return false;
+  params.url=override_url ? *override_url
+    : GURL::UTF8(args[data],args[data][0] == '/' ? codebase.base() : codebase);
+  pos=args.contains("width");
+  params.width=pos ? args[pos].toInt() : 0;
+  pos=args.contains("height");
+  params.height=pos ? args[pos].toInt() : 0;
+  read_params(object,params);
+  return true;
+}
+
 void
 lt_XMLParser::Impl::parse(const lt_XMLTags &tags, GURL *pdjvufile)
 {
@@ -632,153 +639,45 @@ lt_XMLParser::Impl::parse(const lt_XMLTags &tags, GURL *pdjvufile)
   for(GPosition Objpos=Objects;Objpos;++Objpos)
   {
     lt_XMLTags &GObject=*Objects[Objpos];
-    // Map of attributes to value (e.g. "width" --> "500")
-    const GMap<GUTF8String,GUTF8String> &args=GObject.get_args();
-    GURL codebase;
+    ObjectParams params;
+    if (read_object_params(GObject,m_codebase,pdjvufile,params))
     {
-      DEBUG_MSG("Setting up codebase... m_codebase = " << m_codebase << "\n");
-      GPosition codebasePos=args.contains("codebase");
-      // If user specified a codebase attribute, assume it is correct (absolute URL):
-      //  the GURL constructor will throw an exception if it isn't
-      if(codebasePos)
-      {
-        codebase=GURL::UTF8(args[codebasePos]);
-      }else if (m_codebase.is_dir())
-      {
-        codebase=m_codebase;
-      }else
-      {
-        codebase=GURL::Filename::UTF8(GOS::cwd());
-      }
-      DEBUG_MSG("codebase = " << codebase << "\n");
-    }
-    // the data attribute specifies the input file.  This can be
-    //  either an absolute URL (starts with file:/) or a relative
-    //  URL (for now, just a path and file name).  If it's absolute,
-    //  our GURL will adequately wrap it.  If it's relative, we need
-    //  to use the codebase attribute to form an absolute URL first.
-    GPosition datapos=args.contains("data");
-    if(datapos)
-    {
-      GPosition typePos(args.contains("type"));
-      if(typePos)
-        {
-          if(args[typePos] != mimetype)
-          continue;
-        }
-      const GURL url = (pdjvufile) ? *pdjvufile 
-        : GURL::UTF8(args[datapos], 
-                     (args[datapos][0] == '/') ? codebase.base() : codebase);
-      int width;
-      {
-        GPosition widthPos=args.contains("width");
-        width=(widthPos)?args[widthPos].toInt():0;
-      }
-      int height;
-      {
-        GPosition heightPos=args.contains("height");
-        height=(heightPos)?args[heightPos].toInt():0;
-      }
-      GUTF8String gamma;
-      GUTF8String dpi;
-      GUTF8String page;
-      GUTF8String do_ocr;
-      {
-        GPosition paramPos(GObject.contains(paramtag));
-        if(paramPos)
-        {
-          const GPList<lt_XMLTags> Params(GObject[paramPos]);
-          for(GPosition loc=Params;loc;++loc)
-          {
-            const GMap<GUTF8String,GUTF8String> &pargs=Params[loc]->get_args();
-            GPosition namepos=pargs.contains("name");
-            if(namepos)
-            {
-              GPosition valuepos=pargs.contains("value");
-              if(valuepos)
-              {
-                const GUTF8String name=pargs[namepos].downcase();
-                const GUTF8String &value=pargs[valuepos];
-                if(name == "flags")
-                {
-                  GMap<GUTF8String,GUTF8String> args;
-                  lt_XMLTags::ParseValues(value,args,true);
-                  if(args.contains("page"))
-                  {
-                    page=args["page"];
-                  }
-                  if(args.contains("dpi"))
-                  {
-                    dpi=args["dpi"];
-                  }
-                  if(args.contains("gamma"))
-                  {
-                    gamma=args["gamma"];
-                  }
-                  if(args.contains("ocr"))
-                  {
-                    do_ocr=args["ocr"];
-                  }
-                }else if(name == "page")
-                {
-                  page=value;
-                }else if(name == "dpi")
-                {
-                  dpi=value;
-                }else if(name == "gamma")
-                {
-                  gamma=value;
-                }else if(name == "ocr")
-                {
-                  do_ocr=value;
-                }
-              }
-            }
-          }
-        }
-      }
-      const GP<DjVuFile> dfile(get_file(url,page));
-      if(dpi.is_int() || gamma.is_float())
+      const GP<DjVuFile> dfile(get_file(params.url,params.page));
+      if(params.dpi.is_int() || params.gamma.is_float())
       {
         int pos=0;
-        ChangeInfo(*dfile,dpi.toInt(),gamma.toDouble(pos,pos));
+        ChangeInfo(*dfile,params.dpi.toInt(),params.gamma.toDouble(pos,pos));
       }
-      parse_anno(width,height,GObject,Maps,*dfile);
+      parse_anno(params.width,params.height,GObject,Maps,*dfile);
       parse_meta(GObject,*dfile);
-      parse_text(width,height,GObject,*dfile);
-      ChangeTextOCR(do_ocr,width,height,dfile);
+      parse_text(params.width,params.height,GObject,*dfile);
+      ChangeTextOCR(params.do_ocr,params.width,params.height,dfile);
     }
   }
 }
 
+static GP<lt_XMLTags>
+lookup_map(const lt_XMLTags &object, GMap<GUTF8String,GP<lt_XMLTags> > &maps)
+{
+  const XMLAttributes &args=object.get_args();
+  GPosition pos=args.contains("usemap");
+  if (!pos)
+    return 0;
+  const GUTF8String &name=args[pos];
+  GPosition entry=maps.contains(name);
+  if (!entry)
+    G_THROW((ERR_MSG("XMLAnno.map_find") "\t")+name);
+  return maps[entry];
+}
+
 void
 lt_XMLParser::Impl::parse_anno(
-  const int width,
-  const int height,
-  const lt_XMLTags &GObject,
-  GMap<GUTF8String,GP<lt_XMLTags> > &Maps,
-  DjVuFile &dfile )
+  const int width, const int height, const lt_XMLTags &object,
+  GMap<GUTF8String,GP<lt_XMLTags> > &maps, DjVuFile &dfile)
 {
-  GP<lt_XMLTags> map;
-  {
-    GPosition usemappos=GObject.get_args().contains("usemap");
-    if(usemappos)
-    {
-      const GUTF8String mapname(GObject.get_args()[usemappos]);
-      GPosition mappos=Maps.contains(mapname);
-      if(!mappos)
-      {
-        G_THROW((ERR_MSG("XMLAnno.map_find") "\t")+mapname );
-      }else
-      {
-        map=Maps[mappos];
-      }
-    }
-  }
-  if(map)
-  {
+  GP<lt_XMLTags> map=lookup_map(object,maps);
+  if (map)
     ChangeAnno(width,height,dfile,*map);
-  }
 }
 
 #ifdef max
@@ -990,21 +889,27 @@ make_child_layer(
   return retval;
 }
 
-void 
+static GP<lt_XMLTags>
+ocr_text_tags(const GUTF8String &value, const GP<DjVuFile> &file)
+{
+  const GP<ByteStream> bs=OCRcallback(value,DjVuImage::create(file));
+  if (bs && bs->size())
+    return lt_XMLTags::create(bs);
+  return 0;
+}
+
+void
 lt_XMLParser::Impl::ChangeTextOCR(
   const GUTF8String &value,
   const int width,
   const int height,
   const GP<DjVuFile> &dfile)
 {
-  if(value.length() && value.downcase() != "false")
+  if (value.length() && value.downcase() != "false")
   {
-    const GP<ByteStream> bs=OCRcallback(value,DjVuImage::create(dfile));
-    if( bs && bs->size() )
-    {
-      const GP<lt_XMLTags> tags(lt_XMLTags::create(bs));
+    const GP<lt_XMLTags> tags=ocr_text_tags(value,dfile);
+    if (tags)
       ChangeText(width,height,*dfile,*tags);
-    }
   }
 }
 
@@ -1027,19 +932,14 @@ lt_XMLParser::Impl::ChangeMeta(
   }
 }
 
-void 
-lt_XMLParser::Impl::ChangeText(
-  const int width, const int height,
-  DjVuFile &dfile, const lt_XMLTags &tags )
+static void
+replace_hidden_text(DjVuFile &dfile, const lt_XMLTags &tags, int width, int height)
 {
-  dfile.resume_decode(true);
-  
   GP<DjVuText> text = DjVuText::create();
   GP<DjVuTXT> txt = text->txt = DjVuTXT::create();
-  
-  // to store the new text
-  GP<ByteStream> textbs = ByteStream::create(); 
-  
+
+  GP<ByteStream> textbs = ByteStream::create();
+
   GP<DjVuInfo> info=(dfile.info);
   if(info)
   {
@@ -1067,9 +967,18 @@ lt_XMLParser::Impl::ChangeText(
     txt->page_zone.text_length = len;
     textbs->seek(0,SEEK_SET);
     textbs->read(txt->textUTF8.getbuf(len), len);
-  
+
     dfile.change_text(txt,false);
   }
+}
+
+void
+lt_XMLParser::Impl::ChangeText(
+  const int width, const int height,
+  DjVuFile &dfile, const lt_XMLTags &tags )
+{
+  dfile.resume_decode(true);
+  replace_hidden_text(dfile,tags,width,height);
 }
 
 void

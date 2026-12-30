@@ -76,3 +76,15 @@ path.
 Use `reduction.py` with the installed prefix and source root to check
 rotations, tiles and scale factors. Compare full-page pixel and text
 hashes with `compare.sh`.
+
+## lt_XMLParser::Impl
+
+The parser keeps its caches, lock and update order. Local routines
+read OBJECT and PARAM attributes, resolve page IDs, look up maps,
+convert AREA coordinates and construct styled regions. Text and OCR
+conversion have separate entry points. File changes still apply in
+the order of page information, annotations, metadata, text and OCR.
+
+Use `xml-regression.py` with the full prefix and source root. Include
+rectangles, circles, ovals, polygons and default regions at different
+scales when comparing the serialized annotations.
