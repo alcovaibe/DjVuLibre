@@ -394,6 +394,75 @@ JB2Dict::JB2Codec::CodeBit(int &bit, BitContext &ctx)
     bit = gzp->decoder(ctx);
 }
 
+namespace {
+// An uninitialized context can be either an external root or one of the
+// two child slots of a numbered cell. Keep the parent index across resize.
+template<class Cells>
+static inline void
+allocate_number_cell(Cells &cells, int &next, unsigned int *&slot,
+                     unsigned int parent, bool right)
+{
+  const int capacity = cells.gbitcells;
+  if (next >= capacity)
+    {
+      cells.resize(capacity + CELLCHUNK);
+      if (parent)
+        slot = (right ? cells.rightcell : cells.leftcell) + parent;
+    }
+  *slot = next++;
+  cells.bitcells[*slot] = 0;
+  cells.leftcell[*slot] = cells.rightcell[*slot] = 0;
+}
+
+// A JB2 integer starts with its sign, followed by a unary magnitude
+// prefix and a binary search inside the selected range.
+struct NumberSearch
+{
+  enum Phase { sign, prefix, suffix };
+  Phase phase;
+  bool negative;
+  int cutoff, range;
+
+  NumberSearch() : phase(sign), negative(false), cutoff(0), range(0) {}
+
+  void advance(bool decision, int &value, int &low, int &high)
+  {
+    switch (phase)
+      {
+      case sign:
+        negative = !decision;
+        if (negative)
+          {
+            value = -value - 1;
+            const int old_low = low;
+            low = -high - 1;
+            high = -old_low - 1;
+          }
+        phase = prefix;
+        cutoff = 1;
+        break;
+      case prefix:
+        if (decision)
+          cutoff += cutoff + 1;
+        else
+          {
+            phase = suffix;
+            range = (cutoff + 1) / 2;
+            cutoff = range == 1 ? 0 : cutoff - range / 2;
+          }
+        break;
+      case suffix:
+        range /= 2;
+        if (range != 1)
+          cutoff += decision ? range / 2 : -range / 2;
+        else if (!decision)
+          --cutoff;
+        break;
+      }
+  }
+};
+}
+
 void
 JB2Dict::JB2Codec::CodeNum(int &num, int low, int high, NumContext &ctx)
 {
@@ -403,104 +472,29 @@ JB2Dict::JB2Codec::CodeNum(int &num, int low, int high, NumContext &ctx)
   if (encoding)
     if (num < low || num > high)
       G_THROW( ERR_MSG("JB2Image.bad_number") );
-  int v = 0;
-  if (encoding)
-    v = num;
-  bool negative=false;
-  int cutoff;
+  int value = encoding ? num : 0;
+  NumberSearch search;
   NumContext *pctx = &ctx;
-  // Start all phases
-  cutoff = 0;
-  for(int phase=1,range=0xffffffff;range != 1;)
+  NumContext parent = 0;
+  bool right = false;
+  while (search.range != 1)
     {
-      if (! *pctx)
-        {
-          const int max_ncell=cells.gbitcells;
-          if (cur_ncell >= max_ncell)
-            {
-              const int nmax_ncell = max_ncell+CELLCHUNK;
-              NumContext *oleft = cells.leftcell;
-              NumContext *oright = cells.rightcell;
-              cells.resize(nmax_ncell);
-              if (pctx >= oleft && pctx < oleft + max_ncell)
-                pctx = cells.leftcell + (pctx - oleft);
-              else if (pctx >= oright && pctx < oright + max_ncell)
-                pctx = cells.rightcell + (pctx - oright);
-            }
-          *pctx = cur_ncell ++;
-          cells.bitcells[*pctx] = 0;
-          cells.leftcell[*pctx] = cells.rightcell[*pctx] = 0;
-        }
-      // encode
-      int decision;
-      if (encoding)
-        {
-          decision = (v >= cutoff);
-          if (low < cutoff && high >= cutoff)
-            CodeBit(decision, cells.bitcells[*pctx]);
-        }
-      else
-        {
-          if (low >= cutoff)
-            decision = 1;
-          else if (high < cutoff)
-            decision = 0;
-          else
-            CodeBit(decision, cells.bitcells[*pctx]);
-        }
-      // context for new bit
-      pctx = decision?(&cells.rightcell[*pctx]):(&cells.leftcell[*pctx]);
-      // phase dependent part
-      switch (phase) 
-        {
-	case 1:
-          negative = !decision;
-          if (negative) 
-            {
-              if (encoding)
-                v = - v - 1;
-              const int temp = - low - 1; 
-              low = - high - 1; 
-              high = temp;
-	    }
-          phase = 2; cutoff =  1;
-          break;
-          
-	case 2:
-          if (!decision) 
-            {
-              phase = 3;
-              range = (cutoff + 1) / 2;
-              if (range == 1)
-                cutoff = 0;
-              else
-                cutoff -= range / 2;
-	    }
-          else 
-            { 
-              cutoff += cutoff + 1; 
-            }
-          break;
-
-	case 3:
-          range /= 2;
-          if (range != 1) 
-            {
-              if (!decision)
-                cutoff -= range / 2;
-              else               
-                cutoff += range / 2;
-	    }
-          else if (!decision) 
-            {
-                cutoff --;
-	    }
-          break;
-	}
+      if (!*pctx)
+        allocate_number_cell(cells, cur_ncell, pctx, parent, right);
+      // A forced choice still traverses the context tree, but consumes
+      // no bit from the stream.
+      int decision = value >= search.cutoff;
+      if (low < search.cutoff && high >= search.cutoff)
+        CodeBit(decision, cells.bitcells[*pctx]);
+      else if (!encoding)
+        decision = low >= search.cutoff;
+      parent = *pctx;
+      right = decision;
+      pctx = right ? &cells.rightcell[parent] : &cells.leftcell[parent];
+      search.advance(decision, value, low, high);
     }
-  // Terminate
-  if (! encoding)
-    num = (negative)?(- cutoff - 1):cutoff;
+  if (!encoding)
+    num = search.negative ? -search.cutoff - 1 : search.cutoff;
 }
 
 

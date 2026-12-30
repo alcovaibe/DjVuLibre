@@ -427,130 +427,140 @@ _BSort::pivot3d(unsigned char *rr, int lo, int hi)
 }
 
 
-// _BSort::quicksort3d -- Three way quicksort algorithm 
-//    Sort suffixes based on strings until reaching
-//    depth rank at pos+depth
-//    The algorithm breaks into ranksort when size is 
-//    smaller than PRESORT_THRESH
-
-void 
-_BSort::quicksort3d(int lo, int hi, int depth)
+namespace {
+struct SuffixRange
 {
-  /* Initialize stack */
-  int slo[QUICKSORT_STACK];
-  int shi[QUICKSORT_STACK];
-  int sd[QUICKSORT_STACK];
-  int sp = 1;
-  slo[0] = lo;
-  shi[0] = hi;
-  sd[0] = depth;
-  // Recursion elimination loop
-  while (--sp>=0)
+  int lo, hi, depth;
+};
+
+struct PresortStack
+{
+  SuffixRange ranges[QUICKSORT_STACK];
+  int count;
+
+  void schedule(int lo, int hi, int depth, unsigned int *posn, int *rank)
+  {
+    if (lo < hi)
+      ranges[count++] = SuffixRange{lo, hi, depth};
+    else if (lo == hi)
+      rank[posn[hi]] = hi;
+  }
+};
+
+// During partitioning equal bytes accumulate at both ends. Return the
+// inclusive middle range after moving those two groups back together.
+static SuffixRange
+partition_suffixes(const SuffixRange &range, unsigned int *posn,
+                   const unsigned char *bytes, unsigned char pivot)
+{
+  const int lo = range.lo, hi = range.hi;
+  int left = lo, right = hi;
+  while (left < right && bytes[posn[left]] == pivot)
+    ++left;
+  while (left < right && bytes[posn[right]] == pivot)
+    --right;
+  int l = left, h = right;
+  for (;;)
     {
-      lo = slo[sp];
-      hi = shi[sp];
-      depth = sd[sp];
-      // Test for insertion sort
-      if (depth >= PRESORT_DEPTH)
+      while (l <= h)
         {
-          for (int i=lo; i<=hi; i++)
-            rank[posn[i]] = hi;
+          const int c = bytes[posn[l]] - pivot;
+          if (c > 0)
+            break;
+          if (!c)
+            vswap(l, left++, 1, posn);
+          ++l;
         }
-      else if (hi-lo<PRESORT_THRESH)
+      while (l <= h)
         {
-          int i,j;
-          for (i=lo+1; i<=hi; i++)
-            {
-              int tmp = posn[i];
-              for(j=i-1; j>=lo && GTD(posn[j], tmp, depth); j--)
-                posn[j+1] = posn[j];
-              posn[j+1] = tmp;
-            }
-          for(i=hi;i>=lo;i=j)
-            {
-              int tmp = posn[i];
-              rank[tmp] = i;
-              for (j=i-1; j>=lo && !GTD(tmp,posn[j],depth); j--)
-                rank[posn[j]] = i;
-            }
+          const int c = bytes[posn[h]] - pivot;
+          if (c < 0)
+            break;
+          if (!c)
+            vswap(h, right--, 1, posn);
+          --h;
         }
-        else
-        {
-          int tmp;
-          unsigned char *dd=data+depth;
-          unsigned char med = pivot3d(dd,lo,hi);
-          // -- positions are organized as follows:
-          //   [lo..l1[ [l1..l[ ]h..h1] ]h1..hi]
-          //      =        <       >        =
-          int l1 = lo;
-          int h1 = hi;
-          while (dd[posn[l1]]==med && l1<h1) { l1++; }
-          while (dd[posn[h1]]==med && l1<h1) { h1--; }
-          int l = l1;
-          int h = h1;
-          // -- partition set
-          for (;;)
-            {
-              while (l<=h)
-                {
-                  int c = (int)dd[posn[l]] - (int)med;
-                  if (c > 0) break;
-                  if (c == 0) { tmp=posn[l]; posn[l]=posn[l1]; posn[l1++]=tmp; }
-                  l++;
-                }
-              while (l<=h)
-                {
-                  int c = (int)dd[posn[h]] - (int)med;
-                  if (c < 0) break;
-                  if (c == 0) { tmp=posn[h]; posn[h]=posn[h1]; posn[h1--]=tmp; }
-                  h--;
-                }
-              if (l>h) break;
-              tmp=posn[l]; posn[l]=posn[h]; posn[h]=tmp;
-            }
-          // -- reorganize as follows
-          //   [lo..l1[ [l1..h1] ]h1..hi]
-          //      <        =        > 
-          tmp = mini(l1-lo, l-l1);
-          vswap(lo, l-tmp, tmp, posn);
-          l1 = lo + (l-l1);
-          tmp = mini(hi-h1, h1-h);
-          vswap(hi-tmp+1, h+1, tmp, posn);
-          h1 = hi - (h1-h);
-          // -- process segments
-          ASSERT(sp+3<QUICKSORT_STACK);
-          // ----- middle segment (=?) [l1, h1]
-          l = l1; h = h1;
-          if (med==0) // special case for marker [slow]
-            for (int i=l; i<=h; i++)
-              if ((int)posn[i]+depth == size-1)
-                { 
-                  tmp=posn[i]; posn[i]=posn[l]; posn[l]=tmp; 
-                  rank[tmp]=l++; break; 
-                }
-          if (l<h)
-            { slo[sp] = l; shi[sp] = h; sd[sp++] = depth+1; }
-          else if (l==h)
-            { rank[posn[h]] = h; }
-          // ----- lower segment (<) [lo, l1[
-          l = lo;
-          h = l1-1;
-          if (l<h)
-            { slo[sp] = l; shi[sp] = h; sd[sp++] = depth; }
-          else if (l==h)
-            { rank[posn[h]] = h; }
-          // ----- upper segment (>) ]h1, hi]
-          l = h1+1;
-          h = hi;
-          if (l<h)
-            { slo[sp] = l; shi[sp] = h; sd[sp++] = depth; }
-          else if (l==h)
-            { rank[posn[h]] = h; }
-        }
+      if (l > h)
+        break;
+      vswap(l, h, 1, posn);
     }
+  const int nleft = mini(left - lo, l - left);
+  const int nright = mini(hi - right, right - h);
+  vswap(lo, l - nleft, nleft, posn);
+  vswap(hi - nright + 1, h + 1, nright, posn);
+  return SuffixRange{lo + (l - left), hi - (right - h), range.depth + 1};
 }
 
+template<class Greater>
+static void
+insertion_presort(int lo, int hi, unsigned int *posn, int *rank, Greater greater)
+{
+  for (int i = lo + 1; i <= hi; ++i)
+    {
+      const int suffix = posn[i];
+      int j = i;
+      while (j > lo && greater(posn[j-1], suffix))
+        {
+          posn[j] = posn[j-1];
+          --j;
+        }
+      posn[j] = suffix;
+    }
+  // Suffixes equal to the current depth share the last rank of the run.
+  for (int i = hi; i >= lo; )
+    {
+      const int suffix = posn[i];
+      const int last = i;
+      rank[suffix] = i--;
+      while (i >= lo && !greater(suffix, posn[i]))
+        rank[posn[i--]] = last;
+    }
+}
+}
 
+// Three-way suffix presort. Only the equal partition advances one byte.
+void
+_BSort::quicksort3d(int lo, int hi, int depth)
+{
+  PresortStack stack;
+  stack.ranges[0] = SuffixRange{lo, hi, depth};
+  stack.count = 1;
+  while (stack.count)
+    {
+      const SuffixRange part = stack.ranges[--stack.count];
+      if (part.depth >= PRESORT_DEPTH)
+        {
+          for (int i = part.lo; i <= part.hi; ++i)
+            rank[posn[i]] = part.hi;
+          continue;
+        }
+      if (part.hi - part.lo < PRESORT_THRESH)
+        {
+          insertion_presort(part.lo, part.hi, posn, rank,
+                            [this, &part](int a, int b) { return GTD(a, b, part.depth); });
+          continue;
+        }
+
+      unsigned char *bytes = data + part.depth;
+      const unsigned char pivot = pivot3d(bytes, part.lo, part.hi);
+      const SuffixRange equal = partition_suffixes(part, posn, bytes, pivot);
+      // The end marker precedes any other zero byte in the middle range.
+      int start = equal.lo;
+      if (!pivot)
+        for (int i = start; i <= equal.hi; ++i)
+          if ((int)posn[i] + part.depth == size - 1)
+            {
+              vswap(i, start, 1, posn);
+              rank[posn[start]] = start;
+              ++start;
+              break;
+            }
+      ASSERT(stack.count + 3 < QUICKSORT_STACK);
+      stack.schedule(start, equal.hi, equal.depth, posn, rank);
+      stack.schedule(part.lo, equal.lo - 1, part.depth, posn, rank);
+      stack.schedule(equal.hi + 1, part.hi, part.depth, posn, rank);
+    }
+}
 
 
 // _BSort::radixsort8 -- 8 bit radix sort

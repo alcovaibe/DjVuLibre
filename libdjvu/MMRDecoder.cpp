@@ -581,200 +581,196 @@ vertical_offset(int mode)
     }
 }
 
+namespace {
+// T.6 names a0 (current position) and b1 (next reference transition).
+// A pass extends the pending run without changing its color.
+struct MMRScanline
+{
+  using Source = MMRDecoder::VLSource;
+  using Table = MMRDecoder::VLTable;
+  unsigned short *out;
+  const unsigned short *ref;
+  bool black;
+  int a0, pending, b1;
+
+  MMRScanline(unsigned short *line, const unsigned short *previous)
+    : out(line), ref(previous+1), black(false), a0(0), pending(0), b1(*previous) {}
+
+  void emit()
+  {
+    *out++ = pending;
+    pending = 0;
+    black = !black;
+  }
+
+  void horizontal(Source *src, Table &table)
+  {
+    int length;
+    do
+      {
+        length = table.decode(src);
+        a0 += length;
+        pending += length;
+      }
+    while (length >= 64);
+    emit();
+  }
+
+  void vertical(int offset)
+  {
+    const int next = b1 + offset;
+    if (offset < 0)
+      b1 -= *--ref;
+    else
+      b1 += *ref++;
+    pending += next - a0;
+    a0 = next;
+    emit();
+  }
+
+#ifndef MMRDECODER_REFUSES_UNCOMPRESSED
+  void uncompressed(Source *src, int width, unsigned short *limit)
+  {
+    src->shift(10);
+    unsigned int m;
+    while ((m = (src->peek() & 0xfc000000)))
+      {
+        if (m == 0x04000000) // 000001 encodes five white pixels
+          {
+            src->shift(6);
+            if (black)
+              emit();
+            pending += 5;
+            a0 += 5;
+          }
+        else
+          {
+            src->shift(1);
+            if (black == !(m & 0x80000000))
+              emit();
+            ++pending;
+            ++a0;
+          }
+        if (a0 > width || out > limit)
+          G_THROW(invalid_mmr_data);
+      }
+    // Termination code and color of the next run.
+    m = src->peek() & 0xff000000;
+    src->shift(8);
+    if ((m & 0xfe000000) != 0x02000000)
+      G_THROW(invalid_mmr_data);
+    if (pending)
+      emit();
+    if (black == !(m & 0x01000000))
+      emit();
+  }
+#endif
+
+  bool extension(Source *src, int width, unsigned short *limit)
+  {
+    src->preload();
+    const unsigned int m = src->peek();
+    if ((m & 0xffffff00) == 0x00100100) // EOFB
+      return false;
+    if ((m & 0xffc00000) != 0x03c00000)
+      G_THROW(invalid_mmr_data);
+#ifdef MMRDECODER_REFUSES_UNCOMPRESSED
+    G_THROW( ERR_MSG("MMRDecoder.cant_process") );
+#else
+    uncompressed(src, width, limit);
+    return true;
+#endif
+  }
+
+  bool decode(int mode, Source *src, Table &white, Table &black_table,
+              int width, unsigned short *limit)
+  {
+    switch (mode)
+      {
+      case P:
+        b1 += *ref++;
+        pending += b1 - a0;
+        a0 = b1;
+        b1 += *ref++;
+        break;
+      case H:
+        horizontal(src, black ? black_table : white);
+        horizontal(src, black ? black_table : white);
+        break;
+      case V0:
+      case VR3:
+      case VR2:
+      case VR1:
+      case VL3:
+      case VL2:
+      case VL1:
+        vertical(vertical_offset(mode));
+        break;
+      default:
+        return extension(src, width, limit);
+      }
+    return true;
+  }
+
+  void finish(Source *src, Table &modes, unsigned short *line, int width)
+  {
+    // A final pass must be followed by V0.
+    if (pending > 0)
+      {
+        if (modes.decode(src) != V0)
+          G_THROW(invalid_mmr_data);
+        emit();
+      }
+    // Preserve the historical tolerance for overlong Kofax lines.
+    if (a0 > width)
+      {
+        while (a0 > width && out > line)
+          a0 -= *--out;
+        if (a0 < width)
+          *out++ = width-a0;
+      }
+    out[0] = out[1] = 0;
+  }
+};
+}
+
 const unsigned short *
 MMRDecoder::scanruns(const unsigned short **endptr)
 {
-  // Check if all lines have been returned
   if (lineno >= height)
     return 0;
-  // Check end of stripe
-  if ( striplineno == rowsperstrip )
+  if (striplineno == rowsperstrip)
     {
-      striplineno=0;
+      striplineno = 0;
       lineruns[0] = prevruns[0] = width;
       src->nextstripe();
     }
-  // Swap run buffers
-  unsigned short *pr = lineruns;
-  unsigned short *xr = prevruns;
-  prevruns = pr;
-  lineruns = xr;
-  // Loop until scanline is complete
-  bool a0color = false;
-  int a0,rle,b1;
-  for(a0=0,rle=0,b1=*pr++;a0 < width;)
+  unsigned short *previous = lineruns;
+  lineruns = prevruns;
+  prevruns = previous;
+  MMRScanline line(lineruns, prevruns);
+  unsigned short *limit = lineruns + width + 2;
+  while (line.a0 < width)
     {
-      // Check for buffer overflow
-      if (xr > lineruns+width+2 || pr > prevruns+width+2 || pr < prevruns || a0 < 0)
-	G_THROW(invalid_mmr_data);
-      // Process MMR codes
-      const int c=mrtable->decode(src);
-      switch ( c )
-      {
-          /* Pass Mode */
-        case P: 
-          { 
-            b1 += *pr++;
-            rle += b1 - a0;
-            a0 = b1;
-            b1 += *pr++;
-            break;
-          }
-          /* Horizontal Mode */
-        case H: 
-          { 
-            // First run
-            VLTable &table1 = *(a0color ? btable : wtable);
-            int inc;
-            do { inc=table1.decode(src); a0+=inc; rle+=inc; } while (inc>=64);
-            *xr = rle; xr++; rle = 0;
-            // Second run
-            VLTable &table2 = *(!a0color ? btable : wtable);
-            do { inc=table2.decode(src); a0+=inc; rle+=inc; } while (inc>=64);
-            *xr = rle; xr++; rle = 0;
-            break;
-          }
-          /* Vertical Modes */
-        case V0:
-        case VR3:
-        case VR2:
-        case VR1:
-        case VL3:
-        case VL2:
-        case VL1:
+      if (line.out > limit || line.ref > prevruns+width+2 ||
+          line.ref < prevruns || line.a0 < 0)
+        G_THROW(invalid_mmr_data);
+      if (!line.decode(mrtable->decode(src), src, *wtable, *btable, width, limit))
         {
-          const int offset = vertical_offset(c);
-          const int inc = b1 + offset;
-          if (offset < 0)
-            b1 -= *--pr;
-          else
-            b1 += *pr++;
-          *xr = inc+rle-a0;
-          xr++;
-          a0 = inc;
-          rle = 0;
-          a0color = !a0color;
-          break;
+          lineno = height;
+          return 0;
         }
-          /* Uncommon modes */
-        default: 
-          {
-            src->preload();
-            unsigned int m = src->peek();
-            // -- Could be EOFB ``000000000001000000000001''
-            //    TIFF6 says that all remaining lines are white
-            if ((m & 0xffffff00) == 0x00100100)
-              {
-                lineno = height;
-                return 0;
-              }
-            // -- Could be UNCOMPRESSED ``0000001111''
-            //    TIFF6 says people should not do this.
-            //    RFC1314 says people should do this.
-            else if ((m & 0xffc00000) == 0x03c00000)
-              {
-#ifdef MMRDECODER_REFUSES_UNCOMPRESSED
-                G_THROW( ERR_MSG("MMRDecoder.cant_process") );
-#else
-                // ---THE-FOLLOWING-CODE-IS-POORLY-TESTED---
-                src->shift(10);
-                while ((m = (src->peek() & 0xfc000000)))
-                  {
-                    if (m == 0x04000000)       // 000001
-                      {
-                        src->shift(6);
-                        if (a0color)
-                        {
-                          *xr = rle;
-                          xr++;
-                          rle = 0;
-                          a0color = !a0color;
-                        }
-                        rle += 5;
-                        a0 += 5;
-                      }
-                    else                       // 000010 to 111111 
-                      { 
-                        src->shift(1);
-                        if (a0color == !(m & 0x80000000))
-                        {
-                          *xr = rle;
-                          xr++;
-                          rle = 0;
-                          a0color = !a0color;
-                        }
-                        rle++;
-                        a0++;
-                      }
-                    if (a0 > width || xr > lineruns+width+2)
-                      G_THROW(invalid_mmr_data);
-                  }
-                // Analyze uncompressed termination code.
-                m = src->peek() & 0xff000000;  
-                src->shift(8);
-                if ( (m & 0xfe000000) != 0x02000000 )
-                  G_THROW(invalid_mmr_data);
-                if (rle)
-                {
-                  *xr = rle;
-                  xr++;
-                  rle = 0;
-                  a0color = !a0color;
-                }                  
-                if (a0color == !(m & 0x01000000))
-                {
-                  *xr = rle;
-                  xr++;
-                  rle = 0;
-                  a0color = !a0color;
-                }
-                // Cross fingers and proceed ...
-                break;
-#endif
-              }
-            // -- Unknown MMR code.
-            G_THROW(invalid_mmr_data);
-          }
-      }
-      // Next reference run
-      for(;b1<=a0 && b1<width;pr+=2)
-      {
-        b1 += pr[0]+pr[1];
-      }
+      while (line.b1 <= line.a0 && line.b1 < width)
+        {
+          line.b1 += line.ref[0] + line.ref[1];
+          line.ref += 2;
+        }
     }
-  // Final P must be followed by V0 (they say!)
-  if (rle > 0)
-  {
-    if (mrtable->decode(src) != V0)
-    {
-      G_THROW(invalid_mmr_data);
-    }
-  }
-  if (rle > 0)
-  {
-    *xr = rle;
-    xr++;
-  }
-  // At this point we should have A0 equal to WIDTH
-  // But there are buggy files around (Kofax!)
-  // and we are not the CCITT police.
-  if (a0 > width) 
-    {
-      while (a0 > width && xr > lineruns)
-        a0 -= *--xr;
-      if (a0 < width)
-      {
-        *xr = width-a0;
-        xr++;
-      }
-    }
-  /* Increment and return */
-  if (endptr) 
-    *endptr = xr;
-  xr[0] = 0;
-  xr[1] = 0;
-  lineno ++;
-  striplineno ++;
+  line.finish(src, *mrtable, lineruns, width);
+  if (endptr)
+    *endptr = line.out;
+  ++lineno;
+  ++striplineno;
   return lineruns;
 }
 
