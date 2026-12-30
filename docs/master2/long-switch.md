@@ -1,0 +1,33 @@
+# CodeQL review of long switch cases on master2
+
+30 December 2026 · [Build guide](README.md) · [Five quality queries](../../tests/master2/quality.qls)
+
+The full Linux build of [46a91b3](https://github.com/alcovaibe/DjVuLibre/commit/46a91b3e5d3cf64fc13afba5ad8c448d504fa407)
+produced 11 results for `cpp/long-switch`. The query reports a switch
+if at least one branch spans more than 30 lines. The report lists 14
+long branches in those 11 switches. Each change below covers a single
+reported switch. Line numbers refer to that starting revision.
+
+The aim is to keep each dispatch readable while retaining format choices,
+byte order, error handling and exported interfaces. All helpers are private
+to their translation units. Public headers and the query suite stay unchanged.
+
+Run checks from the source root. Set `BUILD` to an absolute configured build
+directory and `PREFIX` to its installation. For comparisons, `BASE` points
+to an unmodified source snapshot of 46a91b3. The tests use temporary inputs
+and outputs and require no hosted jobs.
+
+## Isolate XML encoding detection for a leading zero pair
+
+[UnicodeByteStream.cpp, line 248](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/libdjvu/UnicodeByteStream.cpp#L248)
+had a 34-line branch for a two-byte zero prefix. `init_zero_prefix` now
+distinguishes UCS-4 byte orders and the UTF-8 fallback. It consumes a
+byte order mark but keeps a literal opening angle bracket. The test
+reads Cyrillic XML from a nonzero offset in big-endian and 2143 order,
+with and without a byte order mark, then restarts the decoder.
+
+```sh
+c++ -std=c++11 -DHAVE_CONFIG_H -I"$BUILD" -Ilibdjvu tests/master2/switch-unicode.cpp \
+  -L"$PREFIX/lib" -ldjvulibre -pthread -o "$BUILD/switch-unicode"
+LD_LIBRARY_PATH="$PREFIX/lib:${LD_LIBRARY_PATH:-}" "$BUILD/switch-unicode"
+```

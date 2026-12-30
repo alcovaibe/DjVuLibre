@@ -237,6 +237,32 @@ XMLByteStream::create(GP<ByteStream> ibs)
   return retval;
 }
 
+// Two leading zero bytes can introduce either the first XML character
+// or a UCS-4 byte order mark. Only a mark moves the restart position.
+static void
+init_zero_prefix(const unsigned char (&buf)[4], GUTF8String &buffer, long &startpos)
+{
+  const unsigned int tail=(buf[2]<<8)+buf[3];
+  switch(tail)
+  {
+    case 0x003C:
+      buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4BE);
+      break;
+    case 0x3C00:
+      buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4_2143);
+      break;
+    case 0xFEFF:
+    case 0xFFFE:
+      buffer=GUTF8String::create(0,0,
+        tail==0xFEFF ? GStringRep::XUCS4BE : GStringRep::XUCS4_2143);
+      startpos+=sizeof(buf);
+      break;
+    default:
+      buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
+      break;
+  }
+}
+
 void
 XMLByteStream::init(void)
 {
@@ -248,40 +274,8 @@ XMLByteStream::init(void)
   switch(i)
   {
     case 0x0000:
-    {
-      const unsigned int j=(buf[2]<<8)+buf[3];
-      switch(j)
-      {
-        case 0x003C:
-        {
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4BE);
-          break;
-        }
-        case 0x3C00:
-        {
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4_2143);
-          break;
-        }
-        case 0xFEFF:
-        {
-          buffer=GUTF8String::create(0,0,GStringRep::XUCS4BE);
-          startpos+=sizeof(buf);
-          break;
-        }
-        case 0xFFFE:
-        {
-          buffer=GUTF8String::create(0,0,GStringRep::XUCS4_2143);
-          startpos+=sizeof(buf);
-          break;
-        }
-        default:
-        {
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-          break;
-        }
-      }
+      init_zero_prefix(buf,buffer,startpos);
       break;
-    }
     case 0x003C:
     {
       const unsigned int j=(buf[2]<<8)+buf[3];

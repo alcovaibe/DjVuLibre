@@ -140,6 +140,8 @@ sandbox. Its limits apply independently of the [library checks](p0.md).
 
 ## Local static analysis
 
+See the [long switch review](long-switch.md) for the follow-up to the 11 CodeQL recommendations and the regression checks.
+
 Run the [analysis driver](../../tests/master2/analyze.py) from a trusted Linux
 checkout of `master2`. It copies tracked working files, including edits and
 staged additions, into a new private directory outside the checkout. It
