@@ -69,6 +69,7 @@
 // - Author: Leon Bottou, 04/1997
 
 #include "DjVuGlobal.h"
+#include "DjVuOverride.h"
 #include "ByteStream.h"
 #include "GOS.h"
 #include "GURL.h"
@@ -153,12 +154,12 @@ public:
   GUTF8String init(const char mode[]);
 
   // Virtual functions
-  ~Stdio();
-  virtual size_t read(void *buffer, size_t size);
-  virtual size_t write(const void *buffer, size_t size);
-  virtual void flush(void);
-  virtual int seek(long offset, int whence = SEEK_SET, bool nothrow=false);
-  virtual long tell(void) const;
+  ~Stdio() DJVU_OVERRIDE;
+  size_t read(void *buffer, size_t size) DJVU_OVERRIDE;
+  size_t write(const void *buffer, size_t size) DJVU_OVERRIDE;
+  void flush(void) DJVU_OVERRIDE;
+  int seek(long offset, int whence = SEEK_SET, bool nothrow=false) DJVU_OVERRIDE;
+  long tell(void) const DJVU_OVERRIDE;
 private:
   // Cancel C++ default stuff
   Stdio(const Stdio &);
@@ -200,18 +201,18 @@ public:
       memory area pointed to by #buffer#. */
   GUTF8String init(const void * const buffer, const size_t size);
   // Virtual functions
-  ~Memory();
-  virtual size_t read(void *buffer, size_t size);
-  virtual size_t write(const void *buffer, size_t size);
-  virtual int    seek(long offset, int whence=SEEK_SET, bool nothrow=false);
-  virtual long   tell(void) const;
+  ~Memory() DJVU_OVERRIDE;
+  size_t read(void *buffer, size_t size) DJVU_OVERRIDE;
+  size_t write(const void *buffer, size_t size) DJVU_OVERRIDE;
+  int    seek(long offset, int whence=SEEK_SET, bool nothrow=false) DJVU_OVERRIDE;
+  long   tell(void) const DJVU_OVERRIDE;
   /** Erases everything in the Memory.
       The current location is reset to zero. */
   void empty();
   /** Returns the total number of bytes contained in the buffer.  Valid
       offsets for function #seek# range from 0 to the value returned by this
       function. */
-  virtual long size(void) const;
+  long size(void) const DJVU_OVERRIDE;
   /** Returns a reference to the byte at offset #n#. This reference can be
       used to read (as in #mbs[n]#) or modify (as in #mbs[n]=c#) the contents
       of the buffer. */
@@ -228,7 +229,7 @@ protected:
   /** Reads data from a random position. This function reads at most #sz#
       bytes at position #pos# into #buffer# and returns the actual number of
       bytes read.  The current position is unchanged. */
-  virtual size_t readat(void *buffer, size_t sz, long pos);
+  size_t readat(void *buffer, size_t sz, long pos) DJVU_OVERRIDE;
   /** Number of bytes in internal buffer. */
   long bsize;
   /** Number of 4096 bytes blocks. */
@@ -274,15 +275,15 @@ public:
   /** Creates a Static object for allocating the memory area of
       length #sz# starting at address #buffer#. */
   Static(const void * const buffer, const size_t sz);
-  ~Static();
+  ~Static() DJVU_OVERRIDE;
   // Virtual functions
-  virtual size_t read(void *buffer, size_t sz);
-  virtual int    seek(long offset, int whence = SEEK_SET, bool nothrow=false);
-  virtual long tell(void) const;
+  size_t read(void *buffer, size_t sz) DJVU_OVERRIDE;
+  int    seek(long offset, int whence = SEEK_SET, bool nothrow=false) DJVU_OVERRIDE;
+  long tell(void) const DJVU_OVERRIDE;
   /** Returns the total number of bytes contained in the buffer, file, etc.
       Valid offsets for function #seek# range from 0 to the value returned
       by this function. */
-  virtual long size(void) const;
+  long size(void) const DJVU_OVERRIDE;
 protected:
   const char *data;
   long bsize;
@@ -307,7 +308,7 @@ class MemoryMapByteStream : public ByteStream::Static
 {
 public:
   MemoryMapByteStream(void);
-  virtual ~MemoryMapByteStream();  
+  ~MemoryMapByteStream() DJVU_OVERRIDE;
 private:
   GUTF8String init(const int fd, const bool closeme);
   GUTF8String init(FILE *const f,const bool closeme);

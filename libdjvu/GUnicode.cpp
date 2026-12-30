@@ -61,6 +61,7 @@
 #endif
 
 #include "GString.h"
+#include "DjVuOverride.h"
 
 #include <stddef.h>
 
@@ -167,7 +168,7 @@ public:
 public:
   Unicode(void);
   /// virtual destructor.
-  virtual ~Unicode();
+  ~Unicode() DJVU_OVERRIDE;
 
   static GP<GStringRep> create(const unsigned int sz);
   static GP<GStringRep> create(void const * const buf, unsigned int bufsize,
@@ -180,12 +181,12 @@ public:
     const unsigned int size, const GP<Unicode> &remainder );
 
 protected:
-  virtual void set_remainder( void const * const buf, const unsigned int size,
-    const EncodeType encodetype );
-  virtual void set_remainder( void const * const buf, const unsigned int size,
-    const GP<GStringRep> &encoding );
-  virtual void set_remainder( const GP<Unicode> &remainder );
-  virtual GP<Unicode> get_remainder(void) const;
+  void set_remainder( void const * const buf, const unsigned int size,
+    const EncodeType encodetype ) DJVU_OVERRIDE;
+  void set_remainder( void const * const buf, const unsigned int size,
+    const GP<GStringRep> &encoding ) DJVU_OVERRIDE;
+  void set_remainder( const GP<Unicode> &remainder ) DJVU_OVERRIDE;
+  GP<Unicode> get_remainder(void) const DJVU_OVERRIDE;
 };
 // static uint32_t UTF8toUCS4(unsigned char const *&,void const * const);
 static uint32_t xUTF16toUCS4(uint16_t const *&s,void const * const);

@@ -62,6 +62,7 @@
 
 
 #include "IW44Image.h"
+#include "DjVuOverride.h"
 #include "GOS.h"
 #include "GString.h"
 #include "DjVuDocEditor.h"
@@ -139,9 +140,9 @@ private:
 public:
   static GP<ParsingByteStream> create(const GP<ByteStream> &gbs) 
   { return new ParsingByteStream(gbs); }
-  size_t read(void *buffer, size_t size);
-  size_t write(const void *buffer, size_t size);
-  long int tell() const;
+  size_t read(void *buffer, size_t size) DJVU_OVERRIDE;
+  size_t write(const void *buffer, size_t size) DJVU_OVERRIDE;
+  long int tell() const DJVU_OVERRIDE;
   int eof();
   int unget(int c);
   inline int get();

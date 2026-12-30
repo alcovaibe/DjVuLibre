@@ -67,6 +67,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "BSByteStream.h"
+#include "DjVuOverride.h"
 #undef BSORT_TIMER
 #ifdef BSORT_TIMER
 #include "GOS.h"
@@ -86,11 +87,11 @@ public:
   /** Creates a Static object for allocating the memory area of
       length #sz# starting at address #buffer#. */
   Decode(GP<ByteStream> bs);
-  ~Decode();
+  ~Decode() DJVU_OVERRIDE;
   void init(void);
   // Virtual functions
-  virtual size_t read(void *buffer, size_t sz);
-  virtual void flush(void);
+  size_t read(void *buffer, size_t sz) DJVU_OVERRIDE;
+  void flush(void) DJVU_OVERRIDE;
 protected:
   unsigned int decode(void);
 private:

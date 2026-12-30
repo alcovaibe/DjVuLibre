@@ -64,6 +64,7 @@
 // This is purely Lizardtech stuff.
 
 #include "XMLParser.h"
+#include "DjVuOverride.h"
 #include "XMLTags.h"
 #include "ByteStream.h"
 #include "GOS.h"
@@ -123,15 +124,15 @@ class lt_XMLParser::Impl : public lt_XMLParser
 {
 public:
   Impl(void);
-  virtual ~Impl();
+  ~Impl() DJVU_OVERRIDE;
   /// Parse the specified bytestream.
-  virtual void parse(const GP<ByteStream> &bs, GURL *pdjvufile);
+  void parse(const GP<ByteStream> &bs, GURL *pdjvufile) DJVU_OVERRIDE;
   /// Parse the specified tags - this one does all the work
-  virtual void parse(const lt_XMLTags &tags, GURL *pdjvufile);
+  void parse(const lt_XMLTags &tags, GURL *pdjvufile) DJVU_OVERRIDE;
   /// write to disk.
-  virtual void save(void);
+  void save(void) DJVU_OVERRIDE;
   /// erase.
-  virtual void empty(void);
+  void empty(void) DJVU_OVERRIDE;
 private:
   XMLImportSession session;
 };

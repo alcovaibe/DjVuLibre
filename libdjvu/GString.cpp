@@ -70,6 +70,7 @@
 #endif
 
 #include "GString.h"
+#include "DjVuOverride.h"
 #include "GThreads.h"
 #include "debug.h"
 
@@ -284,34 +285,34 @@ public:
   // default constructor
   Native(void);
   // virtual destructor
-  virtual ~Native();
+  ~Native() DJVU_OVERRIDE;
 
     // Other virtual methods.
       // Create an empty string.
-  virtual GP<GStringRep> blank(const unsigned int sz = 0) const;
+  GP<GStringRep> blank(const unsigned int sz = 0) const DJVU_OVERRIDE;
       // Append a string.
-  virtual GP<GStringRep> append(const GP<GStringRep> &s2) const;
+  GP<GStringRep> append(const GP<GStringRep> &s2) const DJVU_OVERRIDE;
       // Test if Native.
-  virtual bool isNative(void) const;
+  bool isNative(void) const DJVU_OVERRIDE;
       // Convert to Native.
-  virtual GP<GStringRep> toNative(
-    const EscapeMode escape=UNKNOWN_ESCAPED) const;
+  GP<GStringRep> toNative(
+    const EscapeMode escape=UNKNOWN_ESCAPED) const DJVU_OVERRIDE;
       // Convert to UTF8.
-  virtual GP<GStringRep> toUTF8(const bool nothrow=false) const;
+  GP<GStringRep> toUTF8(const bool nothrow=false) const DJVU_OVERRIDE;
       // Convert to UTF8.
-  virtual GP<GStringRep> toThis(
-     const GP<GStringRep> &rep,const GP<GStringRep> &) const;
+  GP<GStringRep> toThis(
+     const GP<GStringRep> &rep,const GP<GStringRep> &) const DJVU_OVERRIDE;
       // Compare with #s2#.
-  virtual int cmp(const GP<GStringRep> &s2, const int len=(-1)) const;
+  int cmp(const GP<GStringRep> &s2, const int len=(-1)) const DJVU_OVERRIDE;
 
   // Convert strings to numbers.
-  virtual int toInt(void) const;
-  virtual long toLong(
-    const int pos, int &endpos, const int base=10) const;
-  virtual unsigned long toULong(
-    const int pos, int &endpos, const int base=10) const;
-  virtual double toDouble(
-    const int pos, int &endpos) const;
+  int toInt(void) const DJVU_OVERRIDE;
+  long toLong(
+    const int pos, int &endpos, const int base=10) const DJVU_OVERRIDE;
+  unsigned long toULong(
+    const int pos, int &endpos, const int base=10) const DJVU_OVERRIDE;
+  double toDouble(
+    const int pos, int &endpos) const DJVU_OVERRIDE;
 
     // Create an empty string
   static GP<GStringRep> create(const unsigned int sz = 0);
@@ -340,18 +341,18 @@ public:
   static GP<GStringRep> create_format(const char fmt[],...);
   static GP<GStringRep> create(const char fmt[],va_list &args);
 
-  virtual unsigned char *UCS4toString(
-    const uint32_t w,unsigned char *ptr, mbstate_t *ps=0) const;
+  unsigned char *UCS4toString(
+    const uint32_t w,unsigned char *ptr, mbstate_t *ps=0) const DJVU_OVERRIDE;
 
   // Tests if a string is legally encoded in the current character set.
-  virtual bool is_valid(void) const;
+  bool is_valid(void) const DJVU_OVERRIDE;
 
-  virtual int ncopy(wchar_t * const buf, const int buflen) const;
+  int ncopy(wchar_t * const buf, const int buflen) const DJVU_OVERRIDE;
 
   friend class GBaseString;
 protected:
   // Return the next character and increment the source pointer.
-  virtual uint32_t getValidUCS4(const char *&source) const;
+  uint32_t getValidUCS4(const char *&source) const DJVU_OVERRIDE;
 };
 
 GP<GStringRep>

@@ -138,6 +138,7 @@
 
 
 #include "DjVuGlobal.h"
+#include "DjVuOverride.h"
 #include "GException.h"
 #include "GSmartPointer.h"
 #include "GContainer.h"
@@ -213,9 +214,9 @@ private:
   int bufend;
 public:
   BufferByteStream(ByteStream &lbs);
-  size_t read(void *buffer, size_t size);
-  size_t write(const void *buffer, size_t size);
-  virtual long tell(void) const;
+  size_t read(void *buffer, size_t size) DJVU_OVERRIDE;
+  size_t write(const void *buffer, size_t size) DJVU_OVERRIDE;
+  long tell(void) const DJVU_OVERRIDE;
   int eof(void);
   int unget(int c);
   inline int get(void);

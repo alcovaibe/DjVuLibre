@@ -61,6 +61,7 @@
 #endif
 
 #include "DataPool.h"
+#include "DjVuOverride.h"
 #include "IFFByteStream.h"
 #include "GString.h"
 #include "GOS.h"
@@ -121,7 +122,7 @@ public:
   int	del_pool(GP<DataPool> &pool);
   
   OpenFiles_File(const GURL &url, GP<DataPool> &pool);
-  virtual ~OpenFiles_File(void);
+  ~OpenFiles_File(void) DJVU_OVERRIDE;
   void clear_stream(void);
 };
 
@@ -681,7 +682,7 @@ public:
    Reader() : reenter_flag(false), offset(0), size(-1){};
    Reader(int offset_in, int size_in=-1) :
    reenter_flag(false), offset(offset_in), size(size_in) {};
-   virtual ~Reader() {};
+   ~Reader() DJVU_OVERRIDE {};
 };
 
 class DataPool::Trigger : public GPEnabled
@@ -699,7 +700,7 @@ public:
 //   void (* xcallback)(GP<GPEnabled> &), GP<GPEnabled> xcl_data) :
    void (* xcallback)(void *), void *xcl_data) :
       start(xstart), length(xlength), callback(xcallback), cl_data(xcl_data) {};
-   virtual ~Trigger() {};
+   ~Trigger() DJVU_OVERRIDE {};
 };
 
 class DataPool::Counter
@@ -1650,12 +1651,12 @@ class PoolByteStream : public ByteStream
 {
 public:
    PoolByteStream(GP<DataPool> data_pool);
-   virtual ~PoolByteStream() {};
+   ~PoolByteStream() DJVU_OVERRIDE {};
 
-   virtual size_t read(void *buffer, size_t size);
-   virtual size_t write(const void *buffer, size_t size);
-   virtual long tell(void) const ;
-   virtual int seek(long offset, int whence = SEEK_SET, bool nothrow=false);
+   size_t read(void *buffer, size_t size) DJVU_OVERRIDE;
+   size_t write(const void *buffer, size_t size) DJVU_OVERRIDE;
+   long tell(void) const DJVU_OVERRIDE;
+   int seek(long offset, int whence = SEEK_SET, bool nothrow=false) DJVU_OVERRIDE;
 private:
       // Don't make data_pool GP<>. The problem is that DataPool creates
       // and soon destroys this ByteStream from the constructor. Since

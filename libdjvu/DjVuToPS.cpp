@@ -61,6 +61,7 @@
 #endif
 
 #include "DjVuToPS.h"
+#include "DjVuOverride.h"
 #include "IFFByteStream.h"
 #include "BSByteStream.h"
 #include "DjVuImage.h"
@@ -2158,8 +2159,8 @@ public:
   bool decode_event_received;
   double decode_done;
   GURL decode_page_url;
-  virtual void notify_file_flags_changed(const DjVuFile*,long,long);
-  virtual void notify_decode_progress(const DjVuPort*,float);
+  void notify_file_flags_changed(const DjVuFile*,long,long) DJVU_OVERRIDE;
+  void notify_decode_progress(const DjVuPort*,float) DJVU_OVERRIDE;
 };
 
 DjVuToPS::DecodePort::

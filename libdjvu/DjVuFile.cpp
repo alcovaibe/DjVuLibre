@@ -61,6 +61,7 @@
 #endif
 
 #include "DjVuFile.h"
+#include "DjVuOverride.h"
 #include "IFFByteStream.h"
 #include "GOS.h"
 #include "MMRDecoder.h"
@@ -107,9 +108,9 @@ class ProgressByteStream : public ByteStream
 public:
   ProgressByteStream(const GP<ByteStream> & xstr) : str(xstr),
     last_call_pos(0) {}
-  virtual ~ProgressByteStream() {}
+  ~ProgressByteStream() DJVU_OVERRIDE {}
 
-  virtual size_t read(void *buffer, size_t size)
+  size_t read(void *buffer, size_t size) DJVU_OVERRIDE
   {
     int rc=0;
 	   // G_TRY {} CATCH; block here is merely to avoid egcs internal error
@@ -126,15 +127,15 @@ public:
     } G_ENDCATCH;
     return rc;
   }
-  virtual size_t write(const void *buffer, size_t size)
+  size_t write(const void *buffer, size_t size) DJVU_OVERRIDE
   {
     return str->write(buffer, size);
   }
-  virtual int seek(long offset, int whence = SEEK_SET, bool nothrow=false)
+  int seek(long offset, int whence = SEEK_SET, bool nothrow=false) DJVU_OVERRIDE
   {
     return str->seek(offset, whence);
   }
-  virtual long tell(void ) const { return str->tell(); }
+  long tell(void ) const DJVU_OVERRIDE { return str->tell(); }
 
   void		set_progress_cb(void (* xprogress_cb)(int, void *),
   void * xprogress_cl_data)

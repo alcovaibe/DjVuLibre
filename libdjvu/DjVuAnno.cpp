@@ -61,6 +61,7 @@
 #endif
 
 #include "DjVuAnno.h"
+#include "DjVuOverride.h"
 #include "GContainer.h"
 #include "GException.h"
 #include "IFFByteStream.h"
@@ -100,7 +101,7 @@ public:
    GLObject(int _number=0);
    GLObject(GLObjectType type, const char * str);
    GLObject(const char * name, const GPList<GLObject> & list);
-   virtual ~GLObject(void);
+   ~GLObject(void) DJVU_OVERRIDE;
    
    int		get_number(void) const;
    GUTF8String	get_string(void) const;
