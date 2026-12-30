@@ -126,6 +126,7 @@ tests_master2_tiff_types_CPPFLAGS = -I$(top_srcdir)/tools $(TIFF_CFLAGS)
 tests_master2_tiff_types_LDADD = $(TIFF_LIBS)
 
 EXTRA_DIST += tests/master2/codec_sources.py docs/master2/codecs.md
+EXTRA_DIST += docs/master2/complexity.md
 EXTRA_DIST += docs/master2/analysis-tools.md tests/master2/analysis-requirements.txt
 
 if PINNED_CODECS

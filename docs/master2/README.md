@@ -153,6 +153,11 @@ sandbox. Its limits apply independently of the [library checks](p0.md).
 
 ## Local static analysis
 
+The [function complexity report](complexity.md) compares the C++11
+baseline at d26db61 with the first Lizard refactoring pass. It covers
+33 functions, the remaining 125 above CCN 15, the TIFF transfer function
+offset correction and the regression commands.
+
 The [second dependency review](dependencies.md#second-pass-after-5e861f0)
 records 74 remaining class findings, the XML implementation symbol
 changes and the checks for existing clients.
