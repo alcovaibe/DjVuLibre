@@ -61,19 +61,31 @@ msbuild win32\djvulibre\djvulibre.sln /m /t:Rebuild /p:Configuration=Release /p:
 Check the output under `win32/djvulibre/Debug` and `win32/djvulibre/Release`.
 Record the compiler and SDK versions along with the build logs.
 
-## Cross-compile Win32 and Win64 on Linux
+## Cross-compile Windows x86, x64 and ARM64 on Linux
 
 The Autotools path builds a DLL, an import library and 17 executables per
 target. The commands below use the POSIX variants of MinGW-w64 GCC and G++
-14.2. They include XML and omit JPEG, TIFF and desktop integration. Run
-from the repository root with both toolchains on PATH.
+14.2 for x86 and x64. ARM64 uses LLVM-MinGW UCRT (20261215, Clang 23.1.8).
+They include XML and omit JPEG, TIFF and desktop integration. Put the
+two GCC toolchains first on PATH, followed by LLVM-MinGW. Install Python
+`pefile` for the import checks. Run from the repository root. This is a
+local cross-build, independent of the historical Win32 solution.
+
+On ARM64, Libtool invokes the C++ driver with `-nostdlib` for the shared
+library. Supply the compiler's own builtins archive at link time to resolve
+the Windows stack probe. Keep the stack probe enabled.
 
 ```sh
 set -e
 src=$PWD
 work=$(mktemp -d)
 NOCONFIGURE=1 ./autogen.sh
-for target in i686-w64-mingw32 x86_64-w64-mingw32; do
+for target in i686-w64-mingw32 x86_64-w64-mingw32 aarch64-w64-mingw32; do
+  case "$target" in
+    i686-*) arch=x86 ;;
+    x86_64-*) arch=x64 ;;
+    aarch64-*) arch=arm64 ;;
+  esac
   prefix="$work/install-$target"
   mkdir "$work/$target"
   CC="$target-gcc" CXX="$target-g++" \
@@ -82,14 +94,21 @@ for target in i686-w64-mingw32 x86_64-w64-mingw32; do
     cd "$work/$target"
     "$src/configure" --build="$("$src/config/config.guess")" --host="$target" \
       --prefix="$prefix" --without-jpeg --without-tiff --disable-desktopfiles
-    make -j3
-    make install
+    set --
+    if test "$arch" = arm64; then
+      builtins=$("$target-g++" -print-libgcc-file-name)
+      test -f "$builtins"
+      set -- "LDFLAGS=-Wl,$builtins"
+    fi
+    make -j3 "$@"
+    make install "$@"
   )
   "$target-gcc" -std=c11 -pedantic-errors -Wall -Wextra -Werror \
     -I"$prefix/include" tests/master2/read.c -L"$prefix/lib" -ldjvulibre \
     -o "$prefix/bin/read.exe"
   "$target-objdump" -p "$prefix/bin/read.exe" > "$work/$target-imports.txt"
   "$target-objdump" -p "$prefix/bin/libdjvulibre-21.dll" > "$work/$target-exports.txt"
+  python3 tests/master2/windows-pe.py "$arch" "$prefix/bin" "$prefix/bin/read.exe"
 done
 ```
 
@@ -102,4 +121,119 @@ For a runtime check on Windows, provide the matching MinGW runtime DLLs
 listed in the import tables, put the bundled `doc/lizard2002.djvu` beside
 `read.exe`, and run `read.exe lizard2002.djvu 2` in that directory. A zero
 exit code means the C client checked API 24 and rendered both pages.
-Repeat for both architectures. Linking alone cannot verify this step.
+Repeat for all three architectures. Linking alone cannot verify this step.
+
+## Boot an offline QEMU guest
+
+Use a Debian 13 Linux host with Python 3 and QEMU 10.0 machine support.
+The launcher uses QEMU's software CPU emulator (TCG), two virtual CPUs
+and local storage. It configures no guest network adapter, shared folders
+or remote display. Installation and normal boots need a local GTK desktop.
+
+| Profile | Machine | Firmware | Guest RAM | System disk |
+| --- | --- | --- | --- | --- |
+| `x86` | i440FX | SeaBIOS | 2 GiB | IDE |
+| `x64` | Q35 | OVMF UEFI | 4 GiB | SATA |
+| `arm64` | Arm virt, GICv3 | AAVMF UEFI | 4 GiB | NVMe |
+
+Install the host packages `qemu-system-common`, `qemu-system-data`,
+`qemu-system-gui`, `qemu-utils` and `seabios`. For x86 and x64 use
+`qemu-system-x86`, adding `ovmf` for x64. For ARM64 use `qemu-system-arm`
+and `qemu-efi-aarch64`. Keep the Debian directory layout under the QEMU
+prefix so the launcher can find the firmware.
+
+### Test the emulators without Windows
+
+Run the profiles installed on the host. Each smoke test uses 512 MiB of
+guest RAM, a temporary 256 MiB virtual disk and a blank read-only disc.
+It checks the two CPUs, the disk modes, absence of networking, KVM status
+and the change in the guest program counter during firmware execution.
+It uses QMP over standard I/O and removes its temporary files on exit.
+
+```sh
+python3 tests/master2/windows-vm.py x86 --smoke
+python3 tests/master2/windows-vm.py x64 --smoke
+python3 tests/master2/windows-vm.py arm64 --smoke
+```
+
+These checks cover firmware startup only. Windows setup, drivers, the GTK
+display and DjVuLibre runtime tests require separate verification.
+
+### Install and restart a guest
+
+Supply a licensed local ISO for the chosen architecture. Use a Windows
+edition compatible with the listed devices and offline setup. These
+profiles provide no virtual TPM or Secure Boot configuration. ARM64 is
+experimental and needs compatible guest drivers. The launcher does not
+download Windows, configure activation or change setup requirements.
+
+```sh
+vm=tests/master2/windows-vm.py
+state="$HOME/djvu-vms"
+python3 "$vm" x64 --state "$state" --install "$HOME/iso/windows-x64.iso"
+```
+
+Use `x86` or `arm64` with the corresponding ISO for another guest. Select
+the virtual disk during setup. Shut down from inside the guest before
+restarting. Each profile gets a private subdirectory under `--state`,
+outside the checkout. Its sparse `system.qcow2` can grow to 80 GiB.
+UEFI profiles store a separate `vars.fd`. Keep these files together.
+A second `--install` refuses to overwrite an existing profile.
+
+```sh
+python3 "$vm" x64 --state "$state" --start
+```
+
+To resume setup with the disc still attached, pass the installer ISO to
+`--start --media`. The system disk takes priority on subsequent boots.
+
+### Transfer a local test fixture
+
+After the cross-build above, keep the same `$work` directory and run this
+from the repository root with `xorriso` available. The runtime DLL names
+match the Debian MinGW-w64 POSIX toolchains used in that build. Confirm the
+imports again when switching compilers. This disc is for local testing.
+
+```sh
+set -eu
+vm=tests/master2/windows-vm.py
+state="$HOME/djvu-vms"
+test -d "$work"
+test ! -e "$work/djvu-test.iso"
+mkdir "$work/disc"
+for arch in x86 x64 arm64; do
+  case "$arch" in
+    x86) target=i686-w64-mingw32; unwind=libgcc_s_dw2-1.dll ;;
+    x64) target=x86_64-w64-mingw32; unwind=libgcc_s_seh-1.dll ;;
+    arm64) target=aarch64-w64-mingw32 ;;
+  esac
+  bin="$work/install-$target/bin"
+  files="$work/disc/$arch"
+  mkdir "$files"
+  cp "$bin/read.exe" "$bin/libdjvulibre-21.dll" doc/lizard2002.djvu "$files/"
+  if test "$arch" = arm64; then
+    llvm=$(dirname "$(command -v "$target-g++")")/..
+    cp "$llvm/$target/bin/libc++.dll" "$llvm/$target/bin/libunwind.dll" "$files/"
+    continue
+  fi
+  for dll in "$unwind" libstdc++-6.dll libwinpthread-1.dll; do
+    path=$("$target-g++" -print-file-name="$dll")
+    test "$path" != "$dll"
+    cp "$path" "$files/"
+  done
+done
+xorriso -as mkisofs -J -R -V DJVUTEST -o "$work/djvu-test.iso" "$work/disc"
+python3 "$vm" x64 --state "$state" --start --media "$work/djvu-test.iso"
+```
+
+In a guest Command Prompt, replace `D:` with the optical drive letter.
+Use the matching directory for each guest.
+
+```bat
+cd /d D:\x64
+read.exe lizard2002.djvu 2
+echo %ERRORLEVEL%
+```
+
+Repeat with the x86 and ARM64 VMs using `D:\x86` and `D:\arm64`,
+respectively. Record the Windows version, guest architecture and exit code.

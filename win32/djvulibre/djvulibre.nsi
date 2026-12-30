@@ -433,15 +433,50 @@ Function un.RemoveFiles
   push $3 ; int - found str location by StrLoc
   push $4 ; counter
   push $5 ; extracted filename
+  push $R8 ; original log size
   DetailPrint "Removing Files.."
   ${If} ${FileExists} "$R7"
     ClearErrors
     FileOpen $0 "$R7" "r"
+    IfErrors bad_log
+
+    ; Preflight the same handle before deleting anything. Require a complete
+    ; read and a file record for a core component of the combined package.
+    FileSeek $0 0 END $R8
+    IfErrors close_bad_log
+    StrCmp $R8 0 close_bad_log
+    FileSeek $0 0 SET
+    IfErrors close_bad_log
+    StrCpy $4 0
+  scan_log:
+    FileSeek $0 0 CUR $2
+    IfErrors close_bad_log
+    StrCmp $2 $R8 scan_done
+    FileRead $0 $1
+    IfErrors close_bad_log
+    StrCpy $2 $1 11
+    StrCmp $2 "File: wrote" 0 scan_log
+    ${UnStrLoc} $3 $1 " to " ">"
+    StrCmp $3 "" close_bad_log
+    StrCpy $2 $1 "" $3
+    StrCmp $2 ' to "$INSTDIR\djview.exe"$\r$\n' core_record
+    StrCmp $2 ' to "$INSTDIR\libdjvulibre.dll"$\r$\n' 0 scan_log
+  core_record:
+    StrCpy $4 1
+    Goto scan_log
+  scan_done:
+    StrCmp $4 1 0 close_bad_log
+    FileSeek $0 0 SET
+    IfErrors close_bad_log
+
     ${Do}
       ClearErrors
       FileRead $0 $1
       ${If} ${Errors}
-         ;check no file or EOF
+         ClearErrors
+         FileSeek $0 0 CUR $2
+         IfErrors close_bad_log
+         StrCmp $2 $R8 0 close_bad_log
          ${ExitDo}
       ${EndIf}
       StrCpy $2 $1 11
@@ -459,13 +494,19 @@ Function un.RemoveFiles
     ${Loop}
     SetDetailsPrint both
     ;prepare file
-    FileSeek $0 0
+    ClearErrors
+    FileSeek $0 0 SET
+    IfErrors close_bad_log
     ;set counter
     strcpy $4 0
     ${Do}
       ClearErrors
       FileRead $0 $1
       ${If} ${Errors}
+         ClearErrors
+         FileSeek $0 0 CUR $2
+         IfErrors close_bad_log
+         StrCmp $2 $R8 0 close_bad_log
          ${ExitDo}
       ${EndIf}
       StrCpy $2 $1 -2 -10
@@ -483,8 +524,9 @@ Function un.RemoveFiles
     ${Next}
     FileClose $0
   ${Else}
-    RMDir /r "$INSTDIR"  ; too bad
+    Goto bad_log
   ${EndIf}
+  pop $R8
   pop $5 ; extracted filename
   pop $4 ; counter
   pop $3 ; int - found str location by StrLoc
@@ -492,6 +534,14 @@ Function un.RemoveFiles
   pop $1 ; string readed from file
   pop $0 ;$0 - uninstall log file var
   pop $R7 ; path+filename uninstall log
+  Return
+
+  close_bad_log:
+    FileClose $0
+  bad_log:
+    DetailPrint "Cannot verify the installation log. Uninstall stopped."
+    SetErrorLevel 1
+    Quit
 FunctionEnd
 
 
@@ -531,12 +581,12 @@ FunctionEnd
 
 Section Uninstall
   SetShellVarContext all
-  SetFileAttributes $INSTDIR\uninstall.${PRODUCT_VERSION} NORMAL
   IfSilent +2
   SetDetailsPrint both
   ;; remove all files
   push $INSTDIR\uninstall.${PRODUCT_VERSION}
   Call un.RemoveFiles
+  SetFileAttributes $INSTDIR\uninstall.${PRODUCT_VERSION} NORMAL
   Delete "$INSTDIR\uninstall.${PRODUCT_VERSION}"
   Delete "$INSTDIR\uninst.exe"
   RMDir "$INSTDIR"

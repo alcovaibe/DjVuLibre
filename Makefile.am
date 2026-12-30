@@ -23,6 +23,11 @@ EXTRA_DIST += doc debian win32
 EXTRA_DIST += AGENTS.md .gitignore .github/README.md \
  docs/master2/README.md docs/master2/issues.csv docs/master2/open-issues.md \
  docs/master2/windows-build.md tests/master2/windows-build.py \
+ docs/master2/document-tools.md docs/master2/windows-packaging.md \
+ tests/master2/windows-vm.py tests/master2/windows-pe.py \
+ tests/master2/document-regression.py tests/master2/annotation-regression.py \
+ tests/master2/labels-regression.py tests/master2/limited-read.py \
+ tests/master2/searchable-pdf.py tests/master2/pdf-regression.py tests/master2/save-pages.c \
  tests/master2/analyze.py tests/master2/quality.qls \
  tests/master2/build-check.sh tests/master2/cases.py tests/master2/check-dist.py \
  tests/master2/cli-regression.py tests/master2/compare.sh \

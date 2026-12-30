@@ -75,6 +75,49 @@ The header matrix checks both include orders and each header in isolation. Its s
 
 For RPM packaging, put the gzip archive in the RPM sources directory and run `rpmbuild -ba djvulibre.spec` on a provisioned build host. The downstream package release includes `master2`. Review the package manifest and run an install and uninstall test on the target distribution before publishing.
 
+### Check the downstream fixes
+
+Use the installed prefixes from the build above. These checks fail on an
+unexpected result. The small profile skips the TIFF cases and XML tools.
+
+```sh
+set -e
+for profile in full small; do
+  prefix="$work/install-$profile"
+  python3 tests/master2/cli-regression.py "$prefix" "$profile"
+  for name in palette document labels annotation; do
+    python3 "tests/master2/$name-regression.py" "$prefix" "$src"
+  done
+done
+prefix="$work/install-full"
+python3 tests/master2/xml-regression.py "$prefix" "$src"
+```
+
+[Document examples](document-tools.md) include an optional searchable PDF
+check with separate dependencies. The [Windows guide](windows-build.md)
+covers x86, x64 and ARM64 cross-builds, PE inspection and offline QEMU
+profiles. Booting firmware alone cannot verify a Windows application.
+Follow the [package checklist](windows-packaging.md) on a disposable guest
+before making installer claims.
+
+### Limited Linux reader
+
+Use a trusted Linux install and a local document. These examples send a
+single page to standard output. The launcher caps virtual address space
+at 256 MiB and CPU time at 30 seconds, respects any lower inherited limits
+and disables core dumps. Adjust with `--memory-mib` or `--cpu-seconds`.
+
+```sh
+python3 tests/master2/limited-read.py "$prefix" text "$src/doc/lizard2002.djvu" --page 1
+python3 tests/master2/limited-read.py "$prefix" pgm "$src/doc/lizard2002.djvu" > "$work/page.pgm"
+```
+
+The first page of all six bundled documents produced identical text and
+grayscale output with and without these limits. Large legitimate pages may
+exceed them. CPU time does not limit wall time. This wrapper provides no
+sandbox, changes no library defaults and leaves the [P0 reports](open-issues.md#stage-2-release-review)
+unresolved.
+
 ## Local static analysis
 
 Run the [analysis driver](../../tests/master2/analyze.py) from a trusted Linux
@@ -126,6 +169,12 @@ functions, 166 above complexity 15. The maximum was 117 in
 `t2p_read_tiff_data` in `tools/tiff2pdf.c`. ShellCheck passed all four
 scripts after changing the smoke test to pass compiler flags as arrays.
 
+The follow-up run with the C/C++ changes in
+[1dbf849](https://github.com/alcovaibe/DjVuLibre/commit/1dbf84948c8edeec8e936dec6dc1fd003603b8c0)
+counted 3,318 functions. Counts above complexity 15, maximum complexity,
+CodeQL, clang-tidy and ShellCheck totals were unchanged. Equal counts
+alone cannot establish that the individual findings are identical.
+
 ## Keep releases distinct
 
 | Channel | Git tag | Release title |
@@ -134,3 +183,21 @@ scripts after changing the smoke test to pass compiler flags as arrays.
 | [Downstream builds](https://github.com/alcovaibe/DjVuLibre/releases?q=master2) | `master2-v<version>` on a tested fork commit | `DjVuLibre <version> (alcovaibe master2)` |
 
 For each downstream release, identify the upstream revision, fork commit, changes, supported platforms, build dependencies and test results. Include corresponding source, original license notices and SHA-256 checksums. Never replace an archived asset or move an upstream tag. A Git tag alone does not establish that the author published a package.
+
+### Get a pinned source snapshot
+
+For an offline source copy of the exact reviewed revision, run the following
+in a checkout containing the commit. Save the hash next to the file.
+
+```sh
+rev=$(git rev-parse --verify '1dbf84948c8edeec8e936dec6dc1fd003603b8c0^{commit}')
+archive="$work/DjVuLibre-$rev.tar.gz"
+git archive --prefix="DjVuLibre-$rev/" --format=tar.gz -o "$archive" "$rev"
+sha256sum "$archive" > "$archive.sha256"
+sha256sum -c "$archive.sha256"
+```
+
+A Git snapshot needs the bootstrap tools described above. For an Autotools
+distribution with generated files, use the archives tested by `make distcheck`.
+Keep the source commit with each artifact. The example pins the first five
+fixes. Select a newer tested revision explicitly to include later work.
