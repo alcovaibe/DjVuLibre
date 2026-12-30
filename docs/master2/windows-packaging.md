@@ -1,106 +1,130 @@
 # Windows package acceptance and release notes
 
-## Uninstall review
+[Issue 43](https://github.com/alcovaibe/DjVuLibre/issues/43) describes files
+left behind after uninstalling DjVuLibre 3.5.28 with DjView 4.12 on Windows 10.
+The historical installer depended on a particular NSIS log format. The
+original report does not establish why cleanup failed on that machine.
 
-[Issue 43](https://github.com/alcovaibe/DjVuLibre/issues/43) records a Windows 10
-uninstall of DjVuLibre 3.5.28 with DjView 4.12. The reporter saw the versioned log
-and uninstaller removed while the application files remained. The review below
-covers the checked-in scripts. Reproduction on Windows is pending.
+The [9.3-master2 script](../../win32/djvulibre/djvulibre.nsi) applies to
+new combined x86 builds only. Archived packages keep their original
+uninstaller. The [x64 development kit](windows-build.md#build-a-local-x64-sdk-for-python-clients)
+is built separately for local tests. See the [P1 log](p1.md) for
+measured results and limits.
 
-[The NSIS script](../../win32/djvulibre/djvulibre.nsi) declares script version
-9.2 and generates `DjVuLibre-3.5.28_DjView-4.12_Setup.exe`. The two component
-versions produce `uninstall.3.5.28+4.12` both when the installer renames
-`install.log` and when the uninstaller opens the log. These names match the
-report. The [staging script](../../win32/djvulibre/djvulibre-install.sh) copies
-the application, tools and libraries into a separate directory. Check its
-contents against the actual package before assigning ownership of any file.
+## Build from a clean stage
 
-The installer enables logging around file extraction and shortcut creation.
-The script mentions NSIS 3.05 with the logging add-on. Record the actual builder
-and its logging configuration for each candidate.
+Use an MSYS2 shell at the repository root, GNU sed, Python 3 and stock
+Unicode NSIS 3 with `makensis` on PATH. The [staging script](../../win32/djvulibre/djvulibre-install.sh)
+defaults to the historical x86 Visual Studio 2019 and Qt 5 layout. Supply
+matching x86 inputs. Review the versions, dependencies and redistribution
+terms before any release.
 
-In the historical script, the cleanup section removed the versioned log and
-`uninst.exe` even if the two passes through the log recognized no payload.
-The two reported lines alone cannot identify the cause of the leftovers.
-
-## Safeguard on master2
-
-Before removing anything, `un.RemoveFiles` checks the log through the same
-open handle it will use for cleanup. It requires a nonzero file size, a
-complete read and at least one recognized `File: wrote` entry for
-`djview.exe` or `libdjvulibre.dll` in the installation directory. The path
-must be quoted and followed by CRLF. A package that skipped both files or
-used a different log format can therefore require manual review.
-
-A failed preflight stops the uninstaller with exit code 1. It preserves the
-log if present, the uninstaller, the registration and the installed files.
-The previous recursive fallback for a missing log has been removed. The
-existing two cleanup passes retain their original selection rules.
-
-| Record | Assumption in the cleanup reader |
+| Variable | Expected input |
 | --- | --- |
-| File | The first 11 characters equal `File: wrote`. The path starts five characters after the start of ` to ` and ends before the last three characters. |
-| Shortcut | The first 11 characters equal `CreateShort`. The path starts at offset 22 and ends before `, in: `. |
-| Directory | The second pass looks for ` created` before two trailing characters. The path starts at offset 18. Directories are processed in reverse order. |
+| `DJVU_RELEASE` | Release directory with the 17 tools listed in the script, including djvuserve, libdjvulibre.dll and .lib, libjpeg.dll, libtiff.dll and libz.dll |
+| `DJVIEW_SRC` | DjView source directory containing djview.pro and release/djview.exe. A djview.exe in DJVU_RELEASE takes precedence. |
+| `QTDIR` | Qt 5 root with release DLLs, plugins, translations and bin/lrelease |
+| `VCREDIST` | Full path to the x86 runtime installer |
+| `OPENSSL_BIN` | Directory with the legacy Qt build's matching lib*-1_1.dll files |
 
-A read-only check recovered the intended names from three synthetic CRLF
-records with spaces in their paths. The actual uninstall function and its
-calling section compiled in an isolated Unicode harness with NSIS 3.11.
-The harness was never executed. The complete historical package, log format
-and Windows behavior still need verification.
+Use a new private directory for each build. The versions below are examples.
+Substitute the actual versions of both inputs.
 
-One recognized record cannot establish ownership of every entry or detect
-all partially populated logs. A read failure during cleanup may leave some
-files already removed. The guard stops before final log and registry cleanup
-in that case. No rollback is provided.
+```sh
+work=$(mktemp -d)
+sh win32/djvulibre/djvulibre-install.sh "$work/stage"
+python3 win32/djvulibre/installer-files.py "$work/stage" --djvulibre 3.5.30 --djview 4.12
+```
 
-**Use a disposable Windows VM with synthetic files only.** Archived installers
-still have their original behavior. Setup can invoke a previous uninstaller
-and clear an existing program menu folder. Collect evidence outside both trees.
+The example writes `DjVuLibre-3.5.30_DjView-4.12_master2_Setup.exe` in
+`$work`. The stage includes the tools, viewer, libraries, plugins, public
+headers, translations, documentation, scripts, COPYING.txt and COPYRIGHT.txt.
+Inspect these files before compiling. The [builder](../../win32/djvulibre/installer-files.py)
+checks required files and directories, rejects links, ambiguous Windows
+names and stale installers, and derives a destination length limit. It does
+not verify the provenance or compatibility of the staged binaries. Run the
+builder to supply the temporary NSIS include and enable warnings as errors.
+Direct compilation of the .nsi file lacks the inventory.
 
-## Manual acceptance
+## How removal works
 
-1. Snapshot a Windows 10 VM. Record OS build, locale, architecture, installer
-   filename and SHA-256. Inventory the installation path, Start menu, desktop,
-   Quick Launch, DjView App Paths, uninstall entry and both `.djv` and `.djvu`
-   associations. Record any existing handler and Open With entries.
-2. Run each scenario from its own snapshot. Use a clean install with defaults,
-   a custom path containing spaces and non-ASCII text with optional associations
-   and shortcuts disabled, and an upgrade from a recorded older package. For
-   the upgrade, capture the old inventory and log before setup can start the
-   previous uninstaller. Record the choice at the replacement prompt.
-3. Save the post-install inventory with file hashes. Include hidden and system
-   files. Copy the versioned log unchanged to the evidence directory. Compare
-   the staged files, observed installation changes and parsed log paths. Record
-   unmatched entries, actual line endings, encoding and counts by type. If the
-   log is absent or unreadable, stop and retain the VM snapshot for diagnosis.
-4. Add uniquely named test documents in the application root and a nested
-   directory, plus an unrelated shortcut in the menu folder. Record their
-   hashes and the shortcut target. In the upgrade scenario, place these files
-   before upgrading and check them again after setup.
-5. Close the viewer, use the normal Windows uninstall entry and save its
-   details. Compare the inventory immediately and after reboot because the
-   script allows deferred removal. Check associations both with an unchanged
-   handler and after deliberately choosing another application in the VM.
+The same ordered paths generate setup's existence checks, file extraction
+and the uninstaller's individual Delete instructions. There is no runtime
+log parser. Setup refuses a conflicting package file or uninstaller. A
+silent install also refuses an existing registration. Interactive setup
+offers to run the registered uninstaller before rechecking the destination.
+An older uninstaller still runs its own cleanup logic.
 
-Pass only if the installed program files, owned shortcuts and registration
-are gone, every unrelated item retains its contents and any later handler
-choice survives. A directory containing user files should remain. Distinguish
-the packaged runtime installer from a shared runtime used by other software.
-Record leftovers and unintended changes separately. Restore the VM snapshot
-between runs. A success dialog alone is insufficient evidence.
+Under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\DjVuLibre+DjView`,
+setup records InstallLocation, PackageID and NSIS:Language. The ID is a
+digest of the component versions, paths and staged contents. It identifies
+the package and provides no signature. Cleanup requires a matching ID and
+location and a recognized language. Directories are removed from the leaves
+up, only when empty. A locked payload file can stop removal after earlier
+files have gone. Close the program holding it and retry. There is no rollback.
 
-## Refusal checks for a downstream candidate
+Setup records which shortcuts it created in the shared menu, shared desktop
+and optional current-user Quick Launch folder. It saves prior machine-level
+.djv and .djvu handlers when associations are enabled. Cleanup restores them
+only if the current value still names Djview.DjVuFile. Windows per-user
+default application choices are outside this registry check.
 
-For each case, start from a separate VM snapshot of a successful installation.
-Keep the original evidence outside the installation tree. Use the candidate
-uninstaller only. Check a missing log, an empty log, a log held open with read
-access denied, and a readable log containing only unrelated text. Include a
-shortcut-only example with no application file record. Verify that the actual
-uninstaller process exits with code 1 and reports that it cannot verify the
-log. Compare files, shortcuts and registry entries with the state immediately
-before each attempt. A present log must retain its contents and attributes.
-Repeat with the complete original log as a positive control.
+Ownership is tracked by path. A replacement at a package-owned file or
+shortcut path can be removed. Keep personal files at other names. The
+packaged runtime installer is removed with the files. A shared runtime
+installed by it remains on the machine.
+
+## Repeat the checks
+
+Run the [packaging regression](../../tests/master2/installer-regression.py)
+from the repository root. It builds a temporary fixture, checks rejected
+inputs, compares the preprocessed install and removal paths and compiles
+the full NSIS script. It never launches setup on the build host.
+
+```sh
+python3 tests/master2/installer-regression.py
+```
+
+For a disposable VM test, use an x86 MinGW compiler to generate an inert
+program for the viewer, tools and runtime installer. The fixture directory
+must be new. Keep this synthetic package out of release artifacts.
+
+```sh
+work=$(mktemp -d)
+printf 'int main(void) { return 0; }\n' > "$work/stub.c"
+i686-w64-mingw32-gcc -s -mwindows "$work/stub.c" -o "$work/stub.exe"
+python3 tests/master2/installer-regression.py --fixture "$work/fixture" --stub "$work/stub.exe"
+```
+
+1. Snapshot an isolated guest. Record the OS, locale, registry view, package
+   hash and pre-existing shortcuts. Set the test machine handlers for .djv
+   and .djvu to Example.Reader and Initial.Reader respectively.
+2. Run the fixture setup with `/S /D=C:\DjTest`. Compare its files with
+   `fixture/staging area` by path and SHA-256, allowing the generated
+   uninst.exe. Check the uninstall entry, both previous handlers, both
+   new associations and the 14 default English shortcuts.
+3. Add `user-owned.txt` and `doc/user-owned.txt` with known contents. Set
+   the machine handler for .djvu to NewChoice.Reader. Repeat silent setup.
+   Expect exit code 1 and no overwritten files.
+4. Run `C:\DjTest\uninst.exe /S` and wait for the child uninstaller to
+   finish. Only the two added files should remain. Check their contents,
+   the absence of all created links and the uninstall entry, restoration
+   of Example.Reader for .djv and preservation of NewChoice.Reader for .djvu.
+
+## Native Windows acceptance still required
+
+On disposable Windows 10 snapshots repeat the lifecycle with real x86
+binaries. Check viewer startup, the runtime, paths with spaces and Cyrillic,
+English, Russian and Spanish menus, disabled optional sections, a pre-existing
+shortcut and an upgrade from a recorded older package. Compare App Paths,
+Open With, machine handlers and user defaults before and after each run.
+Check the menu and Quick Launch under the installing account.
+
+From separate snapshots, verify refusal with a mismatched package ID or
+location, an unsupported stored language and an occupied file path. Check
+that preflight failure leaves files in place. Lock a payload file against
+deletion, check the failure and retry after unlocking. Keep evidence outside
+the application tree and restore the snapshot between tests.
 
 ## Downstream Windows release note template
 

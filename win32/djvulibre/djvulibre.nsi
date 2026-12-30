@@ -5,20 +5,12 @@
 ;LogicLib and Winver applied by Leon Bottou               ;             ;
 ;----------------------------------------------------------
 
-;Used software:
-;--------------
-;NSIS 3.05 (http://sourceforge.net/projects/nsis/files/)
-;add-on NSIS 3.05+log (http://sourceforge.net/projects/nsis/files/NSIS%203/3.05/nsis-3.05-log.zip)
-;HM NIS Edit 2.0.3 -- it's good IDE for NSI building
-;
-;Used docs
-;---------
-;NSIS docs and manuals at http://forum.oszone.net/thread-248731.html
-;NSIS help at http://forum.oszone.net/thread-168287.html
-;NSIS 2.46 User Manual shipped with NSIS
-
-
-
+; master2 uses stock Unicode NSIS 3 and the inventory from installer-files.py.
+; The original 9.2 script used the optional logging build of NSIS 3.05.
+!ifndef PACKAGE_MANIFEST
+  !error "Run installer-files.py on a fresh package staging directory"
+!endif
+!include "${PACKAGE_MANIFEST}"
 
 ;INSTALLER START
 ;---------------
@@ -27,13 +19,10 @@
 RequestExecutionLevel admin
 Unicode true
 
-!define NSI_VER "9.2"
+!define NSI_VER "9.3-master2"
 !define DJVULIBRE_NAME "DjVuLibre"
-!define DJVULIBRE_VERSION "3.5.28"
 !define CLASSES "Software\Classes\"
 !define DJVIEW_NAME "DjView"
-!define DJVIEW_VERSION "4.12"
-!define VI_PRODUCT_VERSION "4.12.0.0"
 
 !define PRODUCT_NAME "${DJVULIBRE_NAME} ${DJVIEW_NAME}"
 !define UNINST_NAME "${DJVULIBRE_NAME}+${DJVIEW_NAME}" ; for uninstaller
@@ -54,8 +43,6 @@ Unicode true
 
 ;label for HCR
 !define FILEID "Djview.DjVuFile"
-!define NO_EXT "no key"
-!define BACKUP_EXT "DjView.Backup"
 
 ;const for url.lnk
 !define RUN_URL "$WINDIR\system32\rundll32.exe"
@@ -67,7 +54,6 @@ Var Djvu_EXT ; ext var
 Var COUNT    ; counter var
 Var KEY_VAL  ; readed key valuse
 Var TMP_EXT  ; for temp reading ext val from reg
-Var INST_LOG_REN ; flag of exist install.log
 
 ;fill installer description
 VIProductVersion "${VI_PRODUCT_VERSION}"
@@ -97,8 +83,8 @@ VIAddVersionKey "FileDescription" "DjVu view, edit and create tools for Windows"
 ;---------------
 
 SetCompressor /SOLID lzma
-Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
-OutFile "..\DjVuLibre-${DJVULIBRE_VERSION}_DjView-${DJVIEW_VERSION}_Setup.exe"
+Name "${PRODUCT_NAME} ${PRODUCT_VERSION} (master2)"
+OutFile "..\DjVuLibre-${DJVULIBRE_VERSION}_DjView-${DJVIEW_VERSION}_master2_Setup.exe"
 InstallDir "$PROGRAMFILES\DjVuLibre"
 InstallDirRegKey HKLM "${PRODUCT_DIR_REGKEY}" ""
 ShowInstDetails show
@@ -167,7 +153,9 @@ ShowUnInstDetails show
 
 Function .onInit
   ;check language
-  !insertmacro MUI_LANGDLL_DISPLAY
+  ${IfNot} ${Silent}
+    !insertmacro MUI_LANGDLL_DISPLAY
+  ${EndIf}
 FunctionEnd
 
 Function preWelcomePage
@@ -175,31 +163,45 @@ Function preWelcomePage
   ${If} "$KEY_VAL" != ""
     ReadRegStr $COUNT ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayVersion"
     ${If} "$COUNT" == "${PRODUCT_VERSION}"
-      MessageBox MB_YESNO|MB_ICONEXCLAMATION $(Message_AlreadyInstalled) IDNO done
+      MessageBox MB_YESNO|MB_ICONEXCLAMATION $(Message_AlreadyInstalled) IDNO cancel
     ${ElseIf} "$COUNT" S< "${PRODUCT_VERSION}"
-      MessageBox MB_YESNO|MB_ICONEXCLAMATION $(Message_OldFound) IDNO done
+      MessageBox MB_YESNO|MB_ICONEXCLAMATION $(Message_OldFound) IDNO cancel
     ${ElseIf} "$COUNT" S> "${PRODUCT_VERSION}"
-      MessageBox MB_YESNO|MB_ICONEXCLAMATION $(Message_NewFound) IDNO done
+      MessageBox MB_YESNO|MB_ICONEXCLAMATION $(Message_NewFound) IDNO cancel
     ${EndIf}
-    ;Run the uninstaller
     ClearErrors
-    ExecWait '"$KEY_VAL" /S' ;; silent
+    ; Older packages recorded an unquoted executable path.
+    StrCpy $0 $KEY_VAL 1
+    ${If} $0 == '"'
+      ExecWait '$KEY_VAL' $0
+    ${Else}
+      ExecWait '"$KEY_VAL"' $0
+    ${EndIf}
+    IfErrors cancel
+    StrCmp $0 0 done cancel
   ${EndIf}
+  Goto done
+cancel:
+  SetErrorLevel 1
+  Quit
 done:
 FunctionEnd
 
 Function RegisterExt
-  ; Kravtsov Konstantin Ivanovich (C) 2013
-  ; for register ext. Push EXT with ext and call
   Pop $Djvu_EXT
   ClearErrors
   ReadRegStr $TMP_EXT HKLM "${CLASSES}$Djvu_EXT" ""
-  ${If} ${Errors}
-    WriteRegStr HKLM "${CLASSES}$Djvu_EXT" ${BACKUP_EXT} "${NO_EXT}"
-  ${ElseIf} "$TMP_EXT" != "${FILEID}"
-    WriteRegStr HKLM "${CLASSES}$Djvu_EXT" "${BACKUP_EXT}" "$TMP_EXT"
+  ${IfNot} ${Errors}
+    WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "Previous$Djvu_EXT" "$TMP_EXT"
+    IfErrors failed
   ${EndIf}
+  ClearErrors
   WriteRegStr HKLM "${CLASSES}$Djvu_EXT" "" "${FILEID}"
+  IfErrors failed
+  Return
+failed:
+  SetErrorLevel 1
+  Abort $(InstallFailed)
 FunctionEnd
 
 Function LaunchReadme
@@ -207,36 +209,63 @@ Function LaunchReadme
 FunctionEnd
 
 
-;---install files
+; File names are compiled into both sides. No paths come from an install log.
+!macro CheckFile Rel
+  IfFileExists "$INSTDIR\${Rel}" occupied
+!macroend
+
+!macro MakeDirectory Rel
+  CreateDirectory "$INSTDIR\${Rel}"
+  IfErrors failed
+!macroend
+
+!macro InstallFile Rel
+  File "/oname=$INSTDIR\${Rel}" "${Rel}"
+  IfErrors failed
+!macroend
+
+!macro RemoveFile Rel
+  IfFileExists "$INSTDIR\${Rel}" 0 +4
+    ClearErrors
+    Delete "$INSTDIR\${Rel}"
+    IfErrors failed
+!macroend
+
+!macro RemoveDirectory Rel
+  RMDir "$INSTDIR\${Rel}"
+!macroend
+
 Section "-!DjVuLibre" scDjVuLibre
   SectionIn RO
+  ReadRegStr $0 HKLM "${PRODUCT_UNINST_KEY}" "UninstallString"
+  StrCmp $0 "" 0 occupied
+  StrLen $0 $INSTDIR
+  IntCmp $0 ${MAX_ROOT} +1 +1 occupied
+  IfFileExists "$INSTDIR\uninst.exe" occupied
+  !insertmacro PackageFiles CheckFile
+  ClearErrors
   SetOutPath "$INSTDIR"
-  SetOverwrite try
-  StrCpy $INST_LOG_REN 0 ;set var to zero
-  StrCpy $TMP_EXT "$INSTDIR\install.log"
-  ${If} ${FileExists} $TMP_EXT
-    Rename $TMP_EXT $INSTDIR\install.kik
-    StrCpy $INST_LOG_REN 1 ;set var to rename was
-  ${EndIf}
-  StrCpy $TMP_EXT "$INSTDIR\uninstall.${PRODUCT_VERSION}"
-  ${If} ${FileExists} $TMP_EXT
-    Rename $INSTDIR\uninstall.${PRODUCT_VERSION} $INSTDIR\install.log
-  ${EndIf}
-  ;; all files are installed now
-  Logset on
-  File "*.exe"
-  File "*.dll"
-  File "*.lib"
-  File /r "include"
-  File /r "doc"
-  File /r "plugins"
-  File /r "share"
-  File "qt.conf"
-  File "djvulibre*.ns?"
-  File "COPYING.txt"
-  Logset off
-  ;; call vcredist
-  ExecWait '"$INSTDIR/vcredist_x86.exe" /passive /norestart'
+  IfErrors failed
+  SetOverwrite on
+  !insertmacro PackageDirectories MakeDirectory
+  !insertmacro PackageFiles InstallFile
+  WriteUninstaller "$INSTDIR\uninst.exe"
+  IfErrors failed
+  WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "PackageID" "${PACKAGE_ID}"
+  WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "NSIS:Language" "$LANGUAGE"
+  WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "UninstallString" '"$INSTDIR\uninst.exe"'
+  IfErrors failed
+  ExecWait '"$INSTDIR\vcredist_x86.exe" /passive /norestart'
+  Goto done
+occupied:
+  MessageBox MB_ICONSTOP|MB_OK $(Conflict) /SD IDOK
+  SetErrorLevel 1
+  Quit
+failed:
+  SetErrorLevel 1
+  Abort $(InstallFailed)
+done:
 SectionEnd
 
 ;--- registry
@@ -256,97 +285,98 @@ Section "-registry"
     WriteRegStr HKLM "${CLASSES}Applications\djview.exe\SupportedProtocols\https" "" ""
   ${EndIf}
   ;; fileid
-  DeleteRegKey HKLM "${CLASSES}${FILEID}"
   WriteRegStr HKLM "${CLASSES}${FILEID}" "" "DjVu File"
   WriteRegStr HKLM "${CLASSES}${FILEID}\DefaultIcon" "" "$INSTDIR\djview.exe,1"
   WriteRegStr HKLM "${CLASSES}${FILEID}\shell\open\command" "" '"$INSTDIR\djview.exe" "%1"'
   ;; open with
   WriteRegStr HKLM "${CLASSES}.djv\OpenWithProgids" ${FILEID} ""
   WriteRegStr HKLM "${CLASSES}.djvu\OpenWithProgids" ${FILEID} ""
-  ClearErrors
-  ReadRegStr $TMP_EXT HKLM "${CLASSES}DjVu.Document" ""
-  ${IfNot} ${Errors}
-    WriteRegStr HKLM "${CLASSES}.djv\OpenWithProgids" "DjVu.Document" ""
-    WriteRegStr HKLM "${CLASSES}.djvu\OpenWithProgids" "DjVu.Document" ""
-  ${EndIf}
 SectionEnd
 
 ;--- associations
 Section "$(secAssoc)" scAssoc
   DetailPrint "Creating associations"
+  WriteRegDWORD HKLM "${PRODUCT_UNINST_KEY}" "Associations" 1
   push ".djvu"
   Call RegisterExt
   push ".djv"
   Call RegisterExt
 SectionEnd
 
-;--- shortcuts
+; Keep a record only for shortcuts actually created by this installation.
+!macro Link Mode ID Path Target Args Icon
+  !if "${Mode}" == "install"
+    ${IfNot} ${FileExists} "${Path}"
+      ClearErrors
+      CreateShortCut "${Path}" "${Target}" '${Args}' "${Icon}" 0
+      ${IfNot} ${Errors}
+        WriteRegDWORD HKLM "${PRODUCT_UNINST_KEY}" "${ID}" 1
+      ${EndIf}
+    ${EndIf}
+  !else
+    ReadRegDWORD $0 HKLM "${PRODUCT_UNINST_KEY}" "${ID}"
+    ${If} $0 == 1
+    ${AndIf} ${FileExists} "${Path}"
+      ClearErrors
+      Delete "${Path}"
+      IfErrors failed
+    ${EndIf}
+  !endif
+!macroend
+
+!macro Menu Mode
+  !insertmacro Link ${Mode} Link1 "$SMPROGRAMS\${MENU_NAME}\DjView.lnk" "$INSTDIR\djview.exe" '' ""
+  !insertmacro Link ${Mode} Link2 "$SMPROGRAMS\${MENU_NAME}\$(Uninst_DIR)\$(Uninst_LNK).lnk" "$INSTDIR\uninst.exe" '' ""
+  !insertmacro Link ${Mode} Link3 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(WEB_LNK) Djvu.org.lnk" ${RUN_URL} '${URL_PAR} ${DJVUORG_WEB_SITE}' ${ICO_URL}
+  !insertmacro Link ${Mode} Link4 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(WEB_LNK) DjvuLibre.lnk" ${RUN_URL} '${URL_PAR} ${DJVULIBRE_WEB_SITE}' ${ICO_URL}
+  !insertmacro Link ${Mode} Link5 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(WEB_LNK) DjVuLibre $(WebDL_LNK).lnk" ${RUN_URL} '${URL_PAR} ${PRODUCT_DOWNLOAD_PAGE}' ${ICO_URL}
+  !insertmacro Link ${Mode} Link6 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Online documentation.lnk" ${RUN_URL} '${URL_PAR} ${PRODUCT_ONLINEHELP_PAGE}' ${ICO_URL}
+  !insertmacro Link ${Mode} Link7 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(Lic_TXT).lnk" "$INSTDIR\COPYING.txt" '' ""
+  !insertmacro Link ${Mode} Link8 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\DjVuLibre documentation.lnk" "$INSTDIR\djview.exe" '${DJVIEW_OPTS} "$INSTDIR\doc\djvulibre-book-en.djvu"' ''
+  !insertmacro Link ${Mode} Link9 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Specification of the DjVu format (v2).lnk" "$INSTDIR\djview.exe" '${DJVIEW_OPTS} "$INSTDIR\doc\djvu2spec.djvu"' ''
+  !insertmacro Link ${Mode} Link10 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Specification of the DjVu format (v3).lnk" "$INSTDIR\djview.exe" '${DJVIEW_OPTS} "$INSTDIR\doc\djvu3spec.djvu"' ''
+  !insertmacro Link ${Mode} Link11 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Specification of the DjVu format (changes).lnk" "$INSTDIR\doc\djvuchanges.txt" '' ""
+  !insertmacro Link ${Mode} Link12 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Lizardtech License Notes 2002.lnk" "$INSTDIR\djview.exe" '"$INSTDIR\doc\lizard2002.djvu"' ''
+  !insertmacro Link ${Mode} Link13 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Lizardtech License Notes 2007.lnk" "$INSTDIR\djview.exe" '"$INSTDIR\doc\lizard2007.djvu"' ''
+  ${If} $LANGUAGE == ${LANG_RUSSIAN}
+    !insertmacro Link ${Mode} Link14 "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(Doc_LNK) ${DJVULIBRE_NAME}.lnk" "$INSTDIR\djview.exe" '${DJVIEW_OPTS} "$INSTDIR\doc\djvulibre-book-ru.djvu"' ''
+  ${EndIf}
+!macroend
+
+!macro Desktop Mode
+  !insertmacro Link ${Mode} Link15 "$DESKTOP\DjView.lnk" "$INSTDIR\djview.exe" '' ""
+!macroend
+
+!macro Quick Mode
+  !insertmacro Link ${Mode} Link16 "$QUICKLAUNCH\DjView.lnk" "$INSTDIR\djview.exe" '' ""
+!macroend
+
 Section "-menuentries"
   SectionIn RO
-  DetailPrint "Creating menu entries"
-
-  ;clear old menu
-  rmdir /r "$SMPROGRAMS\${MENU_NAME}"
-
-  ;; all menu entries
-  LogSet on
   SetShellVarContext all
   CreateDirectory "$SMPROGRAMS\${MENU_NAME}"
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\DjView.lnk" "$INSTDIR\djview.exe"
   CreateDirectory "$SMPROGRAMS\${MENU_NAME}\$(Uninst_DIR)"
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Uninst_DIR)\$(Uninst_LNK).lnk" "$INSTDIR\uninst.exe"
   CreateDirectory "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)"
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(WEB_LNK) Djvu.org.lnk" ${RUN_URL} "${URL_PAR} ${DJVUORG_WEB_SITE}" ${ICO_URL} 0
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(WEB_LNK) DjvuLibre.lnk" ${RUN_URL} "${URL_PAR} ${DJVULIBRE_WEB_SITE}" ${ICO_URL} 0
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(WEB_LNK) DjVuLibre $(WebDL_LNK).lnk" ${RUN_URL} "${URL_PAR} ${PRODUCT_DOWNLOAD_PAGE}" ${ICO_URL} 0
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Online documentation.lnk" ${RUN_URL} "${URL_PAR} ${PRODUCT_ONLINEHELP_PAGE}" ${ICO_URL} 0
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(Lic_TXT).lnk" "$INSTDIR\COPYING.txt"
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\DjVuLibre documentation.lnk" "$INSTDIR\djview.exe" '${DJVIEW_OPTS} "$INSTDIR\doc\djvulibre-book-en.djvu"'
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Specification of the DjVu format (v2).lnk" "$INSTDIR\djview.exe" '${DJVIEW_OPTS} "$INSTDIR\doc\djvu2spec.djvu"'
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Specification of the DjVu format (v3).lnk" "$INSTDIR\djview.exe" '${DJVIEW_OPTS} "$INSTDIR\doc\djvu3spec.djvu"'
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Specification of the DjVu format (changes).lnk" "$INSTDIR\doc\djvuchanges.txt"
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Lizardtech License Notes 2002.lnk" "$INSTDIR\djview.exe" '"$INSTDIR\doc\lizard2002.djvu"'
-  CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\Lizardtech License Notes 2007.lnk" "$INSTDIR\djview.exe" '"$INSTDIR\doc\lizard2007.djvu"'
-  ${If} $Language == ${LANG_RUSSIAN}
-    CreateShortCut "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)\$(Doc_LNK) ${DJVULIBRE_NAME}.lnk" "$INSTDIR\djview.exe" '${DJVIEW_OPTS} "$INSTDIR\doc\djvulibre-book-ru.djvu"'
-  ${EndIf}
-  LogSet off
+  !insertmacro Menu install
 SectionEnd
 
 Section "$(secDesk)" scDesk
-  DetailPrint "Creating desktop shortcut"
   SetShellVarContext all
-  LogSet on
-  CreateShortCut "$DESKTOP\DjView.lnk" "$INSTDIR\djview.exe"
-  Logset off
-SectionEnd
-  
-Section /o "$(secQuick)" scQuick
-  DetailPrint "Creating quick launch shortcut"
-  SetShellVarContext all
-  LogSet on
-  CreateShortCut "$QUICKLAUNCH\DjView.lnk" "$INSTDIR\djview.exe"
-  LogSet off
+  !insertmacro Desktop install
 SectionEnd
 
+Section /o "$(secQuick)" scQuick
+  SetShellVarContext current
+  !insertmacro Quick install
+SectionEnd
 
 ; --- post install
 Section -Post
-  WriteUninstaller "$INSTDIR\uninst.exe"
-  WriteRegStr HKLM "${PRODUCT_DIR_REGKEY}" "" "$INSTDIR\djview.exe"
-  WriteRegStr HKLM "${PRODUCT_DIR_REGKEY}" "Path" "$INSTDIR"
-  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}  ${PRODUCT_VERSION}"
-  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "UninstallString" "$INSTDIR\uninst.exe"
+  WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}  ${PRODUCT_VERSION} (master2)"
   WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayIcon" "$INSTDIR\djview.exe,0"
   WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
   WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "URLInfoAbout" "${DJVULIBRE_WEB_SITE}"
   WriteRegStr ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
-  ;protect install log
-  Rename $INSTDIR\install.log $INSTDIR\uninstall.${PRODUCT_VERSION}
-  SetFileAttributes $INSTDIR\uninstall.${PRODUCT_VERSION} HIDDEN|READONLY|SYSTEM
-  ${If} $INST_LOG_REN == "1"
-    Rename $INSTDIR\install.kik $INSTDIR\install.log
-  ${EndIf}
   DetailPrint "-----------------------------------------------------------------------------------------------"
   DetailPrint "Installer NSI V.${NSI_VER} by Kravtsov Konstantin Ivanovich, Novokuznetsk, Russia."
   DetailPrint "-----------------------------------------------------------------------------------------------"
@@ -359,212 +389,18 @@ SectionEnd
 ;------------
 
 
-!define UnStrLoc "!insertmacro UnStrLoc"
-!macro UnStrLoc ResultVar String SubString StartPoint
-  Push "${String}"
-  Push "${SubString}"
-  Push "${StartPoint}"
-  Call un.StrLoc
-  Pop "${ResultVar}"
-!macroend
-
-Function un.StrLoc
-  ; After this point:
-  ;  $R0 = StartPoint (input)
-  ;  $R1 = SubString (input)
-  ;  $R2 = String (input)
-  ;  $R3 = SubStringLen (temp)
-  ;  $R4 = StrLen (temp)
-  ;  $R5 = StartCharPos (temp)
-  ;  $R6 = TempStr (temp)*/
-  ;Get input from user
-  Exch $R0
-  Exch
-  Exch $R1
-  Exch 2
-  Exch $R2
-  Push $R3
-  Push $R4
-  Push $R5
-  Push $R6
-  ;Get "String" and "SubString" length
-  StrLen $R3 $R1
-  StrLen $R4 $R2
-  ;Start "StartCharPos" counter
-  StrCpy $R5 0
-  ;Loop until "SubString" is found or "String" reaches its end
-  ${Do}
-    ;Remove everything before and after the searched part ("TempStr")
-    StrCpy $R6 $R2 $R3 $R5
-    ;Compare "TempStr" with "SubString"
-    ${If} $R6 == $R1
-      ${If} $R0 == `<`
-        IntOp $R6 $R3 + $R5
-        IntOp $R0 $R4 - $R6
-      ${Else}
-        StrCpy $R0 $R5
-      ${EndIf}
-      ${ExitDo}
-    ${EndIf}
-    ;If not "SubString", this could be "String"'s end
-    ${If} $R5 >= $R4
-      StrCpy $R0 ``
-      ${ExitDo}
-    ${EndIf}
-    ;If not, continue the loop
-    IntOp $R5 $R5 + 1
-  ${Loop}
-  ;Return output to user
-  Pop $R6
-  Pop $R5
-  Pop $R4
-  Pop $R3
-  Pop $R2
-  Exch
-  Pop $R1
-  Exch $R0
-FunctionEnd
-
-Function un.RemoveFiles
-  Exch $R7 ;get  path+filename uninstall log
-  push $0 ;$0 - uninstall log file var
-  push $1 ; string readed from file
-  push $2 ; string cutted from $1
-  push $3 ; int - found str location by StrLoc
-  push $4 ; counter
-  push $5 ; extracted filename
-  push $R8 ; original log size
-  DetailPrint "Removing Files.."
-  ${If} ${FileExists} "$R7"
-    ClearErrors
-    FileOpen $0 "$R7" "r"
-    IfErrors bad_log
-
-    ; Preflight the same handle before deleting anything. Require a complete
-    ; read and a file record for a core component of the combined package.
-    FileSeek $0 0 END $R8
-    IfErrors close_bad_log
-    StrCmp $R8 0 close_bad_log
-    FileSeek $0 0 SET
-    IfErrors close_bad_log
-    StrCpy $4 0
-  scan_log:
-    FileSeek $0 0 CUR $2
-    IfErrors close_bad_log
-    StrCmp $2 $R8 scan_done
-    FileRead $0 $1
-    IfErrors close_bad_log
-    StrCpy $2 $1 11
-    StrCmp $2 "File: wrote" 0 scan_log
-    ${UnStrLoc} $3 $1 " to " ">"
-    StrCmp $3 "" close_bad_log
-    StrCpy $2 $1 "" $3
-    StrCmp $2 ' to "$INSTDIR\djview.exe"$\r$\n' core_record
-    StrCmp $2 ' to "$INSTDIR\libdjvulibre.dll"$\r$\n' 0 scan_log
-  core_record:
-    StrCpy $4 1
-    Goto scan_log
-  scan_done:
-    StrCmp $4 1 0 close_bad_log
-    FileSeek $0 0 SET
-    IfErrors close_bad_log
-
-    ${Do}
-      ClearErrors
-      FileRead $0 $1
-      ${If} ${Errors}
-         ClearErrors
-         FileSeek $0 0 CUR $2
-         IfErrors close_bad_log
-         StrCmp $2 $R8 0 close_bad_log
-         ${ExitDo}
-      ${EndIf}
-      StrCpy $2 $1 11
-      ${If} $2 == "File: wrote"
-        ${UnStrloc} $3 $1 " to " ">"
-        Intop $3 $3 + 5
-        StrCpy $5 $1 -3 $3
-        Delete  /REBOOTOK "$5"
-      ${ElseIf} $2 == "CreateShort"
-        ${UnStrloc} $3 $1 ', in: ' ">"
-        Intop $3 $3 - 22
-        StrCpy $5 $1 $3 22
-        Delete /REBOOTOK "$5"
-      ${EndIf}
-    ${Loop}
-    SetDetailsPrint both
-    ;prepare file
-    ClearErrors
-    FileSeek $0 0 SET
-    IfErrors close_bad_log
-    ;set counter
-    strcpy $4 0
-    ${Do}
-      ClearErrors
-      FileRead $0 $1
-      ${If} ${Errors}
-         ClearErrors
-         FileSeek $0 0 CUR $2
-         IfErrors close_bad_log
-         StrCmp $2 $R8 0 close_bad_log
-         ${ExitDo}
-      ${EndIf}
-      StrCpy $2 $1 -2 -10
-      ${If} $2 == " created"
-        ${UnStrloc} $3 $1 " created" ">"
-        Intop $3 $3 - 18
-        StrCpy $5 $1 $3 18
-        push $5
-        Intop $4 $4 + 1
-      ${EndIf}
-    ${Loop}
-    ${ForEach} $COUNT $4 1 - 1
-      POP $5
-      RmDir  /REBOOTOK "$5"
-    ${Next}
-    FileClose $0
-  ${Else}
-    Goto bad_log
-  ${EndIf}
-  pop $R8
-  pop $5 ; extracted filename
-  pop $4 ; counter
-  pop $3 ; int - found str location by StrLoc
-  pop $2 ; string cutted from $1
-  pop $1 ; string readed from file
-  pop $0 ;$0 - uninstall log file var
-  pop $R7 ; path+filename uninstall log
-  Return
-
-  close_bad_log:
-    FileClose $0
-  bad_log:
-    DetailPrint "Cannot verify the installation log. Uninstall stopped."
-    SetErrorLevel 1
-    Quit
-FunctionEnd
-
-
 Function un.RegisterExt
-; Kravtsov Konstantin Ivanovich (C) 2013
-; restore assoc from uninst key
-; check if restore really need
   Pop $Djvu_EXT
-  ClearErrors
   ReadRegStr $TMP_EXT HKLM "${CLASSES}$Djvu_EXT" ""
-  ${IfNot} ${Errors}
-     ${If} "$TMP_EXT" == ${FILEID}
-       ClearErrors
-       ReadRegStr $TMP_EXT HKLM "${CLASSES}$Djvu_EXT" ${BACKUP_EXT}
-       ${IfNot} ${Errors}
-         ${If} "$TMP_EXT" == "${NO_EXT}"
-           WriteRegStr HKLM "${CLASSES}$Djvu_EXT" "" ""
-         ${Else}
-           WriteRegStr HKLM "${CLASSES}$Djvu_EXT" "" $TMP_EXT
-         ${EndIf}
-         DeleteRegValue HKLM "${CLASSES}$Djvu_EXT" ${BACKUP_EXT}
-       ${EndIf}
-     ${EndIf}
+  ; Preserve a handler selected by the user after installing DjView.
+  ${If} $TMP_EXT == "${FILEID}"
+    ClearErrors
+    ReadRegStr $TMP_EXT HKLM "${PRODUCT_UNINST_KEY}" "Previous$Djvu_EXT"
+    ${If} ${Errors}
+      DeleteRegValue HKLM "${CLASSES}$Djvu_EXT" ""
+    ${Else}
+      WriteRegStr HKLM "${CLASSES}$Djvu_EXT" "" "$TMP_EXT"
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -574,47 +410,71 @@ Function un.onUninstSuccess
 FunctionEnd
 
 Function un.onInit
+  ReadRegStr $0 HKLM "${PRODUCT_UNINST_KEY}" "PackageID"
+  StrCmp $0 "${PACKAGE_ID}" 0 mismatch
+  ReadRegStr $0 HKLM "${PRODUCT_UNINST_KEY}" "InstallLocation"
+  StrCmp $0 $INSTDIR 0 mismatch
+  ReadRegStr $0 HKLM "${PRODUCT_UNINST_KEY}" "NSIS:Language"
+  StrCmp $0 ${LANG_ENGLISH} matched
+  StrCmp $0 ${LANG_RUSSIAN} matched
+  StrCmp $0 ${LANG_SPANISH} matched mismatch
+matched:
+  StrCpy $LANGUAGE $0
   IfSilent +3
   MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2 $(Uninst_MSG) IDYES +2
   Abort
+  Return
+mismatch:
+  SetErrorLevel 1
+  Abort $(Mismatch)
 FunctionEnd
 
 Section Uninstall
+  SetOutPath "$TEMP"
+  !insertmacro PackageFiles RemoveFile
+  !insertmacro RemoveDirectories RemoveDirectory
   SetShellVarContext all
-  IfSilent +2
-  SetDetailsPrint both
-  ;; remove all files
-  push $INSTDIR\uninstall.${PRODUCT_VERSION}
-  Call un.RemoveFiles
-  SetFileAttributes $INSTDIR\uninstall.${PRODUCT_VERSION} NORMAL
-  Delete "$INSTDIR\uninstall.${PRODUCT_VERSION}"
-  Delete "$INSTDIR\uninst.exe"
-  RMDir "$INSTDIR"
-  ;; clean registry
-  DeleteRegKey HKLM "${PRODUCT_DIR_REGKEY}"
-  DeleteRegKey HKLM "${CLASSES}${FILEID}"
-  DeleteRegKey HKLM "${CLASSES}Applications\djview.exe"
-  DeleteRegValue HKLM "${CLASSES}.djvu\OpenWithProgIDs" "${FILEID}"
-  DeleteRegValue HKLM "${CLASSES}.djv\OpenWithProgIDs" "${FILEID}"
-;if no windjview key  - delete openwithprogid
-  ClearErrors
-  ReadRegStr $TMP_EXT HKCR "DjVu.Document" ""
-  ${If} ${Errors}
-  DeleteRegValue HKLM "${CLASSES}.djv\OpenWithProgids" "DjVu.Document"
-  DeleteRegValue HKLM "${CLASSES}.djvu\OpenWithProgids" "DjVu.Document"
+  !insertmacro Menu remove
+  !insertmacro Desktop remove
+  RMDir "$SMPROGRAMS\${MENU_NAME}\$(Doc_DIR)"
+  RMDir "$SMPROGRAMS\${MENU_NAME}\$(Uninst_DIR)"
+  RMDir "$SMPROGRAMS\${MENU_NAME}"
+  SetShellVarContext current
+  !insertmacro Quick remove
+
+  ReadRegDWORD $0 HKLM "${PRODUCT_UNINST_KEY}" "Associations"
+  ${If} $0 == 1
+    Push ".djvu"
+    Call un.RegisterExt
+    Push ".djv"
+    Call un.RegisterExt
   ${EndIf}
-
-
-  Push ".djvu"
-  Call un.RegisterExt
-  Push ".djv"
-  Call un.RegisterExt
-  ;; clean uninstall key
-  DeleteRegKey ${PRODUCT_UNINST_ROOT_KEY} "${PRODUCT_UNINST_KEY}"
-;  SetAutoClose true
-  DetailPrint "-----------------------------------------------------------------------------------------------"
-  DetailPrint "DjVuLibre installer script V.${NSI_VER} by Kravtsov Konstantin Ivanovich, Novokuznetsk, Russia."
-  DetailPrint "-----------------------------------------------------------------------------------------------"
+  ReadRegStr $0 HKLM "${PRODUCT_DIR_REGKEY}" ""
+  ${If} $0 == "$INSTDIR\djview.exe"
+    DeleteRegKey HKLM "${PRODUCT_DIR_REGKEY}"
+  ${EndIf}
+  ReadRegStr $0 HKLM "${CLASSES}${FILEID}\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\djview.exe" "%1"'
+    DeleteRegKey HKLM "${CLASSES}${FILEID}"
+    DeleteRegValue HKLM "${CLASSES}.djvu\OpenWithProgIDs" "${FILEID}"
+    DeleteRegValue HKLM "${CLASSES}.djv\OpenWithProgIDs" "${FILEID}"
+  ${EndIf}
+  ReadRegStr $0 HKLM "${CLASSES}Applications\djview.exe\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\djview.exe" "%1"'
+    DeleteRegKey HKLM "${CLASSES}Applications\djview.exe"
+  ${EndIf}
+  ClearErrors
+  Delete "$INSTDIR\uninst.exe"
+  IfErrors failed
+  RMDir "$INSTDIR"
+  ClearErrors
+  DeleteRegKey HKLM "${PRODUCT_UNINST_KEY}"
+  IfErrors failed
+  Goto done
+failed:
+  SetErrorLevel 1
+  Abort $(RemoveFailed)
+done:
 SectionEnd
 
 !include "djvulibrelang-ru.nsh"

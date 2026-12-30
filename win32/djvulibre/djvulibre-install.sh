@@ -1,114 +1,73 @@
 #!/bin/sh
+# Stage the historical x86 Qt 5 package for the master2 NSIS builder.
+set -eu
 
 c=/c
-qtdir=$c/Qt/5.15.1/msvc2019
-djdir=$HOME/djvu/djvulibre-3.5
-dwdir=$djdir/win32/djvulibre/Release
-djsrc=$HOME/djvu/djvulibre-djview/src
+qtdir=${QTDIR:-$c/Qt/5.15.1/msvc2019}
+djdir=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+dwdir=${DJVU_RELEASE:-$djdir/win32/djvulibre/Release}
+djsrc=${DJVIEW_SRC:-$HOME/djvu/djvulibre-djview/src}
 msvc="$c/Program Files/Microsoft Visual Studio/2019/Community/VC"
-msredist="$msvc/Redist/MSVC/14.23.27820/vcredist_x86.exe"
-ssl="$c/Qt/Tools/OpenSSL/win_x86_pre/lib*-1_1.dll"
+msredist=${VCREDIST:-$msvc/Redist/MSVC/14.23.27820/vcredist_x86.exe}
+ssldir=${OPENSSL_BIN:-$c/Qt/Tools/OpenSSL/win_x86_pre}
 
-target=$HOME/djvu/DjVuLibre
+target=${1:-$HOME/djvu/DjVuLibre}
+# Never mix an earlier build, logs or unrelated files into the removal list.
+mkdir "$target"
+target=$(CDPATH='' cd -- "$target" && pwd)
 
-if [ ! -d $target ] ; then
-    mkdir $target
-fi
-
-function run() {
-    echo "$@"
-    "$@"
-    if test $? -ne 0 ; then
-      echo "FAILED: " "$@"
-    fi
-}
-
-## Djvulibre tools
-echo ---- DjVuLibre tools
-
-djexe="bzz.exe c44.exe cjb2.exe cpaldjvu.exe csepdjvu.exe
-       ddjvu.exe djvm.exe djvmcvt.exe djvudump.exe djvuextract.exe 
-       djvumake.exe djvups.exe djvused.exe djvutoxml.exe
-       djvutxt.exe djvuxmlparser.exe"
-djdll="libdjvulibre.dll libjpeg.dll libtiff.dll libz.dll"
-for n in $djdll $djexe ; do 
-    run cp $dwdir/$n $target ; done
-
-## Qt libs
-echo ---- Qt libs
-
-qtdll="Qt5Core.dll Qt5Gui.dll Qt5Widgets.dll Qt5Network.dll Qt5OpenGL.dll Qt5PrintSupport.dll"
-qtplug="platforms styles imageformats"
-for n in $qtdll ; do 
-    run cp $qtdir/bin/$n $target ; done
-test -d $target/plugins || run mkdir $target/plugins
-for n in $qtplug ; do 
-    test -d $target/plugins/$n || run mkdir $target/plugins/$n 
-    for m in $qtdir/plugins/$n/*.dll ; do
-        run cp $m $target/plugins/$n ; done
-    run chmod 0755 $target/plugins/$n/*.dll 
-    for m in $target/plugins/$n/*.dll; do
-	md="`dirname $m`/`basename $m .dll`d.dll"
-	test -r $md && run rm $md
+for name in bzz c44 cjb2 cpaldjvu csepdjvu ddjvu djvm djvmcvt djvudump \
+            djvuextract djvumake djvups djvused djvuserve djvutoxml djvutxt djvuxmlparser
+do
+    cp "$dwdir/$name.exe" "$target/"
+done
+for name in libdjvulibre libjpeg libtiff libz; do
+    cp "$dwdir/$name.dll" "$target/"
+done
+for name in Qt5Core Qt5Gui Qt5Widgets Qt5Network Qt5OpenGL Qt5PrintSupport; do
+    cp "$qtdir/bin/$name.dll" "$target/"
+done
+for group in platforms styles imageformats; do
+    dest="$target/plugins/$group"
+    mkdir -p "$dest"
+    for plugin in "$qtdir/plugins/$group/"*.dll; do
+        # Debug plugins have a matching release file without the final d.
+        case "$plugin" in
+            */imageformats/qsvg*) continue ;;
+            *d.dll) if test -f "${plugin%d.dll}.dll"; then continue; fi ;;
+        esac
+        cp "$plugin" "$dest/"
     done
 done
-    run rm $target/plugins/imageformats/qsvg*
-run find $target -name '*.dll' -exec chmod 0755 {} \;
+printf '[Paths]\n' > "$target/qt.conf"
+cp "$msredist" "$target/vcredist_x86.exe"
+cp "$ssldir/"lib*-1_1.dll "$target/"
+find "$target" -name '*.dll' -exec chmod 0755 {} +
 
-echo '[Paths]' > $target/qt.conf
+mkdir -p "$target/share" "$target/include/libdjvu" "$target/doc"
+cp -R "$djdir/share/djvu" "$target/share/"
+cp "$dwdir/libdjvulibre.lib" "$target/"
+cp "$djdir/libdjvu/miniexp.h" "$djdir/libdjvu/ddjvuapi.h" "$target/include/libdjvu/"
 
-## MS libs
-echo ---- MS libs
-
-for n in "$msredist" ; do
-    run cp "$n" $target; done
-
-## DjVuLibre shared files
-echo ---- DjVuLibre shared files
-
-test -d $target/share || mkdir $target/share
-run cp -r $djdir/share/djvu $target/share
-run find $target/share -name CVS -exec rm -rf {} \; -prune
-
-## DjVuLibre dev files
-echo ---- DjVuLibre dev files
-
-run cp $dwdir/libdjvulibre.lib $target
-test -d $target/include || run mkdir $target/include
-test -d $target/include/libdjvu || run mkdir $target/include/libdjvu
-run cp $djdir/libdjvu/miniexp.h $target/include/libdjvu
-run cp $djdir/libdjvu/ddjvuapi.h $target/include/libdjvu
-
-## DjView exe
-echo ---- DjView exe
-
-if test -r $dwdir/djview.exe ; then
-  run cp $dwdir/djview.exe $target
+if test -r "$dwdir/djview.exe"; then
+    cp "$dwdir/djview.exe" "$target/"
 else
-  run cp $djsrc/release/djview.exe $target
+    cp "$djsrc/release/djview.exe" "$target/"
 fi
-( cd $djsrc; run $qtdir/bin/lrelease djview.pro )
-test -d $target/share/djvu/djview4 || run mkdir $target/share/djvu/djview4
-run cp $djsrc/*.qm $target/share/djvu/djview4
-run cp $qtdir/translations/qt_*.qm  $target/share/djvu/djview4
-run chmod 0644 $target/share/djvu/djview4/qt*.qm
-run rm -f $target/share/djvu/djview4/qt_help_*.qm
-
-## OpenSSL
-
-for n in $ssl ; do
-   run cp "$n" "$target"
+(cd "$djsrc" && "$qtdir/bin/lrelease" djview.pro)
+translations="$target/share/djvu/djview4"
+mkdir -p "$translations"
+cp "$djsrc/"*.qm "$translations/"
+for qm in "$qtdir/translations/"qt_*.qm; do
+    case "$qm" in */qt_help_*) continue ;; esac
+    cp "$qm" "$translations/"
 done
+chmod 0644 "$translations/"*.qm
 
-## Doc
-echo ---- Doc
-
-run cp $djdir/win32/djvulibre/djvulibre.nsi $target
-run cp $djdir/win32/djvulibre/djvulibre*.nsh $target
-
-test -d $target/doc || run mkdir $target/doc
-run cp $djdir/doc/*.djvu $target/doc
-run cp $djdir/doc/*.txt $target/doc
-run unix2dos $target/doc/*.txt
-run cp $djdir/COPYING $target/COPYING.txt
-run unix2dos $target/COPYING.txt
+cp "$djdir/win32/djvulibre/djvulibre.nsi" "$djdir/win32/djvulibre/"djvulibrelang-*.nsh "$target/"
+cp "$djdir/doc/"*.djvu "$djdir/doc/"*.txt "$target/doc/"
+cp "$djdir/COPYING" "$target/COPYING.txt"
+cp "$djdir/COPYRIGHT" "$target/COPYRIGHT.txt"
+# Convert the staged copies only. GNU sed is supplied by MSYS2.
+sed -i 's/\r*$//;s/$/\r/' "$target/doc/"*.txt "$target/COPYING.txt" "$target/COPYRIGHT.txt"
+printf 'Staged package in %s\n' "$target"
