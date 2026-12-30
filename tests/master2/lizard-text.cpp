@@ -3,6 +3,11 @@
 #include "config.h"
 #include "ByteStream.h"
 #include "DjVuAnno.h"
+#include "DjVuDocument.h"
+#include "DjVuImage.h"
+#include "DjVuInfo.h"
+#include "DjVuToPS.h"
+#include "IFFByteStream.h"
 #include "DjVuMessageLite.h"
 #include "GMapAreas.h"
 #include "XMLTags.h"
@@ -121,6 +126,29 @@ void expressions()
         "read the expression after a malformed string");
 }
 
+void catalogue_entries()
+{
+  // Lookup must prefer the last named entry across all BODY elements.
+  const char source[] = "<ROOT><BODY><MESSAGE name=\"title\" value=\"first\"/>"
+    "<MESSAGE value=\"unnamed\"/></BODY><BODY>"
+    "<MESSAGE NAME=\"title\" number=\"9\" value=\"%0!d! &amp; %1!s!\"/>"
+    "<MESSAGE name=\"plain\">\nA &amp; B</MESSAGE></BODY></ROOT>";
+  GP<lt_XMLTags> root = lt_XMLTags::create(ByteStream::create(source, sizeof(source)-1));
+  GMap<GUTF8String, GP<lt_XMLTags> > entries;
+  lt_XMLTags::get_Maps("MESSAGE", "name", root->get_Tags("BODY"), entries);
+  check(entries.size() == 2 && entries.contains("title") && entries.contains("plain"),
+        "catalogue keys across sections");
+  check(entries["title"]->get_args()["number"] == "9", "last named entry wins");
+  GP<ByteStream> copy = ByteStream::create();
+  root->write(*copy);
+  copy->seek(0);
+  DjVuMessageLite::AddByteStreamLater(copy);
+  const DjVuMessageLite &messages = DjVuMessageLite::create_lite();
+  check(messages.LookUp(ERR_MSG("title") "\titem") == "9 & item",
+        "escaped value and message number survive XML serialization");
+  check(messages.LookUp(ERR_MSG("plain")) == "A & B", "catalogue text without a value attribute");
+}
+
 void message_fields()
 {
   const char xml[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
@@ -165,6 +193,107 @@ void annotation_geometry()
         copy->zoom == anno->zoom, "alignment and zoom round trip");
 }
 
+void annotation_fields()
+{
+  // Scalar settings take the last entry. Metadata merges by key and XMP
+  // takes the first valid string. Malformed lists are skipped independently.
+  const char source[] =
+    "(background #123ABC)(zoom page)(zoom d125)(mode color)(mode bw)(align left bottom)"
+    "(metadata (Title \"Old\") (Author \"A\\\"B\"))"
+    "(metadata (Invalid 1) (Ignored \"bad\"))"
+    "(metadata (Title \"New\"))"
+    "(xmp 2)(xmp \"first\")(xmp \"second\")";
+  GP<DjVuANT> anno = DjVuANT::create();
+  anno->decode(*ByteStream::create(source, sizeof(source)-1));
+  check(anno->bg_color == 0x123abc && anno->zoom == 125 && anno->mode == DjVuANT::MODE_BW &&
+        anno->hor_align == DjVuANT::ALIGN_LEFT && anno->ver_align == DjVuANT::ALIGN_BOTTOM,
+        "Annotation scalar precedence");
+  check(anno->metadata.size() == 2 && anno->metadata["Title"] == "New" &&
+        anno->metadata["Author"] == "A\"B" && anno->xmpmetadata == "first",
+        "Metadata key override and XMP order");
+  const char extra[] = "(zoom width)(align top right)(metadata (Title \"Merged\"))(xmp \"later\")";
+  anno->merge(*ByteStream::create(extra, sizeof(extra)-1));
+  check(anno->zoom == DjVuANT::ZOOM_WIDTH && anno->hor_align == DjVuANT::ALIGN_UNSPEC &&
+        anno->ver_align == DjVuANT::ALIGN_UNSPEC && anno->metadata["Title"] == "Merged" &&
+        anno->metadata["Author"] == "A\"B" && anno->xmpmetadata == "first",
+        "Annotation merge and invalid alignment axes");
+}
+
+void invalid_annotation_options()
+{
+  GP<DjVuANT> anno = DjVuANT::create();
+  const char invalid[] = "(zoom 7)(mode color bw)(background no color)(align left)";
+  anno->decode(*ByteStream::create(invalid, sizeof(invalid)-1));
+  check(anno->zoom == DjVuANT::ZOOM_UNSPEC && anno->mode == DjVuANT::MODE_UNSPEC &&
+        anno->bg_color == 0xffffffff && anno->hor_align == DjVuANT::ALIGN_UNSPEC &&
+        anno->ver_align == DjVuANT::ALIGN_UNSPEC, "Malformed scalar defaults");
+}
+
+template<class Print>
+void expect_print_error(Print print, const char *reason)
+{
+  G_TRY {
+    print();
+  } G_CATCH(ex) {
+    if (std::strstr(ex.get_cause(), reason))
+      return;
+    G_RETHROW;
+  } G_ENDCATCH;
+  G_THROW(reason);
+}
+
+void print_inputs()
+{
+  DjVuToPS printer;
+  GP<ByteStream> out = ByteStream::create();
+  const GRect frame(0, 0, 32, 48);
+  expect_print_error([&] { printer.print(*out, GP<DjVuImage>(), frame, frame); },
+                     "DjVuToPS.empty_image");
+  expect_print_error([&] { printer.print(*out, DjVuImage::create(), GRect(), frame); },
+                     "DjVuToPS.empty_rect");
+  GP<ByteStream> data = ByteStream::create();
+  GP<IFFByteStream> iff = IFFByteStream::create(data);
+  iff->put_chunk("FORM:DJVU", true);
+  iff->put_chunk("INFO");
+  GP<DjVuInfo> info = DjVuInfo::create();
+  info->width = 32;
+  info->height = 48;
+  info->encode(*iff->get_bytestream());
+  iff->close_chunk();
+  iff->close_chunk();
+  data->seek(0);
+  GP<DjVuDocument> doc = DjVuDocument::create(data);
+  doc->wait_for_complete_init();
+  check(doc->is_init_ok(), "PostScript input");
+  printer.options.set_format(DjVuToPS::Options::EPS);
+  expect_print_error([&] { printer.print(*out, doc, "1,1"); }, "DjVuToPS.only_one_page");
+  expect_print_error([&] { printer.print(*out, doc, "0"); }, "DjVuToPS.no_image");
+  check(!out->size(), "Validate EPS source before writing its header");
+}
+
+void polygon_map()
+{
+  const int x[] = {2, 8, 6}, y[] = {3, 5, 11};
+  GP<GMapPoly> poly = GMapPoly::create(x, y, 3);
+  poly->url = "#2";
+  poly->comment = "A&B";
+  GP<DjVuANT> anno = DjVuANT::create();
+  anno->map_areas.append(GP<GMapArea>(poly));
+  const GUTF8String map = anno->get_xmlmap("A&B", 20);
+  check(std::strstr(map, "<MAP name=\"A&amp;B\" >\n") &&
+        std::strstr(map, "coords=\"2,16,8,14,6,8\"") &&
+        std::strstr(map, "alt=\"A&amp;B\"") && std::strstr(map, "href=\"#2\""),
+        "Polygon XML origin, vertex order and escaping");
+  GP<ByteStream> out = ByteStream::create();
+  anno->writeMap(*out, "A&B", 20);
+  out->seek(0);
+  check(out->getAsUTF8() == map, "String and stream map writers");
+  GP<DjVuANT> copy = anno->copy();
+  poly->move_vertex(0, 3, 4);
+  check(copy->get_xmlmap("A&B", 20) == map && anno->get_xmlmap("A&B", 20) != map,
+        "Deep copy of annotation vertices");
+}
+
 void links()
 {
   const char data[] =
@@ -198,8 +327,13 @@ int main()
     unicode();
     expressions();
     message_fields();
+    catalogue_entries();
     links();
     annotation_geometry();
+    annotation_fields();
+    invalid_annotation_options();
+    polygon_map();
+    print_inputs();
   } G_CATCH(ex) {
     std::fprintf(stderr, "%s\n", ex.get_cause());
     return 1;

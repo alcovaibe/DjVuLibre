@@ -2,9 +2,12 @@
 #include "config.h"
 #include "ByteStream.h"
 #include "DataPool.h"
+#include "DjVmDir0.h"
 #include "DjVmDoc.h"
+#include "DjVmNav.h"
 #include "DjVuDocument.h"
 #include "DjVuInfo.h"
+#include "DjVuNavDir.h"
 #include "IFFByteStream.h"
 #include <cstdio>
 #include <cstring>
@@ -74,6 +77,118 @@ void directory_positions()
         "renumber pages across non-page components");
 }
 
+void legacy_directory()
+{
+  GP<DjVmDir0> dir = DjVmDir0::create();
+  dir->add_file("a", true, 64, 10);
+  dir->add_file("dict", false, 74, 20);
+  GP<ByteStream> bytes = ByteStream::create();
+  dir->encode(*bytes);
+  check(bytes->size() == 27 && bytes->size() == dir->get_size(), "DIR0 serialized size");
+  bytes->seek(0);
+  GP<DjVmDir0> copy = DjVmDir0::create();
+  copy->add_file("old", false);
+  copy->decode(*bytes);
+  check(copy->get_files_num() == 2 && !copy->get_file("old") && !copy->get_file(2) &&
+        copy->get_file("a") == copy->get_file(0) && copy->get_file("a")->iff_file &&
+        copy->get_file(1)->name == "dict" && !copy->get_file(1)->iff_file &&
+        copy->get_file(1)->offset == 74 && copy->get_file(1)->size == 20,
+        "DIR0 record order, flags and replacement");
+  bool rejected = false;
+  G_TRY { copy->add_file("nested/file", true); }
+  G_CATCH(ex) { rejected = std::strstr(ex.get_cause(), "DjVmDir0.no_slash"); }
+  G_ENDCATCH;
+  check(rejected && copy->get_files_num() == 2, "Reject DIR0 paths before insertion");
+}
+
+void navigation_directory()
+{
+  const char pages[] = "one.djvu\n\ntwo pages.djvu\none.djvu\nlast.djvu";
+  const GURL::UTF8 index("https://host/doc/index.djvu");
+  GP<DjVuNavDir> dir = DjVuNavDir::create(*ByteStream::create(pages, sizeof(pages)-1), index);
+  const GURL::UTF8 second("https://host/doc/two%20pages.djvu");
+  check(dir->get_pages_num() == 3 && dir->page_to_url(1) == second &&
+        dir->url_to_page(second) == 1 && dir->name_to_page("last.djvu") == 2 &&
+        dir->name_to_page("unknown") == -1 && dir->url_to_page(index) == -1,
+        "Navigation deduplication, final line and reverse indexes");
+  dir->insert_page(1, "extra");
+  check(dir->page_to_name(2) == "two pages.djvu" && dir->name_to_page("extra") == 1,
+        "Insert a navigation entry");
+  dir->delete_page(1);
+  dir->insert_page(-1, "end");
+  GP<ByteStream> out = ByteStream::create();
+  dir->encode(*out);
+  out->seek(0);
+  check(out->getAsUTF8() == "one.djvu\ntwo pages.djvu\nlast.djvu\nend\n",
+        "Navigation line order and separators");
+  char line[1024] = {};
+  std::memset(line, 'x', sizeof(line));
+  bool rejected = false;
+  G_TRY { dir->decode(*ByteStream::create(line, sizeof(line))); }
+  G_CATCH(ex) { rejected = std::strstr(ex.get_cause(), "DjVuNavDir.long_line"); }
+  G_ENDCATCH;
+  check(rejected && dir->get_pages_num() == 4, "Reject overlong navigation lines before replacing pages");
+}
+
+void bookmarks()
+{
+  typedef DjVmNav::DjVuBookMark Mark;
+  GP<DjVmNav> nav = DjVmNav::create();
+  nav->append(Mark::create(1, "Part", "#top"));
+  nav->append(Mark::create(0, "Intro", "#1"));
+  GP<ByteStream> bytes = ByteStream::create();
+  nav->encode(bytes);
+  bytes->seek(0);
+  GP<DjVmNav> copy = DjVmNav::create();
+  copy->append(Mark::create(0, "old", "#0"));
+  copy->decode(bytes);
+  GP<Mark> mark;
+  check(copy->getBookMarkCount() == 2 && copy->getBookMark(mark, 0) &&
+        mark->count == 1 && mark->displayname == "Part" && mark->url == "#top" &&
+        copy->getBookMark(mark, 1) && mark->count == 0 && mark->url == "#1" &&
+        !copy->getBookMark(mark, 2) && !mark, "NAVM order, child counts and lookup miss");
+  GP<ByteStream> dump = ByteStream::create();
+  copy->dump(dump);
+  dump->seek(0);
+  check(dump->getAsUTF8() ==
+        "2 bookmarks:\n\n  count=1\n  (4) Part\n  (4) #top\n\n  count=0\n  (5) Intro\n  (2) #1\n",
+        "NAVM text dump");
+}
+
+void directory_names()
+{
+  typedef DjVmDir::File File;
+  GP<DjVmDoc> doc = DjVmDoc::create();
+  GP<File> a = File::create("upper.djvu", "Page.djvu", "Upper", File::PAGE);
+  GP<File> b = File::create("lower.djvu", "page.djvu", "Lower", File::PAGE);
+  doc->insert_file(a, page());
+  doc->insert_file(b, page());
+  GP<DjVmDir> dir = doc->get_djvm_dir();
+  GPList<File> files = dir->resolve_duplicates(false);
+  check(files.size() == 2 && a->get_save_name() == "Page.djvu" &&
+        b->get_save_name() == "lower.djvu", "case collision uses the second load name");
+  GP<ByteStream> index = ByteStream::create();
+  doc->write_index(index);
+  check(a->offset == 0 && b->offset == 0 && a->size > 0 && b->size > 0,
+        "an indirect directory stores lengths without offsets");
+  index->seek(0);
+  GP<IFFByteStream> iff = IFFByteStream::create(index);
+  GUTF8String id;
+  check(iff->get_chunk(id) && id == "FORM:DJVM" && iff->get_chunk(id) && id == "DIRM",
+        "indirect directory header");
+  GP<DjVmDir> decoded = DjVmDir::create();
+  decoded->decode(iff->get_bytestream());
+  check(decoded->is_indirect() && decoded->get_pages_num() == 2 &&
+        decoded->page_to_file(0)->get_title() == "Upper" &&
+        decoded->page_to_file(1)->get_title() == "Lower", "indirect directory ordering");
+  iff->close_chunk();
+  iff->close_chunk();
+  GP<ByteStream> bundle = ByteStream::create();
+  doc->write(bundle);
+  check(a->offset > 0 && b->offset >= a->offset + a->size && !(b->offset & 1),
+        "reusing the indirect records for a bundle recomputes offsets");
+}
+
 void reserved_names()
 {
   typedef DjVmDir::File File;
@@ -121,6 +236,10 @@ int main()
   G_TRY {
     sparse_reads();
     directory_positions();
+    legacy_directory();
+    navigation_directory();
+    bookmarks();
+    directory_names();
     reserved_names();
   } G_CATCH(ex) {
     std::fprintf(stderr, "%s\n", ex.get_cause());

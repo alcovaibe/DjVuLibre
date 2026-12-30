@@ -2,9 +2,11 @@
 // Exercise the codecs directly, independently of CLI format conversion.
 #include "config.h"
 #include "BSByteStream.h"
+#include "DjVuPalette.h"
 #include "GBitmap.h"
 #include "GPixmap.h"
 #include "GRect.h"
+#include "IFFByteStream.h"
 #include "IW44Image.h"
 #include "JB2Image.h"
 #include "MMRDecoder.h"
@@ -146,6 +148,176 @@ void pixmap()
   check(truncated, "Short PPM scanline");
 }
 
+template<size_t N>
+void check_stream(const GP<ByteStream> &stream, const char (&expected)[N], const char *why)
+{
+  char data[N];
+  stream->seek(0);
+  check(stream->size() == N-1 && stream->readall(data, N-1) == N-1 &&
+        !std::memcmp(data, expected, N-1), why);
+}
+
+void bitmap_formats()
+{
+  const char ascii[] = "P2\n3 2\n65535\n0 32768 65535\n65535 0 32768\n";
+  const char binary[] = "P5\n3 2\n65535\n\0\0\x80\0\xff\xff\xff\xff\0\0\x80\0";
+  GP<GBitmap> text = GBitmap::create(*ByteStream::create(ascii, sizeof(ascii)-1), 3);
+  GP<GBitmap> raw = GBitmap::create(*ByteStream::create(binary, sizeof(binary)-1), 2);
+  for (int row = 0; row < 2; ++row)
+    check(!std::memcmp((*text)[row], (*raw)[row], 3), "16-bit bitmap input");
+  GP<ByteStream> out = ByteStream::create();
+  text->save_pgm(*out, 1);
+  check_stream(out, "P5\n3 2\n255\n\0\x80\xff\xff\0\x80", "PGM binary output");
+  out = ByteStream::create();
+  raw->save_pgm(*out, 0);
+  check_stream(out, "P2\n3 2\n255\n0 128 255 \n255 0 128 \n", "PGM text output");
+
+  const char eight[] = "P5\n3 1\n15\n\0\x07\xff";
+  GP<GBitmap> low = GBitmap::create(*ByteStream::create(eight, sizeof(eight)-1));
+  check(low->get_grays() == 16 && (*low)[0][0] == 15 && (*low)[0][1] == 8 &&
+        (*low)[0][2] == 0, "Binary PGM sample range");
+  raw->binarize_grays(128);
+  out = ByteStream::create();
+  raw->save_pbm(*out, 1);
+  check_stream(out, "P4\n3 2\n\x80\x40", "PBM output");
+  out = ByteStream::create();
+  raw->save_rle(*out);
+  check_stream(out, "R4\n3 2\n\0\1\2\1\1\1", "RLE output");
+}
+
+void palette_indices()
+{
+  GP<DjVuPalette> pal = DjVuPalette::create();
+  pal->histogram_add(GPixel::RED, 7);
+  pal->histogram_add(GPixel::BLUE, 3);
+  pal->histogram_add(GPixel::GREEN, 2);
+  check(pal->compute_palette(3) == 1, "Dominant red after luminance sort");
+  GP<ByteStream> rgb = ByteStream::create();
+  pal->encode_rgb_entries(*rgb);
+  check_stream(rgb, "\0\0\xff\xff\0\0\0\xff\0", "Palette RGB order");
+  pal->colordata.resize(0, 3);
+  for (int i = 0; i < 4; ++i)
+    pal->colordata[i] = (i+1) % 3;
+  GP<ByteStream> encoded = ByteStream::create();
+  pal->encode(encoded);
+  encoded->seek(0);
+  GP<DjVuPalette> copy = DjVuPalette::create();
+  copy->decode(encoded);
+  check(copy->size() == 3 && copy->colordata.size() == 4, "Palette sizes");
+  const GPixel expected[] = {GPixel::RED, GPixel::GREEN, GPixel::BLUE, GPixel::RED};
+  for (int i = 0; i < 4; ++i)
+    {
+      GPixel pixel;
+      copy->get_color(i, pixel);
+      check(pixel == expected[i], "Palette index stream");
+    }
+  const unsigned char midtones[] = {41, 98, 147, 54, 203, 61};
+  copy->decode_rgb_entries(*ByteStream::create(midtones, sizeof(midtones)), 2);
+  GPixel corrected[2];
+  copy->index_to_color(0, corrected[0]);
+  copy->index_to_color(1, corrected[1]);
+  GPixmap::color_correct(2.0, corrected, 2);
+  copy->color_correct(2.0);
+  for (int i = 0; i < 2; ++i)
+    {
+      GPixel actual;
+      copy->index_to_color(i, actual);
+      check(actual == corrected[i], "Palette gamma and channel order");
+    }
+}
+
+void check_tile_crop(const JB2Image &image)
+{
+  GP<GBitmap> full = image.get_bitmap(2, 4);
+  GP<GBitmap> part = image.get_bitmap(GRect(31, 0, 34, 33), 2, 4);
+  check(full->columns() == 65 && full->rows() == 33 && full->rowsize() % 4 == 0 &&
+        part->columns() == 34 && part->rows() == 33 && part->rowsize() % 4 == 0,
+        "Aligned JB2 subsampling");
+  for (int y = 0; y < 33; ++y)
+    {
+      check(!std::memcmp((*full)[y] + 31, (*part)[y], 34), "JB2 tile crop");
+      for (int x = 0; x < 65; ++x)
+        check((*full)[y][x] == (y == 32 ? 2 : 4), "JB2 tile coverage");
+    }
+}
+
+void mmr_tiles()
+{
+  // 65 white rows (one V0 per row), inverted to black. The final row
+  // and the last two columns occupy partial 64-pixel tiles.
+  const unsigned char data[] = {
+    'M', 'M', 'R', 1, 0, 130, 0, 65,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0, 0, 0
+  };
+  GP<JB2Image> image = MMRDecoder::decode(ByteStream::create(data, sizeof(data)));
+  check(image->get_shape_count() == 6 && image->get_blit_count() == 6, "MMR tiles");
+  for (int n = 0; n < 6; ++n)
+    {
+      const JB2Blit &mark = *image->get_blit(n);
+      GP<GBitmap> tile = image->get_shape(mark.shapeno).bits;
+      check(mark.left == 64*(n%3) && mark.bottom == (n < 3 ? 1 : 0) &&
+            tile->columns() == (n%3 == 2 ? 2u : 64u) && tile->rows() == (n < 3 ? 64u : 1u),
+            "MMR partial tile geometry");
+    }
+  check_tile_crop(*image);
+}
+
+template<class Action>
+void expect_error(Action operation, const char *id)
+{
+  try { operation(); }
+  catch (const GException &ex)
+    {
+      if (std::strstr(ex.get_cause(), id))
+        return;
+      throw;
+    }
+  G_THROW(id);
+}
+
+void encoder_state(bool color)
+{
+  GP<IW44Image> encoder = IW44Image::create_encode(color ? IW44Image::COLOR : IW44Image::GRAY);
+  IWEncoderParms params;
+  GP<ByteStream> data = ByteStream::create();
+  expect_error([&] { encoder->encode_chunk(data, params); },
+               color ? "IW44Image.need_stop2" : "IW44Image.need_stop");
+  params.slices = 24;
+  expect_error([&] { encoder->encode_chunk(data, params); },
+               color ? "IW44Image.empty_object2" : "IW44Image.empty_object");
+  GP<GBitmap> mask = GBitmap::create(13, 19, 3);
+  (*mask)[2][3] = 1;
+  if (color)
+    encoder = IW44Image::create_encode(*GPixmap::create(13, 19, &GPixel::BLUE),
+                                       mask, IW44Image::CRCBhalf);
+  else
+    encoder = IW44Image::create_encode(*GBitmap::create(13, 19), mask);
+  encoder->encode_chunk(data, params);
+  expect_error([&] { encoder->encode_iff(*IFFByteStream::create(data), 1, &params); },
+               color ? "IW44Image.left_open3" : "IW44Image.left_open1");
+  check(encoder->get_serial() == 1, "Open encoder serial");
+  data->seek(0);
+  const unsigned char first[] = {0, 24, 1, 2, 0, 19, 0, 13, 10};
+  unsigned char header[sizeof(first)];
+  check(data->readall(header, sizeof(header)) == sizeof(header), "IW44 header");
+  for (size_t i = 0; i < sizeof(first); ++i)
+    {
+      int expected = first[i];
+      if (!color && i == 2) expected |= 0x80;
+      if (!color && i == 8) expected = 0;
+      check(header[i] == expected, "IW44 image mode and dimensions");
+    }
+  encoder->close_codec();
+  check(!encoder->get_serial(), "Closed encoder serial");
+  GP<ByteStream> repeat = ByteStream::create();
+  encoder->encode_chunk(repeat, params);
+  data->seek(0);
+  repeat->seek(0);
+  std::vector<unsigned char> a(data->size()), b(repeat->size());
+  check(data->readall(a.data(), a.size()) == a.size() &&
+        repeat->readall(b.data(), b.size()) == b.size() && a == b, "Reopen encoder");
+}
+
 void mmr()
 {
   // Moving bar from switch-mmr.py, with all seven vertical modes, pass and EOFB.
@@ -168,6 +340,60 @@ void mmr()
   const unsigned short *runs = decoder->scanruns(&end);
   check(runs && end == runs+1 && runs[0] == 32, "MMR pass mode");
   check(!decoder->scanruns() && !decoder->scanruns(), "MMR early end of block");
+}
+
+GP<JB2Dict> inherited_dictionary(void *source)
+{
+  return *static_cast<GP<JB2Dict> *>(source);
+}
+
+void shared_dictionary()
+{
+  GP<JB2Dict> first = JB2Dict::create();
+  JB2Shape mark = {};
+  mark.parent = -1;
+  mark.bits = GBitmap::create(7, 5);
+  mark.bits->fill(1);
+  first->add_shape(mark);
+  GP<JB2Dict> second = JB2Dict::create();
+  const unsigned int empty = second->get_memory_usage();
+  second->set_inherited_dict(first);
+  check(second->get_memory_usage() == empty && mark.bits->monitor(),
+        "Inherited bitmap is shared and not charged twice");
+  mark.bits = GBitmap::create(6, 4);
+  mark.bits->fill(1);
+  for (int row = 0; row < 6; ++row)
+    (*mark.bits)[row][0] = 0;
+  (*mark.bits)[2][3] = 0;
+  check(second->add_shape(mark) == 1, "Local shape follows inherited entries");
+  second->compress();
+  check(second->get_memory_usage() == empty + sizeof(mark) + mark.bits->get_memory_usage(),
+        "Only local bitmap storage belongs to the second dictionary");
+
+  // Encode the page using computed bounds. Decode it with the local
+  // bounds cached by the second dictionary's own round trip.
+  GP<ByteStream> dictionary = ByteStream::create();
+  second->encode(dictionary);
+  dictionary->seek(0);
+  GP<JB2Dict> cached = JB2Dict::create();
+  cached->decode(dictionary, inherited_dictionary, &first);
+  GP<JB2Image> image = JB2Image::create();
+  image->set_dimension(60, 25);
+  image->set_inherited_dict(second);
+  const JB2Blit marks[] = {{2, 4, 0}, {8, 6, 1}, {15, 5, 0}};
+  for (const JB2Blit &blit : marks)
+    image->add_blit(blit);
+  GP<ByteStream> data = ByteStream::create();
+  image->encode(data);
+  data->seek(0);
+  GP<JB2Image> decoded = JB2Image::create();
+  decoded->decode(data, inherited_dictionary, &cached);
+  check(decoded->get_inherited_shape_count() == 2 && decoded->get_blit_count() == 3,
+        "Nested dictionary dimensions");
+  GP<GBitmap> pixels = decoded->get_bitmap();
+  check((*pixels)[4][2] && (*pixels)[5][19] && !(*pixels)[8][8] &&
+        (*pixels)[8][10] && !(*pixels)[8][11],
+        "Inherited and local shape samples");
 }
 
 void jb2(bool inset)
@@ -287,9 +513,15 @@ int main()
     {
       bzz();
       mmr();
+      mmr_tiles();
+      bitmap_formats();
+      palette_indices();
+      encoder_state(false);
+      encoder_state(true);
       pixmap();
       jb2(false);
       jb2(true);
+      shared_dictionary();
       iw44_reference();
       iw44(5, 3);
       iw44(32, 32);
@@ -300,6 +532,6 @@ int main()
       ex.perror();
       return 1;
     }
-  std::puts("PASS BZZ blocks, MMR runs, PNM and rotation, JB2 coordinates and progressive IW44");
+  std::puts("PASS BZZ, MMR tiles, PNM and RLE, palettes, rotation, JB2 and progressive IW44");
   return 0;
 }

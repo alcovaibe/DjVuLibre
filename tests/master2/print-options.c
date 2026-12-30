@@ -313,9 +313,49 @@ static void check_pageinfo_prefix(ddjvu_document_t *doc)
           prefix.dpi == full.dpi && prefix.rotation == -1 && prefix.version == -1);
 }
 
+/* A stream request owns its name and URL until the message is popped.
+   Feed the bundled document in several writes, as a C client would. */
+static void check_streamed_document(const char *filename)
+{
+    const char *url = "https://example.invalid/manual.djvu";
+    ddjvu_context_t *ctx = ddjvu_context_create("stream-test");
+    CHECK(ctx);
+    ddjvu_document_t *doc = ddjvu_document_create(ctx, url, 0);
+    CHECK(doc);
+    for (;;) {
+        ddjvu_message_t *msg = ddjvu_message_wait(ctx);
+        CHECK(msg && msg->m_any.tag != DDJVU_ERROR);
+        if (msg->m_any.tag == DDJVU_NEWSTREAM) {
+            CHECK(msg->m_any.context == ctx && msg->m_any.document == doc);
+            CHECK(msg->m_any.job == ddjvu_document_job(doc));
+            CHECK(msg->m_newstream.streamid == 0);
+            CHECK(msg->m_newstream.name && !strcmp(msg->m_newstream.name, "manual.djvu"));
+            CHECK(msg->m_newstream.url && !strcmp(msg->m_newstream.url, url));
+            ddjvu_message_pop(ctx);
+            break;
+        }
+        ddjvu_message_pop(ctx);
+    }
+    FILE *input = fopen(filename, "rb");
+    CHECK(input);
+    char bytes[1024];
+    size_t count;
+    while ((count = fread(bytes, 1, sizeof(bytes), input)) != 0)
+        ddjvu_stream_write(doc, 0, bytes, (unsigned long)count);
+    CHECK(feof(input) && !fclose(input));
+    ddjvu_stream_close(doc, 0, 0);
+    wait_for(ctx, doc, NULL, ddjvu_document_job(doc));
+    check_pageinfo_prefix(doc);
+    check_fileinfo_prefix(doc);
+    CHECK(ddjvu_document_check_pagedata(doc, 0));
+    ddjvu_document_release(doc);
+    ddjvu_context_release(ctx);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
+    check_streamed_document(argv[1]);
     ddjvu_context_t *ctx = ddjvu_context_create("print-options");
     CHECK(ctx);
     ddjvu_document_t *doc = ddjvu_document_create_by_filename_utf8(ctx, argv[1], 0);
@@ -329,6 +369,6 @@ int main(int argc, char **argv)
     ddjvu_document_release(doc);
     check_legacy_annotation(ctx);
     ddjvu_context_release(ctx);
-    puts("PASS job progress, page messages, thumbnails, print options, page order, RGB masks, XOR, indexed color, packed tiles, file info and legacy annotations");
+    puts("PASS streamed documents, job progress, page messages, thumbnails, print options, page order, RGB masks, XOR, indexed color, packed tiles, file info and legacy annotations");
     return 0;
 }

@@ -132,6 +132,40 @@ void empty_page()
   check(calls == 1 && stream->tell() == 0, "Empty annotation probes without writing");
 }
 
+void text_selection(bool vertical)
+{
+  GP<DjVuTXT> page = DjVuTXT::create();
+  page->textUTF8 = "word";
+  DjVuTXT::Zone &root = page->page_zone;
+  root.rect = GRect(0,0,100,100);
+  root.text_length = 4;
+  DjVuTXT::Zone *line = root.append_child();
+  line->ztype = DjVuTXT::LINE;
+  line->rect = vertical ? GRect(20,0,20,90) : GRect(0,20,90,20);
+  line->text_length = 4;
+  DjVuTXT::Zone *word = line->append_child();
+  word->ztype = DjVuTXT::WORD;
+  word->rect = GRect(23,25,10,9);
+  word->text_length = 4;
+
+  GList<DjVuTXT::Zone *> words;
+  words.append(word);
+  page->get_zones(DjVuTXT::WORD, &root, words);
+  check(words.size() == 1 && words[words] == word, "preselected word must not be repeated");
+  GList<DjVuTXT::Zone *> partial;
+  root.find_zones(partial, 1, 3);
+  check(partial.size() == 1 && partial[partial] == word, "range partly inside a word");
+  GUTF8String text;
+  GList<GRect> boxes = page->find_text_with_rect(word->rect, text, -1);
+  check(text == "word" && boxes.size() == 1 && boxes[boxes] == word->rect,
+        "unexpanded selection uses word bounds");
+  boxes = page->find_text_with_rect(word->rect, text, 2);
+  const GRect padded = vertical ? GRect(18,23,24,13) : GRect(21,18,14,24);
+  check(boxes.size() == 1 && boxes[boxes] == padded, "expanded selection follows the line");
+  check(page->find_text_with_rect(GRect(95,95,3,3), text, 0).isempty() && !text.length(),
+        "selection outside text resets the result");
+}
+
 void duplicate_text(bool compressed_first)
 {
   GP<ByteStream> page = ByteStream::create();
@@ -160,6 +194,8 @@ int main()
     annotation_syntax();
     mixed_page(false);
     mixed_page(true);
+    text_selection(false);
+    text_selection(true);
     duplicate_text(false);
     duplicate_text(true);
   } G_CATCH(ex) {

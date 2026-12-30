@@ -149,6 +149,48 @@ void short_ids()
         "pad short IDs without truncating longer selectors");
 }
 
+void container_types()
+{
+  GP<GIFFChunk> chunk = GIFFChunk::create("AB");
+  check(!chunk->is_container() && chunk->check_name("AB") && !chunk->check_name("FORM:AB"),
+        "Plain IDs do not imply a form");
+  chunk->add_chunk(leaf("DATA", 'a'));
+  check(chunk->is_container() && chunk->check_name("AB") && chunk->check_name("FORM:AB"),
+        "An implicit form accepts either spelling");
+  chunk->set_name("CAT:ROOT");
+  chunk->set_name("TOP");
+  check(chunk->check_name("CAT:TOP") && !chunk->check_name("TOP") &&
+        chunk->get_full_name() == "CAT:TOP ", "Renaming retains an explicit container type");
+  chunk->add_chunk(GIFFChunk::create("PROP:TEST"));
+  check(chunk->check_name("LIST:TOP") && !chunk->check_name("CAT:TOP"),
+        "Properties promote explicit containers to lists");
+}
+
+void root_paths()
+{
+  GP<GIFFManager> tree = GIFFManager::create();
+  expect_error([&] { tree->get_chunk(""); }, "GIFFManager.get_empty");
+  expect_error([&] { tree->del_chunk(); }, "GIFFManager.del_empty");
+  expect_error([&] { tree->del_chunk(""); }, "GIFFManager.del_empty");
+  expect_error([&] { tree->add_chunk("", leaf("DATA", 'a')); }, "GIFFManager.no_top_name");
+  expect_error([&] { tree->add_chunk(".", leaf("DATA", 'a')); }, "GIFFManager.no_top_cont");
+  GP<GIFFChunk> root = GIFFChunk::create("FORM:TEST");
+  tree->add_chunk(".", root);
+  check(tree->get_chunk(".TEST") == root && tree->get_chunks_number(".TEST") == 1,
+        "Install an existing root");
+  expect_error([&] { tree->add_chunk(".NONE", leaf("DATA", 'a')); }, "GIFFManager.wrong_name");
+  tree->del_chunk(".TEST");
+  tree->add_chunk(".FORM:TEST..FORM:PAGE", leaf("DATA", 'x'));
+  check(tree->get_chunk(".TEST.PAGE.DATA")->get_data()[0] == 'x',
+        "Create root and skip empty intermediate path components");
+  const TArray<char> data = leaf("DATA", 'i')->get_data();
+  tree->add_chunk("INFO[1]", data);
+  check(tree->get_chunk("INFO[1].INFO")->get_data()[0] == 'i',
+        "Preserve the indexed parent in the legacy array overload");
+  expect_error([&] { tree->add_chunk("INFO[", data); }, "GIFFManager.unmatched");
+  expect_error([&] { tree->add_chunk("INFO[0]x", data); }, "GIFFManager.garbage");
+}
+
 void info_and_dump()
 {
   unsigned char data[] = {0, 64, 0, 48, 24, 0xff, 0x90, 1, 22, 0};
@@ -220,6 +262,8 @@ int main()
   G_TRY {
     paths_and_io();
     short_ids();
+    container_types();
+    root_paths();
     child_deletion();
     property_order();
     info_and_dump();

@@ -198,6 +198,44 @@ test "$("$tools/djvused$ext" -f "$work/dimensions" "$work/sep.djvu")" = 'width=6
 test "$("$tools/djvused$ext" -e size "$work/paper.iw44")" = 'width=6 height=4'
 echo "PASS: separated color runs, escaped OCR, and DjVu and IW44 dimensions"
 
+# A matching R4 page with a title, an outline, a link and two OCR lines.
+{
+    printf 'R4\n64 48\n'
+    y=0
+    while test "$y" -lt 48; do
+        printf '\010\010\060'
+        y=$((y + 1))
+    done
+    cat <<'END'
+# P (Cover)
+# B 0 (First page) (#1)
+# L 8x10+4+5 (#2)
+# T 4:8 12:0 12x8+4+8 (One)
+# T 16:8 12:0 12x8+16+8 (Two)
+# T 4:24 20:0 20x8+4+24 (Three)
+END
+} > "$work/title.sep"
+"$tools/csepdjvu$ext" "$work/title.sep" "$work/color.sep" "$work/book.djvu"
+"$tools/djvused$ext" -e 'ls; print-outline; select 1; print-ant; print-txt' \
+    "$work/book.djvu" > "$work/book.txt"
+for item in 'T=Cover' '"First page"' '"#1"' '(maparea "#2" "" (rect 4 32 8 10) (xor))' \
+    '(word 4 32 28 40 "OneTwo")' '(word 4 16 24 24 "Three")'; do
+    grep -Fq "$item" "$work/book.txt"
+done
+"$tools/djvutxt$ext" --pages=2 --detail=word "$work/book.djvu" > "$work/second"
+cmp "$work/word" "$work/second"
+"$tools/csepdjvu$ext" -t "$work/title.sep" "$work/lines.djvu"
+"$tools/djvused$ext" -e 'select 1; print-txt' "$work/lines.djvu" > "$work/lines"
+grep -Fq '(line 4 32 28 40 "OneTwo")' "$work/lines"
+grep -Fq '(line 4 16 24 24 "Three")' "$work/lines"
+# R4 and R6 encode the same mask with different palettes.
+for file in book sep; do
+    "$tools/ddjvu$ext" -1 -page=1 -mode=mask -format=pbm \
+        "$work/$file.djvu" "$work/$file.mask"
+done
+cmp "$work/book.mask" "$work/sep.mask"
+echo "PASS: separated masks, OCR lines and words, title, outline and link geometry"
+
 if test "$tiff" = yes; then
     "$tools/ddjvu$ext" -1 -mode=mask -format=tiff -quality=raw "$work/sep.djvu" "$work/mask.tif"
     "$tools/cjb2$ext" -dpi 300 "$work/mask.tif" "$work/bitonal.djvu"

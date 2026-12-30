@@ -12,6 +12,7 @@
 #ifdef UNIX
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <unistd.h>
 #endif
 
@@ -19,6 +20,63 @@ static void check(bool result, const char *why)
 {
   if (!result)
     G_THROW(why);
+}
+
+static void check_url_arguments(const GURL &url)
+{
+  check(url.name() == "file%20x.djvu" && url.fname() == "file x.djvu" &&
+        url.hash_argument() == "p 1" && url.cgi_arguments() == 5 &&
+        url.cgi_value(0) == "1&2", "Path normalization and escaped arguments");
+  const DArray<GUTF8String> names = url.djvu_cgi_names();
+  const DArray<GUTF8String> values = url.djvu_cgi_values();
+  check(url.djvu_cgi_arguments() == 3 && names.size() == 3 && values.size() == 3 &&
+        names[0] == "zoom" && values[1] == "3=4" && names[2] == "flag" &&
+        !values[2].length(), "Case-insensitive DJVUOPTS and empty values");
+  check(url.djvu_cgi_name(1) == "page" && url.djvu_cgi_value(1) == "3=4" &&
+        !url.djvu_cgi_name(-1).length() && !url.djvu_cgi_value(3).length(),
+        "Indexed DjVu arguments");
+}
+
+static void url_arguments()
+{
+  GURL::UTF8 url("https://host/a//b/../file%20x.djvu#p%201?ref=1%262;dJvuOpts&zoom=125&page=3=4&&flag");
+  check_url_arguments(url);
+  url.add_djvu_cgi_argument("mode", "a & b");
+  check(url.cgi_arguments() == 6 && url.djvu_cgi_value(3) == "a & b" &&
+        url.get_string().search("&mode=a%20%26%20b") > 0, "Reuse existing options marker");
+  url.clear_djvu_cgi_arguments();
+  check(url.get_string() == "https://host/a/file%20x.djvu#p%201?ref=1%262" &&
+        url.djvu_cgi_names().size() == 0 && !url.djvu_cgi_arguments(),
+        "Keep the fragment and ordinary arguments");
+  url.add_djvu_cgi_argument("fit");
+  check(url.cgi_name(1) == "DJVUOPTS" && url.djvu_cgi_name(0) == "fit" &&
+        !url.djvu_cgi_value(0).length(), "Insert a missing options marker");
+  url.clear_all_arguments();
+  check(!url.cgi_arguments() && url.get_string() == "https://host/a/file%20x.djvu" &&
+        GURL::decode_reserved("%2f%GG%") == "/%GG%", "Clear arguments and preserve bad escapes");
+  check(GURL::encode_reserved("\xd0\xaf") == "%D0%AF" &&
+        GURL::decode_reserved("%D0%AF") == "\xd0\xaf", "UTF-8 octets in a URL");
+  puts("PASS URL paths, fragments, escapes and DjVu arguments");
+}
+
+static void local_paths()
+{
+#ifdef UNIX
+  char pattern[] = "url-test-XXXXXX";
+  check(mkdtemp(pattern), "Create directory fixture");
+  const GURL::Filename::UTF8 root(pattern);
+  const GURL::UTF8 nested("sub folder", root);
+  check(root.is_dir() && !root.is_file() && !nested.is_local_path() &&
+        !nested.mkdir(), "Local directory status");
+  const GURL::UTF8 file("a#b?.djvu", nested);
+  ByteStream::create(file, "wb")->write8('x');
+  const GList<GURL> entries = nested.listdir();
+  check(entries.size() == 1 && entries[entries] == file && file.is_local_path() &&
+        file.is_file() && !file.is_dir(), "List one local filename with reserved characters");
+  check(!root.cleardir() && root.listdir().isempty() && !root.deletefile(),
+        "Clear nested directories and remove the fixture");
+  puts("PASS local path status, directory listing and recursive cleanup");
+#endif
 }
 
 static void profile(const char *expected)
@@ -324,6 +382,8 @@ int main(int argc, char **argv)
       else
         {
           component_names();
+          url_arguments();
+          local_paths();
           unicode();
           iff_chunks();
           compare_chunks();

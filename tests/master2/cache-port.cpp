@@ -3,11 +3,15 @@
 #include "config.h"
 #include "ByteStream.h"
 #include "DataPool.h"
+#include "DjVuErrorList.h"
 #include "DjVuFile.h"
 #include "DjVuFileCache.h"
 #include "DjVuPort.h"
 #include "GURL.h"
 #include <stdio.h>
+#ifdef UNIX
+#include <stdlib.h>
+#endif
 
 static void check(bool ok, const char *why)
 {
@@ -120,6 +124,56 @@ static void routes()
         !caster->request_data(source, url), "Drop routes and aliases on destruction");
 }
 
+static void port_messages()
+{
+  DjVuPortcaster *caster = DjVuPortcaster::get_portcaster();
+  GP<DjVuMemoryPort> source = new DjVuMemoryPort;
+  GP<DjVuErrorList> messages = DjVuErrorList::create();
+  messages->connect(*source);
+  check(caster->notify_error(source, "first") && caster->notify_status(source, "ready") &&
+        caster->notify_error(source, "second"), "Route errors and status independently");
+  check(messages->GetError() == "first" && messages->GetStatus() == "ready" &&
+        !messages->HasStatus() && messages->HasError() && messages->GetError() == "second" &&
+        !messages->GetError().length() && !messages->GetStatus().length(), "Message FIFO order");
+  const GURL url = messages->set_stream(ByteStream::create("data", 4));
+  GP<DataPool> pool = caster->request_data(source, url);
+  check(pool && pool->get_stream()->read32() == 0x64617461 &&
+        !caster->request_data(source, GURL::UTF8("data://missing/file")),
+        "Resolve an in-memory stream by its assigned URL");
+  caster->del_route(source, messages);
+  check(!caster->notify_error(source, "gone"), "Disconnected route");
+}
+
+static void shared_streams()
+{
+#ifdef UNIX
+  char pattern[] = "pool-test-XXXXXX";
+  check(mkdtemp(pattern), "Create file pool fixture");
+  const GURL::Filename::UTF8 root(pattern);
+  // Open more than the cache's 15 streams while keeping each pool alive.
+  GP<DataPool> pools[17];
+  for (int i = 0; i < 17; ++i)
+    {
+      const GURL::UTF8 file(GUTF8String(i), root);
+      ByteStream::create(file, "wb")->write16(0x4100 + i);
+      pools[i] = DataPool::create(file, 1, 1);
+      char byte;
+      check(pools[i]->get_data(&byte, 0, 1) == 1 && byte == i, "File slice read");
+      GP<DataPool> peer = DataPool::create(file, 0, 1);
+      check(peer->get_data(&byte, 0, 1) == 1 && byte == 'A', "Second slice shares stream");
+      peer->clear_stream();
+    }
+  for (int i = 0; i < 17; ++i)
+    {
+      char byte;
+      check(pools[i]->get_data(&byte, 0, 1) == 1 && byte == i, "Reopen after eviction");
+      pools[i]->clear_stream();
+    }
+  DataPool::close_all();
+  check(!root.cleardir() && !root.deletefile(), "Remove file pool fixture");
+#endif
+}
+
 int main()
 {
   G_TRY
@@ -127,6 +181,8 @@ int main()
       cache(20);
       cache(21);
       routes();
+      port_messages();
+      shared_streams();
       puts("PASS file cache eviction, callbacks and memory port routing");
     }
   G_CATCH(ex)

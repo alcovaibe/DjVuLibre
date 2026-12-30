@@ -205,6 +205,45 @@ static void page_files(const char *path)
   puts("PASS page file state and public dimensions");
 }
 
+static void import_bundle(const char *path)
+{
+  GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
+  GList<GURL> sources;
+  sources.append(GURL::Filename::UTF8(path));
+  editor->insert_group(sources);
+  check(editor->get_pages_num() == 2, "Import both bundled pages");
+  const GUTF8String first = editor->page_to_id(0);
+  const GUTF8String last = editor->page_to_id(1);
+  editor->insert_group(sources, 1);
+  check(editor->get_pages_num() == 4 && editor->page_to_id(0) == first &&
+        editor->page_to_id(3) == last && editor->page_to_id(1) != first &&
+        editor->page_to_id(2) != last, "Inserting a bundle preserves existing page IDs");
+
+  GP<ByteStream> data = ByteStream::create();
+  editor->write(data, true);
+  data->seek(0);
+  GP<DjVuDocument> copy = DjVuDocument::create(data);
+  copy->wait_for_complete_init();
+  check(copy->is_init_ok() && copy->get_pages_num() == 4, "Save and reopen a repeated bundle");
+  for (int i=0; i<2; ++i)
+    {
+      GP<DjVuFile> original = copy->get_djvu_file(i ? 3 : 0);
+      GP<DjVuFile> inserted = copy->get_djvu_file(i+1);
+      GP<ByteStream> left = ByteStream::create(), right = ByteStream::create();
+      left->write8(42);
+      right->write8(42);
+      original->get_text(*left);
+      inserted->get_text(*right);
+      check(left->tell() > 2 && left->tell() == right->tell(), "Copied text length");
+      left->seek(0);
+      right->seek(0);
+      check(left->read8() == 42 && left->read8() == 0 &&
+            right->read8() == 42 && right->read8() == 0, "Text separator after existing bytes");
+      check(left->getAsUTF8() == right->getAsUTF8(), "Imported pages retain their OCR");
+    }
+  puts("PASS repeated bundle import, stable page IDs and appended OCR");
+}
+
 static void editor_roundtrip(const char *path)
 {
   GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait(GURL::Filename::UTF8(path));
@@ -286,6 +325,7 @@ int main(int argc, char **argv)
           document(argv[1]);
           page_files(argv[1]);
           editor_roundtrip(argv[1]);
+          import_bundle(argv[1]);
         }
       sparse_write();
     }

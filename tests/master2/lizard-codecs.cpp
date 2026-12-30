@@ -4,6 +4,7 @@
 #include "BSByteStream.h"
 #include "DjVuPalette.h"
 #include "GBitmap.h"
+#include "GContainer.h"
 #include "GPixmap.h"
 #include "GRect.h"
 #include "GScaler.h"
@@ -63,6 +64,64 @@ void resize_array()
           !a[-2].length() && !a[8].length(), "array overlap and initialization");
   a.empty();
   require(a.size() == 0, "array destruction");
+}
+
+void nested_containers()
+{
+  typedef GMap<GUTF8String, GP<GBitmap> > Images;
+  const GUTF8String name("mask");
+  GP<GBitmap> mask = GBitmap::create(1, 1);
+  Images images;
+  images[name] = mask;
+  GList<Images> pages;
+  pages.append(images);
+  images.empty();
+  GList<Images> copy(pages);
+  pages[pages.firstpos()].del(name);
+  const Images &kept = copy[copy.firstpos()];
+  GPosition pos = kept.contains(name);
+  require(pos && kept.key(pos) == name && kept[pos] == mask && kept[name] == mask,
+          "copied list owns independent map entries");
+  require(mask->get_count() == 2, "map copy retains one bitmap reference");
+  copy.empty();
+  require(mask->get_count() == 1, "list destruction releases nested map");
+  GPList<GBitmap> source, assigned;
+  source.append(mask);
+  assigned.append(GBitmap::create());
+  assigned = source;
+  source.empty();
+  require(assigned.size() == 1 && assigned[assigned.firstpos()] == mask &&
+          mask->get_count() == 2, "smart pointer list assignment");
+}
+
+void map_buckets()
+{
+  GMap<int,int> map;
+  // The initial 17 buckets and the first resize to 33 both collide.
+  const int stride = 17 * 33;
+  for (int i = 0; i < 20; ++i)
+    {
+      int &value = map[i * stride];
+      require(value == 0, "new map entry is value initialized");
+      value = i + 1;
+    }
+  GPosition middle = map.contains(5 * stride);
+  require(middle && map[middle] == 6, "lookup after rehash");
+  map.del(middle);
+  map.del(19 * stride);
+  require(!middle && !map.contains(5 * stride) && map.size() == 18,
+          "remove collided entries by position and key");
+  const GMap<int,int> &view = map;
+  for (int i = 0; i < 19; ++i)
+    if (i != 5)
+      require(view[i * stride] == i + 1, "lookup through remaining hash chain");
+#if GCONTAINER_BOUNDS_CHECK
+  bool rejected = false;
+  G_TRY { (void)view[5 * stride]; }
+  G_CATCH(ex) { rejected = std::strstr(ex.get_cause(), "GContainer.cannot_add") != 0; }
+  G_ENDCATCH;
+  require(rejected && map.size() == 18, "missing const key cannot insert");
+#endif
 }
 
 void sort_ranges()
@@ -233,6 +292,8 @@ int main()
 {
   G_TRY {
     resize_array();
+    nested_containers();
+    map_buckets();
     sort_ranges();
     scale_regions();
     blits();
@@ -244,6 +305,6 @@ int main()
     ex.perror();
     return 1;
   } G_ENDCATCH;
-  std::puts("PASS array bounds and sorting, scaled crops, stencil, blits, palette, JB2, IW44 and BZZ");
+  std::puts("PASS arrays, nested lists, map collisions, scaled crops, stencil, blits, palette, JB2, IW44 and BZZ");
   return 0;
 }
