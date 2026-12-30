@@ -242,6 +242,80 @@ DjVuPort::~DjVuPort(void)
 
 
 
+namespace {
+using Routes = GMap<const void *, void *>;
+using Destinations = GList<void *>;
+using Distances = GMap<const void *, void *>;
+
+// Both port aliases and data pools replace an existing binding atomically.
+template<class Map, class Key, class Value>
+void set_binding(GCriticalSection &section, Map &bindings,
+                 const Key &key, const Value &value)
+{
+  GCriticalSectionLock lock(&section);
+  bindings[key] = value;
+}
+
+// Take a strong reference before releasing the lock. A miss must not
+// create a map entry, even when another route will satisfy the request.
+GP<DataPool>
+lookup_pool(GCriticalSection &section, const GPMap<GURL, DataPool> &pools,
+            const GURL &url)
+{
+  GCriticalSectionLock lock(&section);
+  GPosition pos = pools.contains(url);
+  if (pos)
+    return pools[pos];
+  return 0;
+}
+
+// A route owns its destination list, but never the ports in that list.
+// The caller holds map_lock and advances any iterator before this call.
+void
+remove_destination(Routes &routes, GPosition route, const DjVuPort *dst)
+{
+  Destinations *targets = static_cast<Destinations *>(routes[route]);
+  GPosition pos;
+  if (targets->search(const_cast<DjVuPort *>(dst), pos))
+    targets->del(pos);
+  if (!targets->size())
+    {
+      delete targets;
+      routes.del(route);
+    }
+}
+
+void
+append_live_port(DjVuPortcaster &caster, GPList<DjVuPort> &ports, const void *address)
+{
+  DjVuPort *port = static_cast<DjVuPort *>(const_cast<void *>(address));
+  GP<DjVuPort> live = caster.is_port_alive(port);
+  if (live)
+    ports.append(live);
+}
+
+// Bucket by distance without changing the map's traversal order on ties.
+// As for unordered delivery, take references while map_lock is held.
+void
+append_by_distance(DjVuPortcaster &caster, GPList<DjVuPort> &ports,
+                   const Distances &distances)
+{
+  int maximum = 0;
+  for (GPosition pos = distances; pos; ++pos)
+    {
+      const int depth = (int)(size_t)distances[pos];
+      if (depth > maximum)
+        maximum = depth;
+    }
+  GArray<GList<const void *> > buckets(0, maximum);
+  for (GPosition pos = distances; pos; ++pos)
+    buckets[(int)(size_t)distances[pos]].append(distances.key(pos));
+  for (int depth = 0; depth <= maximum; ++depth)
+    for (GPosition pos = buckets[depth]; pos; ++pos)
+      append_live_port(caster, ports, buckets[depth][pos]);
+}
+} // namespace
+
 DjVuPortcaster::DjVuPortcaster(void)
 {
 }
@@ -269,8 +343,7 @@ DjVuPortcaster::is_port_alive(DjVuPort *port)
 void
 DjVuPortcaster::add_alias(const DjVuPort * port, const GUTF8String &alias)
 {
-   GCriticalSectionLock lock(&map_lock);
-   a2p_map[alias]=port;
+  set_binding(map_lock, a2p_map, alias, port);
 }
 
 void
@@ -353,19 +426,12 @@ DjVuPortcaster::del_port(const DjVuPort * port)
     delete (GList<void *> *) route_map[pos];
     route_map.del(pos);
   }
-  for(pos=route_map;pos;)
-  {
-    GList<void *> & list=*(GList<void *> *) route_map[pos];
-    GPosition list_pos;
-    if (list.search((void *) port, list_pos)) list.del(list_pos);
-    if (!list.size())
+  for (pos = route_map; pos; )
     {
-      delete &list;
-      GPosition tmp_pos=pos;
+      GPosition route = pos;
       ++pos;
-      route_map.del(tmp_pos);
-    } else ++pos;
-  }
+      remove_destination(route_map, route, port);
+    }
 }
 
 void
@@ -388,17 +454,9 @@ DjVuPortcaster::del_route(const DjVuPort * src, DjVuPort * dst)
 {
   GCriticalSectionLock lock(&map_lock);
   
-  if (route_map.contains(src))
-  {
-    GList<void *> & list=*(GList<void *> *) route_map[src];
-    GPosition pos;
-    if (list.search(dst, pos)) list.del(pos);
-    if (!list.size())
-    {
-      delete &list;
-      route_map.del(src);
-    }
-  }
+  GPosition route = route_map.contains(src);
+  if (route)
+    remove_destination(route_map, route, dst);
 }
 
 void
@@ -459,34 +517,11 @@ DjVuPortcaster::compute_closure(const DjVuPort * src, GPList<DjVuPort> &list, bo
       }
    }
 
-   // Compute list
-   GPosition pos;
    if (sorted)
-     {
-       // Sort in depth order
-       int max_dist=0;
-       for(pos=set;pos;++pos)
-         if (max_dist < (int)(size_t)set[pos])
-           max_dist = (int)(size_t)set[pos];
-       GArray<GList<const void*> > lists(0,max_dist);
-       for(pos=set;pos;++pos)
-         lists[(int)(size_t)set[pos]].append(set.key(pos));
-       for(int dist=0;dist<=max_dist;dist++)
-         for(pos=lists[dist];pos;++pos)
-           {
-             GP<DjVuPort> p = is_port_alive((DjVuPort*) lists[dist][pos]);
-             if (p) list.append(p);
-           }
-     }
+     append_by_distance(*this, list, set);
    else
-     {
-       // Gather ports without order
-       for(pos=set;pos;++pos)
-         {
-           GP<DjVuPort> p = is_port_alive((DjVuPort*) set.key(pos));
-           if (p) list.append(p);
-         }
-     }
+     for (GPosition pos = set; pos; ++pos)
+       append_live_port(*this, list, set.key(pos));
 }
 
 GURL
@@ -697,19 +732,13 @@ DjVuMemoryPort::inherits(const GUTF8String &class_name) const
 GP<DataPool>
 DjVuMemoryPort::request_data(const DjVuPort * source, const GURL & url)
 {
-   GCriticalSectionLock lk(&lock);
-   GP<DataPool> pool;
-   GPosition pos;
-   if (map.contains(url, pos))
-      pool=map[pos];
-   return pool;
+  return lookup_pool(lock, map, url);
 }
 
 void
 DjVuMemoryPort::add_data(const GURL & url, const GP<DataPool> & pool)
 {
-   GCriticalSectionLock lk(&lock);
-   map[url]=pool;
+  set_binding(lock, map, url, pool);
 }
 
 

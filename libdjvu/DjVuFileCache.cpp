@@ -87,162 +87,190 @@ DjVuFileCache::Item::qsort_func(const void *el1, const void *el2)
   return time1<time2 ? -1 : time1>time2 ? 1 : 0;
 }
 
+namespace {
+using CacheItem = DjVuFileCache::Item;
+using CacheItems = GPList<CacheItem>;
+
+// Keep the entire operation, including callbacks and nested size updates,
+// in the same recursive critical section. No iterator escapes the lock.
+template<class Operation>
+auto with_cache_lock(GCriticalSection &section, Operation operation)
+  -> decltype(operation())
+{
+  GCriticalSectionLock lock(&section);
+  return operation();
+}
+
+GPosition
+find_file(const CacheItems &items, const DjVuFile *file)
+{
+  GPosition pos;
+  for (pos = items; pos; ++pos)
+    if (items[pos]->get_file() == file)
+      break;
+  return pos;
+}
+
+GPosition
+oldest_item(const CacheItems &items)
+{
+  GPosition oldest = items;
+  for (GPosition pos = oldest; ++pos; )
+    if (items[pos]->get_time() < items[oldest]->get_time())
+      oldest = pos;
+  return oldest;
+}
+
+// Keep the file alive for the notification after unlinking its cache entry.
+GP<DjVuFile>
+remove_item(CacheItems &items, GPosition pos, long &used)
+{
+  GP<DjVuFile> file = items[pos]->get_file();
+  used -= items[pos]->get_size();
+  items.del(pos);
+  return file;
+}
+
+// For large caches, sort once. The callbacks historically see an empty
+// list until the remaining entries are restored in timestamp order.
+template<class Notify>
+void evict_sorted(CacheItems &items, long &used, int limit, Notify notify)
+{
+  GPArray<CacheItem> sorted(items.size() - 1);
+  int i = 0;
+  for (GPosition pos = items; pos; ++pos)
+    sorted[i++] = items[pos];
+  items.empty();
+  qsort(&sorted[0], sorted.size(), sizeof(sorted[0]), CacheItem::qsort_func);
+  for (i = 0; i < sorted.size() && used > limit; ++i)
+    {
+      CacheItem *item = sorted[i];
+      used -= item->get_size();
+      notify(item->file);
+      sorted[i] = 0;
+    }
+  for (; i < sorted.size(); ++i)
+    items.append(sorted[i]);
+}
+} // namespace
+
 void
 DjVuFileCache::set_max_size(long xmax_size)
 {
-   DEBUG_MSG("DjVuFileCache::set_max_size(): resizing to " << xmax_size << "\n");
-   DEBUG_MAKE_INDENT(3);
+  DEBUG_MSG("DjVuFileCache::set_max_size(): resizing to " << xmax_size << "\n");
+  DEBUG_MAKE_INDENT(3);
 
-   GCriticalSectionLock lock(&class_lock);
-   
-   max_size=xmax_size;
-   cur_size=calculate_size();
-
-   if (max_size>=0) clear_to_size(enabled ? max_size : 0);
+  with_cache_lock(class_lock, [&] {
+    max_size = xmax_size;
+    cur_size = calculate_size();
+    if (max_size >= 0)
+      clear_to_size(enabled ? max_size : 0);
+  });
 }
 
 void
 DjVuFileCache::enable(bool en)
 {
-   enabled=en;
-   set_max_size(max_size);
+  enabled = en;
+  set_max_size(max_size);
 }
 
 void
-DjVuFileCache::add_file(const GP<DjVuFile> & file)
+DjVuFileCache::add_file(const GP<DjVuFile> &file)
 {
-   DEBUG_MSG("DjVuFileCache::add_file(): trying to add a new item\n");
-   DEBUG_MAKE_INDENT(3);
+  DEBUG_MSG("DjVuFileCache::add_file(): trying to add a new item\n");
+  DEBUG_MAKE_INDENT(3);
 
-   GCriticalSectionLock lock(&class_lock);
-
-      // See if the file is already cached
-   GPosition pos;
-   for(pos=list;pos;++pos)
-      if (list[pos]->get_file()==file) break;
-   
-   if (pos) list[pos]->refresh();	// Refresh the timestamp
-   else
-   {
-	 // Doesn't exist in the list yet
-      int _max_size=enabled ? max_size : 0;
-      if (max_size<0) _max_size=max_size;
-
-      int add_size=file->get_memory_usage();
-   
-      if (_max_size>=0 && add_size>_max_size)
+  with_cache_lock(class_lock, [&] {
+    GPosition pos = find_file(list, file);
+    if (pos)
       {
-	 DEBUG_MSG("but this item is way too large => doing nothing\n");
-	 return;
+        list[pos]->refresh();
+        return;
       }
 
-      if (_max_size>=0) clear_to_size(_max_size-add_size);
+    const int limit = (enabled || max_size < 0) ? max_size : 0;
+    const int bytes = file->get_memory_usage();
+    if (limit >= 0 && bytes > limit)
+      {
+        DEBUG_MSG("but this item is way too large => doing nothing\n");
+        return;
+      }
+    if (limit >= 0)
+      clear_to_size(limit - bytes);
 
-      list.append(new Item(file));
-      cur_size+=add_size;
-      file_added(file);
-   }
+    list.append(new Item(file));
+    cur_size += bytes;
+    file_added(file);
+  });
 }
 
 void
 DjVuFileCache::clear_to_size(long size)
 {
-   DEBUG_MSG("DjVuFileCache::clear_to_size(): dropping cache size to " << size << "\n");
-   DEBUG_MAKE_INDENT(3);
+  DEBUG_MSG("DjVuFileCache::clear_to_size(): dropping cache size to " << size << "\n");
+  DEBUG_MAKE_INDENT(3);
 
-   GCriticalSectionLock lock(&class_lock);
-   
-   if (size==0)
-     {
-       list.empty();
-       cur_size=0;
-     } 
-   if (list.size() > 20)
-     {
-       // More than 20 elements in the cache: use qsort to
-       // sort them before picking up the oldest
-       GPArray<Item> item_arr(list.size()-1);
-       GPosition pos;
-       int i;
-       for(pos=list, i=0;pos;++pos, i++)
-         item_arr[i] = list[pos];
-       list.empty();
-       qsort(&item_arr[0], item_arr.size(), sizeof(item_arr[0]), Item::qsort_func);
-       for(i=0;i<item_arr.size() && cur_size > (int)size;i++)
-         {
-           Item *item = item_arr[i];
-           cur_size -= item->get_size();
-           file_cleared(item->file);
-           item_arr[i] = 0;
-         }
-       for (; i<item_arr.size(); i++)
-         list.append(item_arr[i]);
-       if (cur_size <= 0) 
-         cur_size = calculate_size();
-     } 
+  with_cache_lock(class_lock, [&] {
+    if (size == 0)
+      {
+        list.empty();
+        cur_size = 0;
+      }
+    if (list.size() > 20)
+      {
+        evict_sorted(list, cur_size, (int)size,
+                     [this](const GP<DjVuFile> &file) { file_cleared(file); });
+        if (cur_size <= 0)
+          cur_size = calculate_size();
+      }
 
-   // Less than 20 elements: no reason to presort
-   while(cur_size > (int)size && list.size() > 0)
-     {
-       // Remove the oldest cache item
-       GPosition oldest_pos=list;
-       GPosition pos=list;
-       for(++pos;pos;++pos)
-         if (list[pos]->get_time()<list[oldest_pos]->get_time())
-           oldest_pos=pos;
-       cur_size -= list[oldest_pos]->get_size();
-       GP<DjVuFile> file=list[oldest_pos]->file;
-       list.del(oldest_pos);
-       file_cleared(file);
-       // cur_size *may* become negative because items may change their
-       // size after they've been added to the cache
-       if (cur_size <= 0) 
-         cur_size = calculate_size();
-     }
-   if (cur_size <= 0) 
-     cur_size = calculate_size();
-   
-   DEBUG_MSG("done: current cache size=" << cur_size << "\n");
+    // File sizes may have changed since insertion, so recheck the total
+    // even after a sorted pass.
+    while (cur_size > (int)size && list.size() > 0)
+      {
+        GP<DjVuFile> file = remove_item(list, oldest_item(list), cur_size);
+        file_cleared(file);
+        if (cur_size <= 0)
+          cur_size = calculate_size();
+      }
+    if (cur_size <= 0)
+      cur_size = calculate_size();
+    DEBUG_MSG("done: current cache size=" << cur_size << "\n");
+  });
 }
 
 long
 DjVuFileCache::calculate_size(void)
 {
-   GCriticalSectionLock lock(&class_lock);
-   
-   long size=0;
-   for(GPosition pos=list;pos;++pos)
-      size+=list[pos]->get_size();
-   return size;
+  return with_cache_lock(class_lock, [this]() -> long {
+    long size = 0;
+    for (GPosition pos = list; pos; ++pos)
+      size += list[pos]->get_size();
+    return size;
+  });
 }
 
 void
-DjVuFileCache::del_file(const DjVuFile * file)
+DjVuFileCache::del_file(const DjVuFile *file)
 {
-   DEBUG_MSG("DjVuFileCache::del_file(): Removing an item from cache\n");
-   DEBUG_MAKE_INDENT(3);
+  DEBUG_MSG("DjVuFileCache::del_file(): Removing an item from cache\n");
+  DEBUG_MAKE_INDENT(3);
 
-   GCriticalSectionLock lock(&class_lock);
-
-   for(GPosition pos=list;pos;++pos)
-      if (list[pos]->get_file()==file)
-      {
-	 GP<DjVuFile> file=list[pos]->get_file();
-	 cur_size-=list[pos]->get_size();
-	 list.del(pos);
-	 file_deleted(file);
-	 break;
-      }
-   if (cur_size<0) cur_size=calculate_size();
-   DEBUG_MSG("current cache size=" << cur_size << "\n");
+  with_cache_lock(class_lock, [&] {
+    GPosition pos = find_file(list, file);
+    if (pos)
+      file_deleted(remove_item(list, pos, cur_size));
+    if (cur_size < 0)
+      cur_size = calculate_size();
+    DEBUG_MSG("current cache size=" << cur_size << "\n");
+  });
 }
 
 GPList<DjVuFileCache::Item>
 DjVuFileCache::get_items(void)
 {
-   GCriticalSectionLock lock(&class_lock);
-
-   return list;
+  return with_cache_lock(class_lock, [this] { return list; });
 }
 
 void
