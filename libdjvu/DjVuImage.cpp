@@ -106,104 +106,61 @@ DjVuImage::connect(const GP<DjVuFile> & xfile)
 
 //// DJVUIMAGE: DATA COLLECTORS
 
-GP<DjVuInfo>
-DjVuImage::get_info(const GP<DjVuFile> & file) const
+// Look up a decoded layer in file order, before visiting included files.
+template<class T>
+static GP<T>
+find_layer(const GP<DjVuFile> &file, GP<T> DjVuFile::*layer)
 {
-   if (file->info)
-   {
-     if(rotate_count<0)
-     {
-       const_cast<DjVuImage *>(this)->init_rotate(*(file->info));
-     }
-     return file->info;
-   }
-   GPList<DjVuFile> list=file->get_included_files();
-   for(GPosition pos=list;pos;++pos)
-   {
-      GP<DjVuInfo> info=get_info(list[pos]);
-      if (info) 
-      {
-        if(rotate_count<0)
-        {
-          const_cast<DjVuImage *>(this)->init_rotate(*(file->info));
-        }
-        return info;
-      }
-   }
-   return 0;
+  GP<T> value = (*file).*layer;
+  if (value)
+    return value;
+  GPList<DjVuFile> includes = file->get_included_files();
+  for (GPosition pos=includes; pos; ++pos)
+    {
+      value = find_layer(includes[pos], layer);
+      if (value)
+        return value;
+    }
+  return 0;
+}
+
+GP<DjVuInfo>
+DjVuImage::get_info(const GP<DjVuFile> &file) const
+{
+  GP<DjVuInfo> info = find_layer(file, &DjVuFile::info);
+  if (info && rotate_count<0)
+    const_cast<DjVuImage *>(this)->init_rotate(*info);
+  return info;
 }
 
 GP<IW44Image>
-DjVuImage::get_bg44(const GP<DjVuFile> & file) const
+DjVuImage::get_bg44(const GP<DjVuFile> &file) const
 {
-   if (file->bg44)
-     return file->bg44;
-   GPList<DjVuFile> list=file->get_included_files();
-   for(GPosition pos=list;pos;++pos)
-   {
-      GP<IW44Image> bg44=get_bg44(list[pos]);
-      if (bg44)
-        return bg44;
-   }
-   return 0;
+  return find_layer(file, &DjVuFile::bg44);
 }
 
 GP<GPixmap>
-DjVuImage::get_bgpm(const GP<DjVuFile> & file) const
+DjVuImage::get_bgpm(const GP<DjVuFile> &file) const
 {
-   if (file->bgpm)
-     return file->bgpm;
-   GPList<DjVuFile> list=file->get_included_files();
-   for(GPosition pos=list;pos;++pos)
-   {
-      GP<GPixmap> bgpm=get_bgpm(list[pos]);
-      if (bgpm) return bgpm;
-   }
-   return 0;
+  return find_layer(file, &DjVuFile::bgpm);
 }
 
 GP<JB2Image>
-DjVuImage::get_fgjb(const GP<DjVuFile> & file) const
+DjVuImage::get_fgjb(const GP<DjVuFile> &file) const
 {
-   if (file->fgjb)
-     return file->fgjb;
-   GPList<DjVuFile> list=file->get_included_files();
-   for(GPosition pos=list;pos;++pos)
-   {
-      GP<JB2Image> fgjb=get_fgjb(list[pos]);
-      if (fgjb)
-        return fgjb;
-   }
-   return 0;
+  return find_layer(file, &DjVuFile::fgjb);
 }
 
 GP<GPixmap>
-DjVuImage::get_fgpm(const GP<DjVuFile> & file) const
+DjVuImage::get_fgpm(const GP<DjVuFile> &file) const
 {
-   if (file->fgpm)
-     return file->fgpm;
-   GPList<DjVuFile> list=file->get_included_files();
-   for(GPosition pos=list;pos;++pos)
-   {
-      GP<GPixmap> fgpm=get_fgpm(list[pos]);
-      if (fgpm)
-        return fgpm;
-   }
-   return 0;
+  return find_layer(file, &DjVuFile::fgpm);
 }
 
 GP<DjVuPalette>
-DjVuImage::get_fgbc(const GP<DjVuFile> & file) const
+DjVuImage::get_fgbc(const GP<DjVuFile> &file) const
 {
-   if (file->fgbc)
-     return file->fgbc;
-   GPList<DjVuFile> list=file->get_included_files();
-   for(GPosition pos=list;pos;++pos)
-   {
-      GP<DjVuPalette> fgbc=get_fgbc(list[pos]);
-      if (fgbc) return fgbc;
-   }
-   return 0;
+  return find_layer(file, &DjVuFile::fgbc);
 }
 
 GP<DjVuInfo>   
@@ -454,12 +411,16 @@ DjVuInterface::~DjVuInterface()
 
 class DjVuImageNotifier : public DjVuPort
 {
-  friend class DjVuImage;
   DjVuInterface  *notifier;
   GP<DataPool>	  stream_pool;
   GURL		  stream_url;
 public:
   DjVuImageNotifier(DjVuInterface *notifier);
+  void set_source(const GURL &url, const GP<DataPool> &pool)
+    {
+      stream_url = url;
+      stream_pool = pool;
+    }
   GP<DataPool> request_data(const DjVuPort *src, const GURL & url);
   void notify_chunk_done(const DjVuPort *, const GUTF8String &name);
   void notify_redisplay(const class DjVuImage * source);
@@ -500,23 +461,29 @@ DjVuImageNotifier::notify_chunk_done(const DjVuPort *, const GUTF8String &name)
     notifier->notify_chunk(name, "" );
 }
 
-void
-DjVuImage::decode(ByteStream & str, DjVuInterface *notifier)
+// The legacy API accepts a sequential stream. Complete the pool before
+// publishing it to the port so the decoder can seek through the page.
+static GP<DataPool>
+read_single_page(ByteStream &str)
 {
-  DEBUG_MSG("DjVuImage::decode(): decoding old way...\n");
-  DEBUG_MAKE_INDENT(3);
-  if (file) 
-    G_THROW( ERR_MSG("DjVuImage.bad_call") );
-  GP<DjVuImageNotifier> pport = new DjVuImageNotifier(notifier);
-  pport->stream_url=GURL::UTF8("internal://fake/fake.djvu");
-  pport->stream_pool=DataPool::create();
-  // Get all the data first
+  GP<DataPool> pool = DataPool::create();
   int length;
   char buffer[1024];
-  while((length=str.read(buffer, 1024)))
-    pport->stream_pool->add_data(buffer, length);
-  pport->stream_pool->set_eof();
-  GP<DjVuDocument> doc = DjVuDocument::create_wait(pport->stream_url, (DjVuImageNotifier*)pport);
+  while ((length = str.read(buffer, sizeof(buffer))))
+    pool->add_data(buffer, length);
+  pool->set_eof();
+  return pool;
+}
+
+static void
+decode_single_page(ByteStream &str, DjVuInterface *notifier, GP<DjVuFile> &file)
+{
+  if (file)
+    G_THROW( ERR_MSG("DjVuImage.bad_call") );
+  GP<DjVuImageNotifier> pport = new DjVuImageNotifier(notifier);
+  const GURL url = GURL::UTF8("internal://fake/fake.djvu");
+  pport->set_source(url, read_single_page(str));
+  GP<DjVuDocument> doc = DjVuDocument::create_wait(url, (DjVuImageNotifier*)pport);
   GP<DjVuImage> dimg=doc->get_page(-1, true, (DjVuImageNotifier*)pport);
   file=dimg->get_djvu_file();
   if (file->is_decode_stopped())
@@ -525,6 +492,14 @@ DjVuImage::decode(ByteStream & str, DjVuInterface *notifier)
     G_THROW( ByteStream::EndOfFile ); // guess
   if (!file->is_decode_ok())
     G_THROW( ERR_MSG("DjVuImage.mult_error") );
+}
+
+void
+DjVuImage::decode(ByteStream & str, DjVuInterface *notifier)
+{
+  DEBUG_MSG("DjVuImage::decode(): decoding old way...\n");
+  DEBUG_MAKE_INDENT(3);
+  decode_single_page(str, notifier, file);
   DEBUG_MSG("decode DONE\n");
 }
 
@@ -663,6 +638,124 @@ DjVuImage::get_bitmap(const GRect &rect,
   return 0;
 }
 
+static double
+image_gamma(double gamma, const DjVuInfo &info)
+{
+  double correction = gamma > 0 ? gamma / info.gamma : 1.0;
+  if (correction < 0.1)
+    return 0.1;
+  if (correction > 10)
+    return 10;
+  return correction;
+}
+
+static GP<GPixmap>
+render_iw44_background(IW44Image &bg44, const GRect &rect,
+                       int width, int height, int subsample)
+{
+  GP<GPixmap> pm;
+  int w = bg44.get_width();
+  int h = bg44.get_height();
+  if (w==0 || h==0)
+    return 0;
+  // Determine how much bg44 is reduced
+  int red = compute_red(width,height,w,h);
+  if (red<1 || red>12)
+    return 0;
+  // Handle pure downsampling cases
+  if (subsample == red)
+    pm = bg44.get_pixmap(1,rect);
+  else if (subsample == 2*red)
+    pm = bg44.get_pixmap(2,rect);
+  else if (subsample == 4*red)
+    pm = bg44.get_pixmap(4,rect);
+  else if (subsample == 8*red)
+    pm = bg44.get_pixmap(8,rect);
+  // Handle fractional downsampling case
+  else if (red*4 == subsample*3)
+    {
+      GRect nrect = rect;
+      GRect xrect = rect;
+      xrect.xmin = (xrect.xmin/3)*4;
+      xrect.ymin = (xrect.ymin/3)*4;
+      xrect.xmax = ((xrect.xmax+2)/3)*4;
+      xrect.ymax = ((xrect.ymax+2)/3)*4;
+      nrect.translate(-xrect.xmin*3/4, -xrect.ymin*3/4);
+      if (xrect.xmax > w)
+        xrect.xmax = w;
+      if (xrect.ymax > h)
+        xrect.ymax = h;
+      GP<GPixmap> ipm = bg44.get_pixmap(1,xrect);
+      pm = GPixmap::create();
+      pm->downsample43(ipm, &nrect);
+    }
+  // Handle all other cases with pixmapscaler
+  else
+    {
+      // find suitable power of two
+      int po2 = 16;
+      while (po2>1 && subsample<po2*red)
+        po2 >>= 1;
+      // setup pixmap scaler
+      int inw = (w+po2-1)/po2;
+      int inh = (h+po2-1)/po2;
+      int outw = (width+subsample-1)/subsample;
+      int outh = (height+subsample-1)/subsample;
+      GP<GPixmapScaler> gps=GPixmapScaler::create(inw, inh, outw, outh);
+      GPixmapScaler &ps=*gps;
+      ps.set_horz_ratio(red*po2, subsample);
+      ps.set_vert_ratio(red*po2, subsample);
+      // run pixmap scaler
+      GRect xrect;
+      ps.get_input_rect(rect,xrect);
+      GP<GPixmap> ipm = bg44.get_pixmap(po2,xrect);
+      pm = GPixmap::create();
+      ps.scale(xrect, *ipm, rect, *pm);
+    }
+  return pm;
+}
+
+static GP<GPixmap>
+render_raw_background(GPixmap &bgpm, const GRect &rect,
+                       int width, int height, int subsample)
+{
+  GP<GPixmap> pm;
+  int w = bgpm.columns();
+  int h = bgpm.rows();
+  if (w==0 || h==0)
+    return 0;
+  // Determine how much bgpm is reduced
+  int red = compute_red(width,height,w,h);
+  if (red<1 || red>12)
+    return 0;
+  // Handle pure downsampling cases
+  int ratio = subsample/red;
+  if (subsample==ratio*red && ratio>=1)
+    {
+      pm = GPixmap::create();
+      if (ratio == 1)
+        pm->init(bgpm, rect);
+      else if (ratio > 1)
+        pm->downsample(&bgpm, ratio, &rect);
+    }
+  // Handle all other cases with pixmapscaler
+  else
+    {
+      // setup pixmap scaler
+      int outw = (width+subsample-1)/subsample;
+      int outh = (height+subsample-1)/subsample;
+      GP<GPixmapScaler> gps=GPixmapScaler::create(w, h, outw, outh);
+      GPixmapScaler &ps=*gps;
+      ps.set_horz_ratio(red, subsample);
+      ps.set_vert_ratio(red, subsample);
+      // run pixmap scaler
+      pm = GPixmap::create();
+      GRect xrect(0,0,w,h);
+      ps.scale(xrect, bgpm, rect, *pm);
+    }
+  return pm;
+}
+
 GP<GPixmap>
 DjVuImage::get_bg_pixmap(const GRect &rect, 
                          int subsample, double gamma, GPixel white) const
@@ -676,134 +769,21 @@ DjVuImage::get_bg_pixmap(const GRect &rect,
 
 
   if (width<=0 || height<=0 || !info) return 0;
-  // Compute gamma_correction
-  double gamma_correction = 1.0;
-  if (gamma > 0)
-    gamma_correction = gamma / info->gamma;
-  if (gamma_correction < 0.1)
-    gamma_correction = 0.1;
-  else if (gamma_correction > 10)
-    gamma_correction = 10;
+  const double gamma_correction = image_gamma(gamma, *info);
   
-  // CASE1: Incremental BG IW44Image
   GP<IW44Image> bg44 = get_bg44();
   if (bg44)
+    pm = render_iw44_background(*bg44, rect, width, height, subsample);
+  else
     {
-      int w = bg44->get_width();
-      int h = bg44->get_height();
-      // Avoid silly cases
-      if (w==0 || h==0 || width==0 || height==0)
-        return 0;
-      // Determine how much bg44 is reduced
-      int red = compute_red(width,height,w,h);
-      if (red<1 || red>12)
-        return 0;
-      // Handle pure downsampling cases
-      if (subsample == red)
-        pm = bg44->get_pixmap(1,rect);
-      else if (subsample == 2*red)
-        pm = bg44->get_pixmap(2,rect);    
-      else if (subsample == 4*red)
-        pm = bg44->get_pixmap(4,rect); 
-      else if (subsample == 8*red)
-        pm = bg44->get_pixmap(8,rect); 
-      // Handle fractional downsampling case
-      else if (red*4 == subsample*3)
-        {
-          GRect nrect = rect;
-          GRect xrect = rect;
-          xrect.xmin = (xrect.xmin/3)*4;
-          xrect.ymin = (xrect.ymin/3)*4;
-          xrect.xmax = ((xrect.xmax+2)/3)*4;
-          xrect.ymax = ((xrect.ymax+2)/3)*4;
-          nrect.translate(-xrect.xmin*3/4, -xrect.ymin*3/4);
-          if (xrect.xmax > w) 
-            xrect.xmax = w;
-          if (xrect.ymax > h) 
-            xrect.ymax = h;
-          GP<GPixmap> ipm = bg44->get_pixmap(1,xrect);
-          pm = GPixmap::create();
-          pm->downsample43(ipm, &nrect);
-        }
-      // Handle all other cases with pixmapscaler
-      else
-        {
-          // find suitable power of two
-          int po2 = 16;
-          while (po2>1 && subsample<po2*red)
-            po2 >>= 1;
-          // setup pixmap scaler
-          int inw = (w+po2-1)/po2;
-          int inh = (h+po2-1)/po2;
-          int outw = (width+subsample-1)/subsample;
-          int outh = (height+subsample-1)/subsample;
-          GP<GPixmapScaler> gps=GPixmapScaler::create(inw, inh, outw, outh);
-          GPixmapScaler &ps=*gps;
-          ps.set_horz_ratio(red*po2, subsample);
-          ps.set_vert_ratio(red*po2, subsample);
-          // run pixmap scaler
-          GRect xrect;
-          ps.get_input_rect(rect,xrect);
-          GP<GPixmap> ipm = bg44->get_pixmap(po2,xrect);
-          pm = GPixmap::create();
-          ps.scale(xrect, *ipm, rect, *pm);
-        }
-      // Apply gamma correction
-      if (pm)
-        if (gamma_correction!=1.0 || white != GPixel::WHITE)
-          pm->color_correct(gamma_correction, white);
-      return pm;
+      GP<GPixmap> bgpm = get_bgpm();
+      if (bgpm)
+        pm = render_raw_background(*bgpm, rect, width, height, subsample);
     }
-
-  // CASE 2: Raw background pixmap
-  GP<GPixmap>  bgpm = get_bgpm();
-  if (bgpm)
-    {
-      int w = bgpm->columns();
-      int h = bgpm->rows();
-      // Avoid silly cases
-      if (w==0 || h==0 || width==0 || height==0)
-        return 0;
-      // Determine how much bgpm is reduced
-      int red = compute_red(width,height,w,h);
-      if (red<1 || red>12)
-        return 0;
-      // Handle pure downsampling cases
-      int ratio = subsample/red;
-      if (subsample==ratio*red && ratio>=1)
-        {
-          pm = GPixmap::create();
-          if (ratio == 1)
-            pm->init(*bgpm, rect);
-          else if (ratio > 1)
-            pm->downsample(bgpm, ratio, &rect);
-        }
-      // Handle all other cases with pixmapscaler
-      else
-        {
-          // setup pixmap scaler
-          int outw = (width+subsample-1)/subsample;
-          int outh = (height+subsample-1)/subsample;
-          GP<GPixmapScaler> gps=GPixmapScaler::create(w, h, outw, outh);
-          GPixmapScaler &ps=*gps;
-          ps.set_horz_ratio(red, subsample);
-          ps.set_vert_ratio(red, subsample);
-          // run pixmap scaler
-          pm = GPixmap::create();
-          GRect xrect(0,0,w,h);
-          ps.scale(xrect, *bgpm, rect, *pm);
-        }
-      // Apply gamma correction
-      if (pm)
-        if (gamma_correction!=1.0 || white != GPixel::WHITE)
-          pm->color_correct(gamma_correction, white);
-      return pm;
-    }
-
-  // FAILURE
-  return 0;
+  if (pm && (gamma_correction!=1.0 || white != GPixel::WHITE))
+    pm->color_correct(gamma_correction, white);
+  return pm;
 }
-
 
 GP<GPixmap>
 DjVuImage::get_bg_pixmap(const GRect &rect, int subsample, double gamma) const
@@ -811,6 +791,129 @@ DjVuImage::get_bg_pixmap(const GRect &rect, int subsample, double gamma) const
   return get_bg_pixmap(rect, subsample, gamma, GPixel::WHITE);
 }
 
+
+// Build the coverage mask. Only palette pages need the visible blit list.
+static GP<GBitmap>
+render_mask(JB2Image *jimg, const GRect &rect, int subsample,
+            GList<int> *components)
+{
+  // Decode bitmap
+  GP<GBitmap> bm = GBitmap::create(rect.height(), rect.width());
+  bm->set_grays(1+subsample*subsample);
+  int rxmin = rect.xmin * subsample;
+  int rymin = rect.ymin * subsample;
+  for (int blitno = 0; blitno < jimg->get_blit_count(); blitno++)
+    {
+      const JB2Blit *pblit = jimg->get_blit(blitno);
+      const JB2Shape  &pshape = jimg->get_shape(pblit->shapeno);
+      if (pshape.bits &&
+          pblit->left <= rect.xmax * subsample &&
+          pblit->bottom <= rect.ymax * subsample &&
+          pblit->left+(int)pshape.bits->columns() >= rect.xmin*subsample &&
+          pblit->bottom+(int)pshape.bits->rows() >= rect.ymin*subsample )
+        {
+          // Record component list
+          if (components) components->append(blitno);
+          // Blit
+          bm->blit(pshape.bits,
+                   pblit->left - rxmin, pblit->bottom - rymin,
+                   subsample);
+        }
+    }
+  return bm;
+}
+
+static int
+stencil_palette(GPixmap *pm, const GRect &rect, int subsample,
+                double gamma_correction, GPixel white,
+                JB2Image *jimg, DjVuPalette *fg)
+{
+  GList<int> components;
+  GP<GBitmap> bm = render_mask(jimg, rect, subsample, &components);
+  // Perform attenuation from scratch
+  pm->attenuate(bm, 0, 0);
+  // Check that fgbc has the correct size
+  if (jimg->get_blit_count() != fg->colordata.size())
+    return 0;
+  // Copy and color correct palette
+  int palettesize = fg->size();
+  GTArray<GPixel> colors(0,palettesize-1);
+  for (int i=0; i<palettesize; i++)
+    fg->index_to_color(i, colors[i]);
+  GPixmap::color_correct(gamma_correction, white, colors, palettesize);
+  // Blit all components (one color at a time)
+  while (components.size() > 0)
+    {
+      GPosition nullpos;
+      GPosition pos = components;
+      int lastx = 0;
+      int colorindex = fg->colordata[components[pos]];
+      if (colorindex >= palettesize)
+        G_THROW( ERR_MSG("DjVuImage.corrupted") );
+      // Gather relevant components and relevant rectangle
+      GList<int> compset;
+      GRect comprect;
+      while (pos)
+        {
+          int blitno = components[pos];
+          const JB2Blit *pblit = jimg->get_blit(blitno);
+          if (pblit->left < lastx) break;
+          lastx = pblit->left;
+          if (fg->colordata[blitno] == colorindex)
+            {
+              const JB2Shape  &pshape = jimg->get_shape(pblit->shapeno);
+              GRect rect(pblit->left, pblit->bottom,
+                         pshape.bits->columns(), pshape.bits->rows());
+              comprect.recthull(comprect, rect);
+              compset.insert_before(nullpos, components, pos);
+              continue;
+            }
+          ++pos;
+        }
+      // Round alpha map rectangle
+      comprect.xmin = comprect.xmin / subsample;
+      comprect.ymin = comprect.ymin / subsample;
+      comprect.xmax = (comprect.xmax+subsample-1) / subsample;
+      comprect.ymax = (comprect.ymax+subsample-1) / subsample;
+      comprect.intersect(comprect, rect);
+      // Compute alpha map for that color
+      bm = 0;
+      bm = GBitmap::create(comprect.height(), comprect.width());
+      bm->set_grays(1+subsample*subsample);
+      int rxmin = comprect.xmin * subsample;
+      int rymin = comprect.ymin * subsample;
+      for (pos=compset; pos; ++pos)
+        {
+          int blitno = compset[pos];
+          const JB2Blit *pblit = jimg->get_blit(blitno);
+          const JB2Shape  &pshape = jimg->get_shape(pblit->shapeno);
+          bm->blit(pshape.bits,
+                   pblit->left - rxmin, pblit->bottom - rymin,
+                   subsample);
+        }
+      // Blend color into background pixmap
+      pm->blit(bm, comprect.xmin-rect.xmin, comprect.ymin-rect.ymin,
+               &colors[colorindex]);
+    }
+  return 1;
+}
+
+#ifndef SIMPLE_THREE_LAYER_RENDERING
+static GP<GPixmap>
+warp_foreground(const GPixmap &source, int desw, int desh, int red, int wantedred)
+{
+  int w = source.columns(), h = source.rows();
+  GP<GPixmapScaler> gps=GPixmapScaler::create(w,h,desw,desh);
+  GPixmapScaler &ps=*gps;
+  ps.set_horz_ratio(red, wantedred);
+  ps.set_vert_ratio(red, wantedred);
+  GP<GPixmap> nfg = GPixmap::create();
+  GRect provided(0,0,w,h);
+  GRect desired(0,0,desw,desh);
+  ps.scale(provided, source, desired, *nfg);
+  return nfg;
+}
+#endif
 
 int  
 DjVuImage::stencil(GPixmap *pm, const GRect &rect,
@@ -831,124 +934,13 @@ DjVuImage::stencil(GPixmap *pm, const GRect &rect,
   GP<GPixmap> fgpm = get_fgpm();
   GP<DjVuPalette> fgbc = get_fgbc();
   
-  // Compute gamma_correction
-  double gamma_correction = 1.0;
-  if (gamma > 0)
-    gamma_correction = gamma / info->gamma;
-  if (gamma_correction < 0.1)
-    gamma_correction = 0.1;
-  else if (gamma_correction > 10)
-    gamma_correction = 10;
+  const double gamma_correction = image_gamma(gamma, *info);
 
-  // Compute alpha map and relevant JB2Image components
-  GList<int> components;
-  GP<GBitmap> bm;
-  if (fgjb)
-    {
-      JB2Image *jimg = fgjb;
-      if (! (width && height && 
-             jimg->get_width() == width && 
-             jimg->get_height() == height ) )
-        return 0;
-      // Decode bitmap
-      bm = GBitmap::create(rect.height(), rect.width());
-      bm->set_grays(1+subsample*subsample);
-      int rxmin = rect.xmin * subsample;
-      int rymin = rect.ymin * subsample;
-      for (int blitno = 0; blitno < jimg->get_blit_count(); blitno++)
-        {
-          const JB2Blit *pblit = jimg->get_blit(blitno);
-          const JB2Shape  &pshape = jimg->get_shape(pblit->shapeno);
-          if (pshape.bits &&
-              pblit->left <= rect.xmax * subsample &&
-              pblit->bottom <= rect.ymax * subsample &&
-              pblit->left+(int)pshape.bits->columns() >= rect.xmin*subsample &&
-              pblit->bottom+(int)pshape.bits->rows() >= rect.ymin*subsample )
-            {
-              // Record component list
-              if (fgbc) components.append(blitno);
-              // Blit
-              bm->blit(pshape.bits, 
-                       pblit->left - rxmin, pblit->bottom - rymin, 
-                       subsample);
-            }
-        }
-    }
-
-
-  // TWO LAYER MODEL
-  if (bm && fgbc)
-    {
-      // Perform attenuation from scratch
-      pm->attenuate(bm, 0, 0);
-      // Check that fgbc has the correct size
-      JB2Image *jimg = fgjb;
-      DjVuPalette *fg = fgbc;
-      if (jimg->get_blit_count() != fg->colordata.size())
-        return 0;
-      // Copy and color correct palette
-      int palettesize = fg->size();
-      GTArray<GPixel> colors(0,palettesize-1);
-      for (int i=0; i<palettesize; i++)
-        fg->index_to_color(i, colors[i]);
-      GPixmap::color_correct(gamma_correction, white, colors, palettesize);
-      // Blit all components (one color at a time)
-      while (components.size() > 0)
-        {
-          GPosition nullpos;
-          GPosition pos = components;
-          int lastx = 0;
-          int colorindex = fg->colordata[components[pos]];
-          if (colorindex >= palettesize)
-            G_THROW( ERR_MSG("DjVuImage.corrupted") );
-          // Gather relevant components and relevant rectangle
-          GList<int> compset;
-          GRect comprect;
-          while (pos)
-            {
-              int blitno = components[pos];
-              const JB2Blit *pblit = jimg->get_blit(blitno);
-              if (pblit->left < lastx) break; 
-              lastx = pblit->left;
-              if (fg->colordata[blitno] == colorindex)
-                {
-                  const JB2Shape  &pshape = jimg->get_shape(pblit->shapeno);
-                  GRect rect(pblit->left, pblit->bottom, 
-                             pshape.bits->columns(), pshape.bits->rows());
-                  comprect.recthull(comprect, rect);
-                  compset.insert_before(nullpos, components, pos);
-                  continue;
-                }
-              ++pos;
-            }
-          // Round alpha map rectangle
-          comprect.xmin = comprect.xmin / subsample;
-          comprect.ymin = comprect.ymin / subsample;
-          comprect.xmax = (comprect.xmax+subsample-1) / subsample;
-          comprect.ymax = (comprect.ymax+subsample-1) / subsample;
-          comprect.intersect(comprect, rect);
-          // Compute alpha map for that color
-          bm = 0;
-          bm = GBitmap::create(comprect.height(), comprect.width());
-          bm->set_grays(1+subsample*subsample);
-          int rxmin = comprect.xmin * subsample;
-          int rymin = comprect.ymin * subsample;
-          for (pos=compset; pos; ++pos)
-            {
-              int blitno = compset[pos];
-              const JB2Blit *pblit = jimg->get_blit(blitno);
-              const JB2Shape  &pshape = jimg->get_shape(pblit->shapeno);
-              bm->blit(pshape.bits, 
-                       pblit->left - rxmin, pblit->bottom - rymin, 
-                       subsample);
-            }
-          // Blend color into background pixmap
-          pm->blit(bm, comprect.xmin-rect.xmin, comprect.ymin-rect.ymin, 
-                   &colors[colorindex]);
-        }
-      return 1;
-    }
-
+  if (!fgjb || fgjb->get_width()!=width || fgjb->get_height()!=height)
+    return 0;
+  if (fgbc)
+    return stencil_palette(pm, rect, subsample, gamma_correction, white, fgjb, fgbc);
+  GP<GBitmap> bm = render_mask(fgjb, rect, subsample, 0);
 
   // THREE LAYER MODEL
   if (bm && fgpm)
@@ -1016,14 +1008,7 @@ DjVuImage::stencil(GPixmap *pm, const GRect &rect,
             }
           else
             {
-              GP<GPixmapScaler> gps=GPixmapScaler::create(w,h,desw,desh);
-              GPixmapScaler &ps=*gps;
-              ps.set_horz_ratio(red, wantedred);
-              ps.set_vert_ratio(red, wantedred);
-              nfg = GPixmap::create();
-              GRect provided(0,0,w,h);
-              GRect desired(0,0,desw,desh);
-              ps.scale(provided, *fgpm, desired, *nfg);
+              nfg = warp_foreground(*fgpm, desw, desh, red, wantedred);
             }
           // Use combined warp+blend function
           pm->stencil(bm, nfg, supersample, &rect, gamma_correction, white);
@@ -1433,6 +1418,25 @@ void DjVuImage::set_rotate(int count)
   rotate_count = count % 4;
 }
 
+static void
+rotate_links(DjVuAnno &anno, const DjVuImage &page, int rotate_count)
+{
+  GRect input, output;
+  input = GRect(0,0,page.get_width(),page.get_height());
+  if (rotate_count & 1)
+    output = GRect(0,0,page.get_height(),page.get_width());
+  else
+    output = GRect(0,0,page.get_width(),page.get_height());
+  GRectMapper mapper;
+  mapper.clear();
+  mapper.set_input(input);
+  mapper.set_output(output);
+  mapper.rotate(-rotate_count);
+  GPList<GMapArea> &list=anno.ant->map_areas;
+  for(GPosition pos=list;pos;++pos)
+    list[pos]->unmap(mapper);
+}
+
 GP<DjVuAnno> 
 DjVuImage::get_decoded_anno()
 {
@@ -1442,31 +1446,12 @@ DjVuImage::get_decoded_anno()
     if( bs )
     {
       int rotate_count=get_rotate(); 
-      /// Brain damaged adjustment of annotation 
-      /// coordinates that reflect the orientation
-      /// flag in the info chunk....
+      // Account for the orientation flag in the INFO chunk.
       if (djvuinfo)
         rotate_count = rotate_count - djvuinfo->orientation;
-      ///decode
       djvuanno->decode(bs);
-      ///map hyperlinks correctly for rotation           
-      if( rotate_count & 3 )
-        {   
-          GRect input, output;
-          input = GRect(0,0,get_width(),get_height());
-          if (rotate_count & 1)
-            output = GRect(0,0,get_height(),get_width());
-          else
-            output = GRect(0,0,get_width(),get_height());
-          GRectMapper mapper;
-          mapper.clear();
-          mapper.set_input(input);
-          mapper.set_output(output);               
-          mapper.rotate(-rotate_count);
-          GPList<GMapArea> &list=djvuanno->ant->map_areas;
-          for(GPosition pos=list;pos;++pos)
-            list[pos]->unmap(mapper);
-        }
+      if (rotate_count & 3)
+        rotate_links(*djvuanno, *this, rotate_count);
       return djvuanno;
     }
     else
@@ -1474,80 +1459,47 @@ DjVuImage::get_decoded_anno()
 }
 
 
+static GRectMapper
+page_mapper(const DjVuImage &page, int rotation)
+{
+  GRectMapper mapper;
+  mapper.clear();
+  mapper.set_input(GRect(0, 0, page.get_width(), page.get_height()));
+  mapper.set_output(GRect(0, 0, page.get_real_width(), page.get_real_height()));
+  mapper.rotate(-rotation);
+  return mapper;
+}
+
 void
 DjVuImage::map(GRect &rect) const
 {
-    GRect input, output;
-    const int rotate_count=get_rotate(); 
-    if(rotate_count>0)
-    {  
-        input = GRect(0,0,get_width(), get_height());
-        output = GRect(0,0, get_real_width(), get_real_height());
-
-        GRectMapper mapper;
-        mapper.clear();
-        mapper.set_input(input);
-        mapper.set_output(output);               
-        mapper.rotate(-rotate_count);
-        mapper.map(rect);
-    }
+  const int rotation = get_rotate();
+  if (rotation>0)
+    page_mapper(*this, rotation).map(rect);
 }
 
 void
 DjVuImage::unmap(GRect &rect) const
 {
-    GRect input, output;
-    const int rotate_count=get_rotate(); 
-    if(rotate_count>0)
-    {  
-        input = GRect(0,0,get_width(), get_height());
-        output = GRect(0,0, get_real_width(), get_real_height());
-
-        GRectMapper mapper;
-        mapper.clear();
-        mapper.set_input(input);
-        mapper.set_output(output);               
-        mapper.rotate(-rotate_count);
-        mapper.unmap(rect);
-    }
+  const int rotation = get_rotate();
+  if (rotation>0)
+    page_mapper(*this, rotation).unmap(rect);
 }
 
 void
 DjVuImage::map(int &x, int &y) const
 {
-    GRect input, output;
-    const int rotate_count=get_rotate(); 
-    if(rotate_count>0)
-    {  
-        input = GRect(0,0,get_width(), get_height());
-        output = GRect(0,0, get_real_width(), get_real_height());
-
-        GRectMapper mapper;
-        mapper.clear();
-        mapper.set_input(input);
-        mapper.set_output(output);               
-        mapper.rotate(-rotate_count);
-        mapper.map(x, y);
-    }
+  const int rotation = get_rotate();
+  if (rotation>0)
+    page_mapper(*this, rotation).map(x, y);
 }
 
 void
 DjVuImage::unmap(int &x, int &y) const
 {
-    GRect input, output;
-    const int rotate_count=get_rotate(); 
-    if(rotate_count>0)
-    {  
-        input = GRect(0,0,get_width(), get_height());
-        output = GRect(0,0, get_real_width(), get_real_height());
-
-        GRectMapper mapper;
-        mapper.clear();
-        mapper.set_input(input);
-        mapper.set_output(output);               
-        mapper.rotate(-rotate_count);
-        mapper.unmap(x, y);
-    }
+  const int rotation = get_rotate();
+  if (rotation>0)
+    page_mapper(*this, rotation).unmap(x, y);
 }
 
 bool
@@ -1567,6 +1519,36 @@ DjVuImage::writeXML(ByteStream &str_out,const GURL &doc_url,const int flags) con
 {
   const GP<DjVuInfo> info(get_info());
   writeXMLPage(str_out,doc_url,flags,info,get_rotate(),get_mimetype());
+}
+
+static void
+write_xml_text(ByteStream &out, const GP<ByteStream> &data, int height)
+{
+  GP<DjVuText> text = DjVuText::create();
+  if (data)
+    text->decode(data);
+  text->writeText(out, height);
+}
+
+static void
+write_xml_metadata(ByteStream &out, const GP<ByteStream> &data)
+{
+  if (!data)
+    return;
+  GP<IFFByteStream> iff = IFFByteStream::create(data);
+  GUTF8String id;
+  while (iff->get_chunk(id))
+    {
+      GP<ByteStream> chunk = iff->get_bytestream();
+      if (id == "METa")
+        out.copy(*chunk);
+      else if (id == "METz")
+        {
+          chunk = BSByteStream::create(chunk);
+          out.copy(*chunk);
+        }
+      iff->close_chunk();
+    }
 }
 
 // Both decoded images and metadata-only document exports use this writer.
@@ -1611,43 +1593,10 @@ DjVuImage::writeXMLPage(ByteStream &str_out, const GURL &doc_url, int flags,
       anno->writeParam(str_out);
     }
   }
-  if(!(flags & NOTEXT))
-  {
-    const GP<DjVuText> text(DjVuText::create());
-    {
-      const GP<ByteStream> text_str(get_text());
-      if(text_str)
-      {
-        text->decode(text_str);
-      }
-      text->writeText(str_out,height);
-    }
-  }
-  if(!(flags & NOMETA))
-  {
-    const GP<ByteStream> meta_str(get_meta());
-    if(meta_str)
-    {
-      GP<IFFByteStream> giff=IFFByteStream::create(meta_str);
-      IFFByteStream &iff=*giff;
-      GUTF8String chkid;
-      while( iff.get_chunk(chkid))
-      {
-        GP<ByteStream> gbs(iff.get_bytestream());
-        if(chkid == "METa")
-        {
-	   str_out.copy(*gbs);
-          //str_out.writestring(gbs->getAsUTF8());
-        }else if(chkid == "METz")
-        {
-          gbs=BSByteStream::create(gbs);
-          str_out.copy(*gbs);
-          //str_out.writestring(gbs->getAsUTF8());
-        }
-        iff.close_chunk();
-      }
-    }
-  }
+  if (!(flags & NOTEXT))
+    write_xml_text(str_out, get_text(), height);
+  if (!(flags & NOMETA))
+    write_xml_metadata(str_out, get_meta());
   str_out.writestring(GUTF8String("</OBJECT>\n"));
   if(!(flags & NOMAP))
   {

@@ -61,3 +61,18 @@ lock while copying the include list.
 
 Run `annotation-regression.py` and `palette-regression.py` with the
 installed prefix and source root. Run `switch-mmr.py` with the prefix.
+
+## DjVuImage
+
+A typed layer lookup replaces repeated traversal of included files.
+The first matching layer keeps priority. Separate routines handle
+IW44 and raw backgrounds, the JB2 mask, palette stenciling, foreground
+scaling and link rotation. XML text and metadata output use their
+own writers. The legacy sequential reader completes a data pool before
+passing it to the notifier through a small source setter. The notifier
+no longer needs a friend declaration. Public methods retain page state and choose the rendering
+path.
+
+Use `reduction.py` with the installed prefix and source root to check
+rotations, tiles and scale factors. Compare full-page pixel and text
+hashes with `compare.sh`.
