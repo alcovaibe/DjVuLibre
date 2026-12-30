@@ -218,12 +218,18 @@ example separately, keep `DjVuOverride.h` alongside `miniexp.cpp`.
 Compared with [47b220a](https://github.com/alcovaibe/DjVuLibre/commit/47b220adf087fbedeb956797966a56960f7f583f),
 the full Linux x86-64 build with clang-tidy 19.1.7 went from 121 missing
 overrides across 17 implementation files to zero in 79 translation units.
-The duplicate `<stdio.h>` in `GOS.cpp` remains. A separate scan including
-project headers found the same 170 additional override sites on both
-revisions, counting each file, line, column and rule combination once.
+A separate scan including project headers found the same 170 additional
+override sites on both revisions, counting each file, line, column and
+rule combination once.
 GCC virtual tables for the 17 files matched the baseline in C++98, C++11
 and C++17. The installed headers and symbol lists matched in the full
 shared and minimal static builds. Native Windows builds were not run.
+
+The follow-up to [167262b](https://github.com/alcovaibe/DjVuLibre/commit/167262b13fddf8008587e4e2dd9ac6e6cadab218)
+removed the redundant `<stdio.h>` from the Unix and OS/2 block in
+[`GOS.cpp`](../../libdjvu/GOS.cpp). The unconditional include remains.
+The same four clang-tidy checks on the same 79 Linux translation units
+now report zero diagnostics, down from one duplicate include.
 
 ### First Linux measurements
 

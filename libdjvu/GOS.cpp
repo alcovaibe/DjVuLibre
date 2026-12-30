@@ -101,7 +101,6 @@
 # include <sys/time.h>
 # include <fcntl.h>
 # include <pwd.h>
-# include <stdio.h>
 # include <unistd.h>
 #endif
 
