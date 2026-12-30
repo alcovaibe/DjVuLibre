@@ -110,10 +110,10 @@
       Creates an include chunk pointing to <fileid>.
       The resulting file should then be included into a 
       multipage document.\\
-      {#PPM=<ppmfile>#} (psuedo-chunk) &
+      {#PPM=<ppmfile>#} (pseudo-chunk) &
       Create IW44 foreground and background chunks
       by masking and subsampling PPM file #ppmfile#.
-      This is used by program \Ref{cdjvu}.\\
+      If no mask was supplied, derive a JB2 mask from the PPM colors.\\
       {#chunk=<rawdatafile>#} &
       Creates the specified chunk with the specified raw data.
     \end{tabular}
@@ -213,9 +213,10 @@ usage()
          "   chunk=rawdatafile        --  Create the specified chunk from the raw data file\n"
          "   PPM=ppmfile              --  Create IW44 foreground and background chunks\n"
          "                                by masking and subsampling a PPM file.\n"
+         "                                Generate a JB2 mask if none is supplied.\n"
          "\n"
          "You may omit the specification of the information chunk. An information\n"
-         "chunk will be created using the image size of the first mask chunk\n"
+         "chunk will use the size of the first mask or the unmasked PPM.\n"
          "This program is sometimes able  to issue a warning when you are building an\n"
          "incorrect djvu file.\n"
          "\n");
@@ -389,10 +390,41 @@ check_for_shared_dict(GArray<GUTF8String> &argv)
 
 
 
+// Read an unmasked page once, before writing INFO. Explicit masks still
+// determine the dimensions and use the original subsampling path.
+static GP<GPixmap>
+automatic_ppm(const GArray<GUTF8String> &argv)
+{
+  const char *path = 0;
+  bool colors = false;
+  for (int i=2; i<=argv.hbound(); ++i)
+    {
+      const char *arg = argv[i];
+      if (!strncmp(arg, "Sjbz=", 5) || !strncmp(arg, "Smmr=", 5))
+        return 0;
+      if (!strncmp(arg, "PPM=", 4))
+        {
+          if (path)
+            G_THROW("djvumake: duplicate PPM");
+          path = arg + 4;
+        }
+      if ((!strncmp(arg, "FG", 2) || !strncmp(arg, "BG", 2)) &&
+          argv[i].length() > 4 && arg[4] == '=')
+        colors = true;
+    }
+  if (!path)
+    return 0;
+  if (colors)
+    G_THROW("djvumake: automatic PPM already supplies foreground and background");
+  GP<ByteStream> input = ByteStream::create(GURL::Filename::UTF8(path), "rb");
+  return GPixmap::create(*input);
+}
+
 // -- Create info chunk from specification or mask
 
 void
-create_info_chunk(IFFByteStream &iff, GArray<GUTF8String> &argv)
+create_info_chunk(IFFByteStream &iff, GArray<GUTF8String> &argv,
+                  const GPixmap *page)
 {
   const int argc=argv.hbound()+1;
   // Process info specification
@@ -430,6 +462,14 @@ create_info_chunk(IFFByteStream &iff, GArray<GUTF8String> &argv)
     G_THROW("djvumake: incorrect height in 'INFO' chunk specification\n");
   if (dpi>0 && (dpi<25 || dpi>6000))
     G_THROW("djvumake: incorrect dpi in 'INFO' chunk specification\n");
+  if (page)
+    {
+      if (w < 0) w = page->columns();
+      if (h < 0) h = page->rows();
+      if (w < 1 || h < 1 || w >= 32768 || h >= 32768 ||
+          w != (int)page->columns() || h != (int)page->rows())
+        G_THROW("djvumake: PPM dimensions invalid or inconsistent with INFO");
+    }
   // Search first mask chunks if size is still unknown
   if (h<0 || w<0)
     {
@@ -702,28 +742,159 @@ void processBackground(const GPixmap* image, const JB2Image *mask,
                        GPixmap& subsampled_image, GBitmap& subsampled_mask);
 
 
+static void
+maskedSubsample(const GPixmap*, const GBitmap*, GPixmap&, GBitmap&,
+                int, int, int minpixels=1);
+
+static inline int
+color_distance(const GPixel &p, const GPixel &q)
+{
+  int dr = p.r-q.r, dg = p.g-q.g, db = p.b-q.b;
+  return dr*dr + dg*dg + db*db;
+}
+
+// Seed each region with the page's lightest and darkest colors. Refine
+// these estimates using local RGB means. An empty class retains its seed
+// so a solid region can be entirely ink or entirely paper.
+static GP<GBitmap>
+separate_page(const GPixmap &image)
+{
+  const int width = image.columns(), height = image.rows();
+  GPixel paper = GPixel::BLACK, ink = GPixel::WHITE;
+  int light = -1, dark = 256;
+  for (int y=0; y<height; ++y)
+    {
+      const GPixel *row = image[y];
+      for (int x=0; x<width; ++x)
+        {
+          const GPixel &p = row[x];
+          int level = (77*p.r + 150*p.g + 29*p.b) >> 8;
+          if (level > light) { light = level; paper = p; }
+          if (level < dark) { dark = level; ink = p; }
+        }
+    }
+  GP<GBitmap> mask = GBitmap::create(height, width);
+  // Avoid promoting small variations on nearly uniform paper to ink.
+  if (light - dark < 12)
+    return mask;
+  const int side = 32;
+  for (int y=0; y<height; y+=side)
+    for (int x=0; x<width; x+=side)
+      {
+        const int right = x+side < width ? x+side : width;
+        const int top = y+side < height ? y+side : height;
+        GPixel center[2] = { paper, ink };
+        for (int pass=0; pass<3; ++pass)
+          {
+            int sum[2][4] = {};
+            for (int j=y; j<top; ++j)
+              {
+                const GPixel *row = image[j];
+                unsigned char *bits = (*mask)[j];
+                for (int i=x; i<right; ++i)
+                  {
+                    const GPixel &p = row[i];
+                    int k = color_distance(p, center[1]) < color_distance(p, center[0]);
+                    if (pass == 2)
+                      {
+                        bits[i] = k;
+                        continue;
+                      }
+                    sum[k][0] += p.r;
+                    sum[k][1] += p.g;
+                    sum[k][2] += p.b;
+                    sum[k][3]++;
+                  }
+              }
+            for (int k=0; k<2; ++k)
+              if (int n = sum[k][3])
+                {
+                  center[k].r = sum[k][0]/n;
+                  center[k].g = sum[k][1]/n;
+                  center[k].b = sum[k][2]/n;
+                }
+          }
+      }
+  return mask;
+}
+
+static void
+write_stencil(IFFByteStream &iff, const GBitmap &mask)
+{
+  GP<JB2Image> stencil = JB2Image::create();
+  const int width = mask.columns(), height = mask.rows();
+  stencil->set_dimension(width, height);
+  // JB2 shapes must be tight. Omit blank tiles, including a blank page.
+  const int side = 256;
+  for (int y=0; y<height; y+=side)
+    for (int x=0; x<width; x+=side)
+      {
+        GRect bounds;
+        bounds.xmin = x+side;
+        bounds.ymin = y+side;
+        for (int j=y; j<y+side && j<height; ++j)
+          {
+            const unsigned char *bits = mask[j];
+            for (int i=x; i<x+side && i<width; ++i)
+              if (bits[i])
+                {
+                  if (i < bounds.xmin) bounds.xmin = i;
+                  if (i >= bounds.xmax) bounds.xmax = i+1;
+                  if (j < bounds.ymin) bounds.ymin = j;
+                  bounds.ymax = j+1;
+                }
+          }
+        if (bounds.isempty())
+          continue;
+        JB2Shape shape;
+        shape.parent = -1;
+        shape.userdata = 0;
+        shape.bits = GBitmap::create(mask, bounds, 4);
+        JB2Blit blit;
+        blit.left = bounds.xmin;
+        blit.bottom = bounds.ymin;
+        blit.shapeno = stencil->add_shape(shape);
+        stencil->add_blit(blit);
+      }
+  iff.put_chunk("Sjbz");
+  stencil->encode(iff.get_bytestream());
+  iff.close_chunk();
+  flag_contains_stencil = 1;
+}
+
 // -- Create both foreground and background by masking and subsampling
 
-void 
-create_masksub_chunks(IFFByteStream &iff, const GURL &url)
+void
+create_masksub_chunks(IFFByteStream &iff, const GURL &url, GP<GPixmap> graw_pm)
 {
-  // Check and load pixmap file
-  if (!g().stencil)
-    G_THROW("The use of a raw ppm image requires a stencil");
-  GP<ByteStream> gibs=ByteStream::create(url, "rb");
-  ByteStream &ibs=*gibs;
-  GP<GPixmap> graw_pm=GPixmap::create(ibs);
+  GP<GBitmap> generated;
+  if (graw_pm)
+    {
+      generated = separate_page(*graw_pm);
+      write_stencil(iff, *generated);
+    }
+  else
+    {
+      if (!g().stencil)
+        G_THROW("The use of a raw ppm image requires a stencil");
+      GP<ByteStream> gibs=ByteStream::create(url, "rb");
+      graw_pm=GPixmap::create(*gibs);
+      if ((int) g().stencil->get_width() != (int) graw_pm->columns())
+        G_THROW("Stencil and raw image have different widths!");
+      if ((int) g().stencil->get_height() != (int) graw_pm->rows())
+        G_THROW("Stencil and raw image have different heights!");
+    }
   GPixmap &raw_pm=*graw_pm;
-  if ((int) g().stencil->get_width() != (int) raw_pm.columns())
-    G_THROW("Stencil and raw image have different widths!");
-  if ((int) g().stencil->get_height() != (int) raw_pm.rows())
-    G_THROW("Stencil and raw image have different heights!");
   // Encode foreground
   {
     GP<GPixmap> gfg_img=GPixmap::create();
     GPixmap &fg_img=*gfg_img;
     GP<GBitmap> fg_mask=GBitmap::create();
-    processForeground(&raw_pm, g().stencil, fg_img, *fg_mask);
+    // Use all classified pixels so that even one-pixel strokes supply color.
+    if (generated)
+      maskedSubsample(&raw_pm, generated, fg_img, *fg_mask, 6, 1);
+    else
+      processForeground(&raw_pm, g().stencil, fg_img, *fg_mask);
     GP<IW44Image> fg_pm = IW44Image::create_encode(fg_img, fg_mask, IW44Image::CRCBfull);
     IWEncoderParms parms[8];
     iff.put_chunk("FG44");
@@ -736,7 +907,10 @@ create_masksub_chunks(IFFByteStream &iff, const GURL &url)
     GP<GPixmap> gbg_img=GPixmap::create();
     GPixmap &bg_img=*gbg_img;
     GP<GBitmap> bg_mask=GBitmap::create();
-    processBackground(&raw_pm, g().stencil, bg_img, *bg_mask);
+    if (generated)
+      maskedSubsample(&raw_pm, generated, bg_img, *bg_mask, 3, 0);
+    else
+      processBackground(&raw_pm, g().stencil, bg_img, *bg_mask);
     GP<IW44Image> bg_pm = IW44Image::create_encode(bg_img, bg_mask, IW44Image::CRCBnormal);
     IWEncoderParms parms[4];
     parms[0].bytes = 10000;
@@ -883,7 +1057,8 @@ main(int argc, char **argv)
       // Check if shared dicts are present
       check_for_shared_dict(dargv);
       // Create information chunk
-      create_info_chunk(iff, dargv);
+      GP<GPixmap> page = automatic_ppm(dargv);
+      create_info_chunk(iff, dargv, page);
       // Parse all arguments
       for (int i=2; i<argc; i++)
         {
@@ -966,7 +1141,8 @@ main(int argc, char **argv)
             {
               if (flag_contains_bg || flag_contains_fg)
                 DjVuPrintErrorUTF8("%s","djvumake: Duplicate 'FGxx' or 'BGxx' chunk\n");
-              create_masksub_chunks(iff, GURL::Filename::UTF8(4+(const char *)dargv[i]));
+              create_masksub_chunks(iff, GURL::Filename::UTF8(4+(const char *)dargv[i]), page);
+              page = 0;
               flag_contains_bg = 1;
               flag_contains_fg = 1;
             }
@@ -1173,7 +1349,7 @@ maskedSubsample(const GPixmap* img,
                 GPixmap& subsampled_image,
                 GBitmap& subsampled_mask,
                 int gridwidth, int inverted_mask, 
-                int minpixels=1
+                int minpixels
                 )
 {
   const GPixmap& image= *img;

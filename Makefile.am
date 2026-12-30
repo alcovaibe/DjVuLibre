@@ -59,6 +59,8 @@ EXTRA_DIST += docs/master2/subpixel.md tests/master2/subpixel.c tests/master2/su
 
 EXTRA_DIST += docs/master2/high-depth.md tests/master2/high-depth.py
 
+EXTRA_DIST += docs/master2/mfb.md tests/master2/mfb.py
+
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)

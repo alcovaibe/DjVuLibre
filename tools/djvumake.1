@@ -44,8 +44,8 @@ Create the initial information chunk.  Arguments
 .IR w ", " h ", and " dpi
 describe the width, height and resolution of the image.  All arguments
 may be omitted.  The default resolution is 300 dpi.  The default width
-and height will be retrieved from the first mask chunk specified in the
-command line options.
+and height will be retrieved from the first mask chunk or, if a mask
+is being generated, from the PPM image.
 .TP
 .BI Sjbz= jb2file
 Create a 
@@ -205,8 +205,24 @@ foreground color chunk
 by masking and subsampling the 
 .SM PPM
 file
-.IR ppmfile.
-
+.IR ppmfile .
+If no
+.B Sjbz
+or
+.B Smmr
+mask is supplied, separate dark marks from light paper using local color
+estimates and write a JB2 mask as well. For example,
+.IP "" 3
+.B djvumake my.djvu PPM=myimage.ppm
+.IP
+The default resolution is 300 dpi. Specify
+.B INFO=,,450
+before the PPM argument for 450 dpi.
+Do not add another foreground, background or PPM argument in this mode.
+The color layers are lossy. For photographs, consider
+.BR c44 .
+For precise control over the separation, supply a mask.
+.IP
 Assume, for instance, that we have a 
 .SM PPM 
 image 
