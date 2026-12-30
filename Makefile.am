@@ -80,7 +80,11 @@ EXTRA_DIST += docs/master2/dependencies.md
 EXTRA_DIST += tests/master2/save-job.c
 EXTRA_DIST += tests/master2/xml-session.cpp
 
-check_PROGRAMS = tests/master2/decoder-limits tests/master2/field-groups
+check_PROGRAMS = tests/master2/decoder-limits tests/master2/field-groups tests/master2/page-operations
+tests_master2_page_operations_SOURCES = tests/master2/page-operations.cpp
+tests_master2_page_operations_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_page_operations_LDADD = libdjvu/libdjvulibre.la
+
 tests_master2_field_groups_SOURCES = tests/master2/field-groups.cpp
 tests_master2_field_groups_CPPFLAGS = -I$(top_srcdir)/libdjvu
 tests_master2_field_groups_LDADD = libdjvu/libdjvulibre.la
@@ -92,7 +96,8 @@ tests_master2_decoder_limits_LDADD = libdjvu/libdjvulibre.la $(JPEG_LIBS)
 check-local: $(check_PROGRAMS)
 	if test "x$(build)" = "x$(host)"; then \
 	  ./tests/master2/decoder-limits$(EXEEXT) || exit 1; \
-	  ./tests/master2/field-groups$(EXEEXT) || exit 1; \
+	  ./tests/master2/field-groups$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
+	  ./tests/master2/page-operations$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  $(SHELL) "$(top_srcdir)/tests/master2/build-check.sh" \
 	    "$(abs_top_builddir)" "$(abs_top_srcdir)" "$(EXEEXT)"; \
 	else \

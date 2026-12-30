@@ -1805,10 +1805,10 @@ get_anno(GP<DjVuFile> f)
 }
 
 static GP<DjVuTXT>
-get_text(GP<DjVuFile> file)
-{ 
+get_text(const DjVuImage &page)
+{
   GUTF8String chkid;
-  GP<IFFByteStream> iff = IFFByteStream::create(get_anno(file));
+  GP<IFFByteStream> iff = IFFByteStream::create(get_anno(page.get_djvu_file()));
   while (iff->get_chunk(chkid))
     {
       if (chkid == "TXTa") 
@@ -2061,13 +2061,11 @@ print(ByteStream &str,
 // ***********************************************************************
 
 
-void
-DjVuToPS::
-parse_range(GP<DjVuDocument> doc, 
-             GUTF8String page_range, 
-             GList<int> &pages_todo)
+// Range syntax is one-based. Convert to zero-based page indices here,
+// including the explicit blank page (0) used by booklet printing.
+static void
+append_page_range(int doc_pages, GUTF8String &page_range, GList<int> &pages_todo)
 {
-  int doc_pages = doc->get_pages_num();
   if (!page_range.length())
     page_range.format("1-%d", doc_pages);
   DEBUG_MSG("page_range='" << (const char *)page_range << "'\n");
@@ -2141,6 +2139,13 @@ parse_range(GP<DjVuDocument> doc,
         for(int page_num=start_page; page_num>=end_page; page_num--)
           pages_todo.append(page_num-1);
     }
+}
+
+void
+DjVuToPS::
+parse_range(GP<DjVuDocument> doc, GUTF8String page_range, GList<int> &pages_todo)
+{
+  append_page_range(doc->get_pages_num(), page_range, pages_todo);
 }
 
 class DjVuToPS::DecodePort : public DjVuPort
@@ -2288,13 +2293,19 @@ wait_for_print_page(const GP<DjVuToPS::DecodePort> &port, const GP<DjVuFile> &dj
     hooks.progress(1, hooks.progress_data);
 }
 
-GP<DjVuImage>
-DjVuToPS::
-decode_page(GP<DjVuDocument> doc,
-            int page_num, int cnt, int todo)
+namespace {
+struct DecodeHooks
 {
-  DEBUG_MSG("processing page #" << page_num << "\n");
-  prepare_decode_port(port,doc);
+  PrintHooks wait;
+  void (*const &info)(int, int, int, DjVuToPS::Stage, void *);
+  void *const &info_data;
+};
+}
+
+static GP<DjVuImage>
+load_print_page(const GP<DjVuDocument> &doc, const GP<DjVuToPS::DecodePort> &port,
+                const DecodeHooks &hooks, int page_num, int cnt, int todo)
+{
   GP<DjVuFile> djvu_file;
   GP<DjVuImage> dimg;
   if (page_num >= 0 && page_num < doc->get_pages_num())
@@ -2307,15 +2318,28 @@ decode_page(GP<DjVuDocument> doc,
   // get_page() will start decoding if necessary, and will not
   // return until the decoding is over in a single threaded
   // environment. That's why we call get_djvu_file() first.
-  if (info_cb)
-    info_cb(page_num, cnt, todo, DECODING, info_cl_data);
+  if (hooks.info)
+    hooks.info(page_num, cnt, todo, DjVuToPS::DECODING, hooks.info_data);
   // Do NOT decode the page synchronously here!!!
   // The plugin will deadlock otherwise.
   dimg = doc->get_page(page_num, false);
   djvu_file = dimg->get_djvu_file();
-  const PrintHooks hooks={refresh_cb,refresh_cl_data,dec_progress_cb,dec_progress_cl_data};
-  wait_for_print_page(port, djvu_file, page_num, hooks);
+  wait_for_print_page(port, djvu_file, page_num, hooks.wait);
   return dimg;
+}
+
+GP<DjVuImage>
+DjVuToPS::
+decode_page(GP<DjVuDocument> doc,
+            int page_num, int cnt, int todo)
+{
+  DEBUG_MSG("processing page #" << page_num << "\n");
+  prepare_decode_port(port,doc);
+  const DecodeHooks hooks = {
+    {refresh_cb, refresh_cl_data, dec_progress_cb, dec_progress_cl_data},
+    info_cb, info_cl_data
+  };
+  return load_print_page(doc, port, hooks, page_num, cnt, todo);
 }
 
 void
@@ -2328,8 +2352,8 @@ process_single_page(ByteStream &str,
   GP<DjVuTXT> txt;
   GP<DjVuImage> dimg;
   dimg = decode_page(doc, page_num, cnt, todo);
-  if (options.get_text())
-    txt = get_text(dimg->get_djvu_file());
+  if (dimg && options.get_text())
+    txt = get_text(*dimg);
   if (info_cb)
     info_cb(page_num, cnt, todo, PRINTING, info_cl_data);
   if (!magic)
@@ -2439,6 +2463,41 @@ booklet_order(GList<int>& pages, int smax)
 }
 
 
+namespace {
+// Own the print order and its cursor together. Rebuilding the list
+// for booklet printing invalidates all existing positions.
+class PrintPages
+{
+  GList<int> pages;
+  GPosition position;
+public:
+  PrintPages(int count, GUTF8String &range)
+  {
+    append_page_range(count, range, pages);
+    position = pages;
+  }
+  int size() const { return pages.size(); }
+  void booklet(int max_sheets)
+  {
+    booklet_order(pages, max_sheets * 4);
+    position = pages;
+  }
+  bool more() const { return !!position; }
+  int next()
+  {
+    const int page = pages[position];
+    ++position;
+    return page;
+  }
+  void next_side(pdata &side, int offset)
+  {
+    side.page1 = next();
+    side.page2 = next();
+    side.offset = offset;
+  }
+};
+}
+
 // ***********************************************************************
 // ******* PUBLIC FUNCTIONS FOR PRINTING MULTIPLE PAGES ******************
 // ***********************************************************************
@@ -2453,17 +2512,14 @@ print(ByteStream &str,
 {
   DEBUG_MSG("DjVuToPS::print(): Printing DjVu document\n");
   DEBUG_MAKE_INDENT(3);
-  // Get page range
-  GList<int> pages_todo;
-  parse_range(doc, page_range, pages_todo);
-  int todo = pages_todo.size();
+  PrintPages pages(doc->get_pages_num(), page_range);
+  const int todo = pages.size();
   if (options.get_format()==Options::EPS)
     {
       /* Encapsulated Postscript mode */
       if (todo != 1)
         G_THROW(ERR_MSG("DjVuToPS.only_one_page"));
-      GPosition pos = pages_todo;
-      int page_num = pages_todo[pos];
+      const int page_num = pages.next();
       GP<DjVuImage> dimg = decode_page(doc,page_num,0,todo);
       if (! dimg)
         G_THROW(ERR_MSG("DjVuToPS.no_image") + GUTF8String("\t1"));
@@ -2478,8 +2534,8 @@ print(ByteStream &str,
       int cnt = 0;
       store_doc_prolog(str, todo, 0, 0);
       store_doc_setup(str);
-      for(GPosition pos = pages_todo; pos; ++pos)
-        process_single_page(str,doc,pages_todo[pos],cnt++,todo,0);
+      while (pages.more())
+        process_single_page(str,doc,pages.next(),cnt++,todo,0);
       store_doc_trailer(str);
     }
   else
@@ -2493,27 +2549,24 @@ print(ByteStream &str,
       if (! sheets_max)
         sheets_max = sheets_left;
       // -- reorder pages
-      booklet_order(pages_todo, sheets_max*4);
+      pages.booklet(sheets_max);
       // -- print
       int sides = 0;
       int sheetpos = sheets_max;
       store_doc_prolog(str, sides_todo, 0, 0);
       store_doc_setup(str);
-      for (GPosition p=pages_todo; p; ++p)
+      while (pages.more())
         {
-          struct pdata inf;
-          inf.page1 = pages_todo[p]; 
-          inf.page2 = pages_todo[++p]; 
+          pdata inf;
           inf.smax = sheets_max;
           inf.spos = --sheetpos;
-          inf.offset = options.get_bookletalign();
+          const int offset = options.get_bookletalign();
+          pages.next_side(inf, offset);
           if (options.get_bookletmode() != Options::VERSO)
-            process_double_page(str,doc,(void*)&inf,sides++,sides_todo);
-          inf.page1 = pages_todo[++p]; 
-          inf.page2 = pages_todo[++p]; 
-          inf.offset = -inf.offset;
+            process_double_page(str,doc,&inf,sides++,sides_todo);
+          pages.next_side(inf, -offset);
           if (options.get_bookletmode() != Options::RECTO)
-            process_double_page(str,doc,(void*)&inf,sides++,sides_todo);
+            process_double_page(str,doc,&inf,sides++,sides_todo);
           sheets_left -= 1;
           if (sheetpos <= 0)
             sheetpos = ((sheets_max<sheets_left) ? sheets_max : sheets_left);
