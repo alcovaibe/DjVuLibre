@@ -44,7 +44,7 @@ github,sourceforge,status_at_source,source_updated_utc,area,master2_state,priori
 44,feature-requests/107,open,2023-01-17,codec,review,P3,
 45,bugs/365,open,2025-08-17,codec,verified,P1,1dbf84948c8edeec8e936dec6dc1fd003603b8c0
 46,feature-requests/109,open,2025-11-21,packaging,partial,P2,
-47,feature-requests/110,open,2026-07-30,packaging,partial,P1,
+47,feature-requests/110,open,2026-07-30,packaging,wine-tested,P1,
 48,patches/45,accepted,2026-12-19,core,upstream-change,P2,
 49,bugs/375,open,2026-12-10,advisory,guarded,P0,
 50,bugs/376,open,2026-12-10,advisory,guarded,P0,

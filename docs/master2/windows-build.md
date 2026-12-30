@@ -123,6 +123,80 @@ listed in the import tables, put the bundled `doc/lizard2002.djvu` beside
 exit code means the C client checked API 24 and rendered both pages.
 Repeat for all three architectures. Linking alone cannot verify this step.
 
+## Build a local x64 SDK for Python clients
+
+The kit contains the Release or MinGW x64 DjVuLibre DLL and its matching
+import library, the two public C headers, a CPython extension and its
+source, notices, the test script and `SHA256SUMS`. Keep the DLL name and
+import library together. Use the MSVC `.lib` with Visual Studio or the
+MinGW `.dll.a` with MinGW. The archive is a local development artifact.
+It contains no Python interpreter, third-party runtime DLLs or sample books.
+
+Use regular 64-bit CPython with its development files and install `pefile`
+in the build interpreter. The example extension `_djvucheck` uses the
+CPython limited API with a 3.8 floor and links to `python3.lib`. Its
+`page_count(str)` method uses DjVuLibre's UTF-8 filename API, processes
+the decoder message queue and releases the GIL during document access.
+
+### Native MSVC build
+
+From an x64 Native Tools Command Prompt, select the x64 interpreter that
+provides `include\Python.h`, `libs\python3.lib` and `python3.dll`. The
+following command builds both configurations, tests the Release extension
+in a fresh interpreter and archives the Release kit after the checks pass.
+
+```bat
+py -3.12-64 tests\master2\windows-build.py --build x64 --sdk "%TEMP%\djvu-x64-msvc.zip"
+```
+
+### MinGW cross-build
+
+Use the installed x64 prefix from the previous cross-compilation steps
+and a genuine Windows AMD64 CPython SDK. For example, the Python Software
+Foundation's NuGet package `python` 3.12.10 has the SDK in `tools/`.
+The SHA-256 of the .nupkg used for this check is
+`0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8`.
+Keep the package outside the checkout. The script downloads nothing.
+
+```sh
+python3 tests/master2/windows-sdk.py \
+  --mingw "$work/install-x86_64-w64-mingw32" \
+  --python-sdk "$HOME/cpython-x64/tools" \
+  --output "$work/djvu-x64-mingw.zip"
+```
+
+The check inspects AMD64 PE headers, the Python initialization export,
+the extension's imports from DjVuLibre and Python, and the MinGW runtime
+imports. Use a fresh output name. For identical input files and the same
+MinGW toolchain, rebuilding the kit at another path should produce the
+same ZIP bytes. Rebuilding the underlying DLL from source can change it.
+
+### Run the extension
+
+Unpack the ZIP on Windows. The sample below uses the MinGW kit. In
+`C:\mingw-runtime` place `libstdc++-6.dll`, `libgcc_s_seh-1.dll` and
+`libwinpthread-1.dll` from the exact x64 POSIX toolchain used to build
+the DLL. For MSVC, use the matching Visual C++ runtime and omit
+`--runtime`. Run from the checkout so the sample document is available.
+
+```bat
+py -3.12-64 -I -S tests\master2\windows-sdk.py --check C:\djvu-sdk --runtime C:\mingw-runtime --sample doc\lizard2002.djvu
+```
+
+The test starts a separate Python process, imports the compiled module,
+checks missing files and invalid arguments, then counts two pages in the
+original document and a copy with a Cyrillic filename. The parent deletes
+the copy after the reader exits. DjVuLibre can hold file references after
+the caller releases its document. Temporary-file cleanup may otherwise
+fail on Windows with a sharing violation. To exercise the same C extension on Linux
+with a locally installed DjVuLibre, use a prefix with `include/libdjvu`
+and `lib/libdjvulibre.so`. This checks the extension logic separately
+from Windows loading and requires the Linux CPython development headers.
+
+```sh
+python3 tests/master2/windows-sdk.py --linux "$HOME/djvulibre-install"
+```
+
 ## Boot an offline QEMU guest
 
 Use a Debian 13 Linux host with Python 3 and QEMU 10.0 machine support.

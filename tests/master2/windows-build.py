@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from xml.etree import ElementTree as ET
 
@@ -140,7 +141,14 @@ def main():
                         help="also check local JPEG, TIFF and zlib source files")
     parser.add_argument("--build", choices=["x86", "x64"],
                         help="build Debug and Release in a matching VS developer prompt")
+    parser.add_argument("--sdk", type=Path, metavar="ZIP",
+                        help="also test and package the x64 Release DLL with CPython")
     args = parser.parse_args()
+    if args.sdk:
+        require(args.build == "x64", "--sdk requires --build x64")
+        require(sys.maxsize > 2**32 and sys.implementation.name == "cpython",
+                "Use 64-bit CPython for the Windows x64 SDK")
+        require(not args.sdk.exists(), f"Refusing to overwrite {args.sdk}")
     sources, defines = check_projects(args.with_dependencies)
     if args.build:
         require(os.name == "nt" and shutil.which("cl.exe") and
@@ -149,6 +157,10 @@ def main():
         for config in CONFIGS:
             with tempfile.TemporaryDirectory(prefix="djvulibre-") as tmp:
                 build_core(sources, defines, args.build, config, Path(tmp))
+                if args.sdk and config == "Release":
+                    subprocess.run([sys.executable, Path(__file__).with_name("windows-sdk.py"),
+                                    "--msvc", tmp, "--python-sdk", sys.base_prefix,
+                                    "--output", args.sdk], check=True)
 
 
 if __name__ == "__main__":
