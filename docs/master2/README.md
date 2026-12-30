@@ -315,6 +315,11 @@ cleared the 11 long switches in the five-query CodeQL suite. The 77
 dependency and 7 field-count results remain. The same series includes
 a separate fix for multi-strip JPEG input in the TIFF to PDF converter.
 
+## Release security inventory
+
+Use the [local SBOM and advisory review guide](sbom.md) for each staged release,
+including the actual build dependencies and codec configuration.
+
 ## Keep releases distinct
 
 | Channel | Git tag | Release title |

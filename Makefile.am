@@ -235,3 +235,5 @@ endif
 	fi
 
 EXTRA_DIST += docs/master2/sanitizers.md tests/master2/sanitizers.py
+
+EXTRA_DIST += docs/master2/sbom.md tests/master2/sbom.py
