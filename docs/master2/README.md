@@ -186,11 +186,44 @@ interception independent. Build logs and the database contain local paths
 and source information. Keep the output private.
 
 The driver exits nonzero on missing tools, failed builds or tool errors.
-It writes `summary.json` after the selected tools finish. CodeQL results,
-clang-tidy warnings and high complexity are review items. The driver
-applies no automated fixes. The count above 15 in the Lizard summary is
-a review filter. Compare runs using the same build options and versions.
-ShellCheck returns a failure status when its selected scripts have findings.
+It writes `summary.json` after the selected tools succeed. The clang-tidy
+run treats `modernize-use-override` diagnostics as errors. ShellCheck
+also fails on findings. Other clang-tidy warnings, CodeQL results and
+Lizard complexity above 15 are review items. The driver applies no
+automated fixes. Compare runs using the same build options and versions.
+
+### C++ override checks
+
+Run both checks from the repository root with the full build described above.
+
+```sh
+make -C "$work/full" check
+python3 tests/master2/analyze.py "$work/tidy" --only clang-tidy -j 4
+```
+
+Native `make check` runs [override-dispatch](../../tests/master2/override-dispatch.cpp)
+in both build profiles. It exercises reads and seeks through `ByteStream`
+on copied, read-only and pooled data. It also checks BZZ block boundaries,
+encoder finalization and native string conversion. The test works with
+`NDEBUG` and needs no analysis tools. The separate clang-tidy run checks
+the declarations themselves. On failure inspect `$work/tidy/clang-tidy.log`.
+
+The private [DjVuOverride.h](../../libdjvu/DjVuOverride.h) defines
+`DJVU_OVERRIDE` as `override` in C++11 and later, including MSVC 2012+
+with its legacy `__cplusplus` value. In C++98 the macro expands to nothing.
+An override inherits virtual dispatch from its base in either mode.
+Only implementation files include this header. When copying the MiniLisp
+example separately, keep `DjVuOverride.h` alongside `miniexp.cpp`.
+
+Compared with [47b220a](https://github.com/alcovaibe/DjVuLibre/commit/47b220adf087fbedeb956797966a56960f7f583f),
+the full Linux x86-64 build with clang-tidy 19.1.7 went from 121 missing
+overrides across 17 implementation files to zero in 79 translation units.
+The duplicate `<stdio.h>` in `GOS.cpp` remains. A separate scan including
+project headers found the same 170 additional override sites on both
+revisions, counting each file, line, column and rule combination once.
+GCC virtual tables for the 17 files matched the baseline in C++98, C++11
+and C++17. The installed headers and symbol lists matched in the full
+shared and minimal static builds. Native Windows builds were not run.
 
 ### First Linux measurements
 

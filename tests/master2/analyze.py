@@ -64,6 +64,7 @@ def tidy(src, out, jobs):
         raise ValueError('Bear captured no compilation commands')
     log = out / 'clang-tidy.log'
     run(src, log, 'run-clang-tidy', '-p', out, '-j', str(jobs), '-quiet',
+        '-warnings-as-errors=modernize-use-override',
         '-config', json.dumps({'Checks': CHECKS}))
     warnings = re.findall(r'warning: .*?\[([\w.-]+)\]$', log.read_text(), re.M)
     return {'translation_units': len(files), 'diagnostics': dict(Counter(warnings))}
