@@ -572,6 +572,25 @@ ddjvu_cache_clear(ddjvu_context_t *ctx)
  }
 
 
+// Keep the concrete source type until xhead selects the document, page
+// or job header. Converting a page to a job here would lose m_any.page.
+template<class Source>
+static bool
+post_error(Source *source, const GUTF8String &message)
+{
+  msg_push(xhead(DDJVU_ERROR, source), msg_prep_error(message));
+  return true;
+}
+
+template<class Source>
+static bool
+post_info(Source *source, const GUTF8String &message)
+{
+  msg_push(xhead(DDJVU_INFO, source), msg_prep_info(message));
+  return true;
+}
+
+
 // ----------------------------------------
 // Jobs
 
@@ -590,15 +609,13 @@ ddjvu_job_s::inherits(const GUTF8String &classname) const
 bool 
 ddjvu_job_s::notify_error(const DjVuPort *, const GUTF8String &m)
 {
-  msg_push(xhead(DDJVU_ERROR, this), msg_prep_error(m));
-  return true;
+  return post_error(this, m);
 }
 
 bool 
 ddjvu_job_s::notify_status(const DjVuPort *p, const GUTF8String &m)
 {
-  msg_push(xhead(DDJVU_INFO, this), msg_prep_info(m));
-  return true;
+  return post_info(this, m);
 }
 
 void
@@ -821,16 +838,14 @@ bool
 ddjvu_document_s::notify_error(const DjVuPort *, const GUTF8String &m)
 {
   if (!doc) return false;
-  msg_push(xhead(DDJVU_ERROR, this), msg_prep_error(m));
-  return true;
+  return post_error(this, m);
 }
  
 bool 
 ddjvu_document_s::notify_status(const DjVuPort *p, const GUTF8String &m)
 {
   if (!doc) return false;
-  msg_push(xhead(DDJVU_INFO, this), msg_prep_info(m));
-  return true;
+  return post_info(this, m);
 }
 
 void 
@@ -1626,11 +1641,11 @@ ddjvu_page_s::release()
   img = 0;
 }
 
-ddjvu_status_t
-ddjvu_page_s::status()
+static ddjvu_status_t
+page_decode_status(DjVuImage *img)
 {
-  if (! img)
-    return DDJVU_JOB_NOTSTARTED;        
+  if (!img)
+    return DDJVU_JOB_NOTSTARTED;
   DjVuFile *file = img->get_djvu_file();
   DjVuInfo *info = img->get_info();
   if (! file)
@@ -1646,6 +1661,12 @@ ddjvu_page_s::status()
   return DDJVU_JOB_NOTSTARTED;
 }
 
+ddjvu_status_t
+ddjvu_page_s::status()
+{
+  return page_decode_status(img);
+}
+
 bool
 ddjvu_page_s::inherits(const GUTF8String &classname) const
 {
@@ -1657,71 +1678,88 @@ bool
 ddjvu_page_s::notify_error(const DjVuPort *, const GUTF8String &m)
 {
   if (!img) return false;
-  msg_push(xhead(DDJVU_ERROR, this), msg_prep_error(m));
-  return true;
+  return post_error(this, m);
 }
  
 bool 
 ddjvu_page_s::notify_status(const DjVuPort *p, const GUTF8String &m)
 {
   if (!img) return false;
-  msg_push(xhead(DDJVU_INFO, this), msg_prep_info(m));
-  return true;
+  return post_info(this, m);
 }
 
-void 
+static bool
+page_decode_finished(DjVuImage *image, const DjVuFile *sender)
+{
+  DjVuFile *file = image->get_djvu_file();
+  if (!file || file != sender)
+    return false;
+  const long terminal = DjVuFile::DECODE_OK | DjVuFile::DECODE_FAILED |
+                        DjVuFile::DECODE_STOPPED;
+  return (file->get_flags() & terminal) != 0;
+}
+
+static void
+post_page_event(ddjvu_page_t *page, ddjvu_message_tag_t tag)
+{
+  msg_push(xhead(tag, page));
+}
+
+// The caller holds the page monitor. A cached page may request a
+// redisplay without having received an earlier layout notification.
+static void
+post_initial_layout(ddjvu_page_t *page)
+{
+  if (page->img && !page->pageinfoflag)
+    {
+      post_page_event(page, DDJVU_PAGEINFO);
+      post_page_event(page, DDJVU_RELAYOUT);
+      page->pageinfoflag = true;
+    }
+}
+
+static void
+post_chunk(ddjvu_page_t *page, const GUTF8String &name)
+{
+  GP<ddjvu_message_p> p = new ddjvu_message_p;
+  p->tmp1 = name;
+  p->p.m_chunk.chunkid = (const char*)(p->tmp1);
+  msg_push(xhead(DDJVU_CHUNK, page), p);
+}
+
+void
 ddjvu_page_s::notify_file_flags_changed(const DjVuFile *sender, long, long)
 {
   GMonitorLock lock(&monitor);
-  if (!img) return;
-  DjVuFile *file = img->get_djvu_file();
-  if (file==0 || file!=sender) return;
-  long flags = file->get_flags();
-  if ((flags & DjVuFile::DECODE_OK) ||
-      (flags & DjVuFile::DECODE_FAILED) ||
-      (flags & DjVuFile::DECODE_STOPPED) )
+  if (img && page_decode_finished(img, sender) && !pagedoneflag)
     {
-      if (pagedoneflag) return;
-      msg_push(xhead(DDJVU_PAGEINFO, this));
+      post_page_event(this, DDJVU_PAGEINFO);
       pageinfoflag = pagedoneflag = true;
     }
 }
 
-void 
-ddjvu_page_s::notify_relayout(const DjVuImage *dimg)
+void
+ddjvu_page_s::notify_relayout(const DjVuImage *)
 {
   GMonitorLock lock(&monitor);
-  if (img && !pageinfoflag)
-    {
-      msg_push(xhead(DDJVU_PAGEINFO, this));
-      msg_push(xhead(DDJVU_RELAYOUT, this));
-      pageinfoflag = true;
-    }
+  post_initial_layout(this);
 }
 
-void 
-ddjvu_page_s::notify_redisplay(const DjVuImage *dimg)
+void
+ddjvu_page_s::notify_redisplay(const DjVuImage *)
 {
   GMonitorLock lock(&monitor);
-  if (img && !pageinfoflag)
-    {
-      msg_push(xhead(DDJVU_PAGEINFO, this));
-      msg_push(xhead(DDJVU_RELAYOUT, this));
-      pageinfoflag = true;
-    }
+  post_initial_layout(this);
   if (img && pageinfoflag)
-    msg_push(xhead(DDJVU_REDISPLAY, this));
+    post_page_event(this, DDJVU_REDISPLAY);
 }
 
-void 
+void
 ddjvu_page_s::notify_chunk_done(const DjVuPort*, const GUTF8String &name)
 {
   GMonitorLock lock(&monitor);
-  if (! img) return;
-  GP<ddjvu_message_p> p = new ddjvu_message_p;
-  p->tmp1 = name;
-  p->p.m_chunk.chunkid = (const char*)(p->tmp1);
-  msg_push(xhead(DDJVU_CHUNK,this), p);
+  if (img)
+    post_chunk(this, name);
 }
 
 
@@ -2593,35 +2631,48 @@ ddjvu_page_render(ddjvu_page_t *page,
 // ----------------------------------------
 // Thumbnails
 
+// Consume a finished pool once, even when reading the data fails. The
+// empty buffer then tells the thumbnail queries that decoding failed.
+static void
+read_thumbnail(ddjvu_thumbnail_p &thumb, DataPool &pool)
+{
+  const int size = pool.get_size();
+  thumb.pool = nullptr;
+  G_TRY
+    {
+      thumb.data.resize(0, size-1);
+      pool.get_data((char*)thumb.data, 0, size);
+    }
+  G_CATCH_ALL
+    {
+      thumb.data.empty();
+    }
+  G_ENDCATCH;
+}
+
+static void
+post_thumbnail(ddjvu_document_t *document, int pagenum)
+{
+  if (!document->doc)
+    return;
+  GP<ddjvu_message_p> p = new ddjvu_message_p;
+  p->p.m_thumbnail.pagenum = pagenum;
+  msg_push(xhead(DDJVU_THUMBNAIL, document), p);
+}
+
 void
 ddjvu_thumbnail_p::callback(void *cldata)
 {
-  ddjvu_thumbnail_p *thumb = (ddjvu_thumbnail_p*)cldata;
-  if (thumb->document)
+  auto *thumb = static_cast<ddjvu_thumbnail_p*>(cldata);
+  if (!thumb->document)
+    return;
+  GMonitorLock lock(&thumb->document->monitor);
+  if (thumb->pool && thumb->pool->is_eof())
     {
-      GMonitorLock lock(&thumb->document->monitor);
-      if (thumb->pool && thumb->pool->is_eof())
-        {
-          GP<DataPool> pool = thumb->pool;
-          int size = pool->get_size();
-          thumb->pool = 0;
-          G_TRY
-            {
-              thumb->data.resize(0,size-1);
-              pool->get_data( (void*)(char*)thumb->data, 0, size);
-            }
-          G_CATCH_ALL
-            {
-              thumb->data.empty();
-            }
-          G_ENDCATCH;
-          if (thumb->document->doc)
-            {
-              GP<ddjvu_message_p> p = new ddjvu_message_p;
-              p->p.m_thumbnail.pagenum = thumb->pagenum;
-              msg_push(xhead(DDJVU_THUMBNAIL, thumb->document), p);
-            } 
-        }
+      // Keep the pool alive through notification, including client callbacks.
+      GP<DataPool> pool = thumb->pool;
+      read_thumbnail(*thumb, *pool);
+      post_thumbnail(thumb->document, thumb->pagenum);
     }
 }
 
@@ -2756,30 +2807,44 @@ ddjvu_runnablejob_s::ddjvu_runnablejob_s()
 {
 }
 
-void 
+static void
+post_progress(ddjvu_runnablejob_s &job, int percent)
+{
+  GP<ddjvu_message_p> p = new ddjvu_message_p;
+  p->p.m_progress.status = job.mystatus;
+  p->p.m_progress.percent = job.myprogress = percent;
+  msg_push(xhead(DDJVU_PROGRESS, &job), p);
+}
+
+void
 ddjvu_runnablejob_s::progress(int x)
 {
-  if ((mystatus>=DDJVU_JOB_OK) || (x>myprogress && x<100))
+  if (mystatus >= DDJVU_JOB_OK || (x > myprogress && x < 100))
     {
       GMonitorLock lock(&monitor);
-      GP<ddjvu_message_p> p = new ddjvu_message_p;
-      p->p.m_progress.status = mystatus;
-      p->p.m_progress.percent = myprogress = x;
-      msg_push(xhead(DDJVU_PROGRESS,this),p);
+      post_progress(*this, x);
     }
+}
+
+// Hold the monitor across the decision and the wait. The worker takes
+// its own reference before it signals that the caller may proceed.
+static ddjvu_status_t
+start_worker(ddjvu_runnablejob_s &job, void (*entry)(void *))
+{
+  GMonitorLock lock(&job.monitor);
+  if (job.mystatus == DDJVU_JOB_NOTSTARTED && job.myctx)
+    {
+      GThread thread;
+      thread.create(entry, &job);
+      job.monitor.wait();
+    }
+  return job.mystatus;
 }
 
 ddjvu_status_t
 ddjvu_runnablejob_s::start()
 {
-  GMonitorLock lock(&monitor);
-  if (mystatus==DDJVU_JOB_NOTSTARTED && myctx)
-    {
-      GThread thr;
-      thr.create(cbstart, (void*)this);
-      monitor.wait();
-    }
-  return mystatus;
+  return start_worker(*this, cbstart);
 }
 
 void
@@ -2869,17 +2934,23 @@ ddjvu_printjob_s::inherits(const GUTF8String &classname) const
     || ddjvu_runnablejob_s::inherits(classname);
 }
 
-ddjvu_status_t 
+static void
+print_document(ddjvu_printjob_s &job)
+{
+  job.mydoc->doc->wait_for_complete_init();
+  job.printer.print(*job.obs, job.mydoc->doc, job.pages);
+}
+
+ddjvu_status_t
 ddjvu_printjob_s::run()
 {
-  mydoc->doc->wait_for_complete_init();
   progress_low = 0;
   progress_high = 1;
-  printer.set_refresh_cb(cbrefresh, (void*)this);
-  printer.set_dec_progress_cb(cbprogress, (void*)this);
-  printer.set_prn_progress_cb(cbprogress, (void*)this);
-  printer.set_info_cb(cbinfo, (void*)this);
-  printer.print(*obs, mydoc->doc, pages);
+  printer.set_refresh_cb(cbrefresh, this);
+  printer.set_dec_progress_cb(cbprogress, this);
+  printer.set_prn_progress_cb(cbprogress, this);
+  printer.set_info_cb(cbinfo, this);
+  print_document(*this);
   return DDJVU_JOB_OK;
 }
 
@@ -2889,7 +2960,7 @@ ddjvu_printjob_s::cbrefresh(void *data)
   ddjvu_printjob_s *self = (ddjvu_printjob_s*)data;
   if (self->mystop)
     {
-      msg_push(xhead(DDJVU_INFO,self), msg_prep_info("Print job stopped"));
+      post_info(self, "Print job stopped");
       G_THROW(DataPool::Stop);
     }
 }

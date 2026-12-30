@@ -5,28 +5,62 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(test) do { if (!(test)) { \
     fprintf(stderr, "print-options.c:%d: %s\n", __LINE__, #test); exit(1); \
 } } while (0)
 
-static void wait_for(ddjvu_context_t *ctx, ddjvu_job_t *job)
+/* A finished worker can publish its status before queuing the last
+   progress message. Wait for the message itself before releasing the job. */
+static void wait_for(ddjvu_context_t *ctx, ddjvu_document_t *doc,
+                     ddjvu_page_t *page, ddjvu_job_t *job)
 {
     CHECK(job);
-    do {
+    int printing = !page && job != ddjvu_document_job(doc);
+    int percent = -1, pageinfo = 0;
+    time_t finished = 0;
+    for (;;) {
         ddjvu_message_t *msg;
-        if (!ddjvu_job_done(job))
+        int done = ddjvu_job_done(job);
+        if (!done)
             ddjvu_message_wait(ctx);
         while ((msg = ddjvu_message_peek(ctx))) {
             if (msg->m_any.tag == DDJVU_ERROR) {
                 fprintf(stderr, "Unexpected error: %s\n", msg->m_error.message);
                 exit(1);
             }
+            if (msg->m_any.tag == DDJVU_PROGRESS) {
+                CHECK(printing && msg->m_any.context == ctx);
+                CHECK(msg->m_any.document == doc && !msg->m_any.page);
+                CHECK(msg->m_any.job == job);
+                int next = msg->m_progress.percent;
+                CHECK(percent < 0 ? next == 0 : next > percent);
+                CHECK(next <= 100);
+                CHECK(msg->m_progress.status ==
+                      (next == 100 ? DDJVU_JOB_OK : DDJVU_JOB_STARTED));
+                percent = next;
+            }
+            if (msg->m_any.page) {
+                CHECK(page && msg->m_any.page == page && msg->m_any.job == job);
+                CHECK(msg->m_any.context == ctx && msg->m_any.document == doc);
+                if (msg->m_any.tag == DDJVU_PAGEINFO)
+                    pageinfo = 1;
+                if (msg->m_any.tag == DDJVU_RELAYOUT || msg->m_any.tag == DDJVU_REDISPLAY)
+                    CHECK(pageinfo);
+            }
             ddjvu_message_pop(ctx);
         }
-    } while (!ddjvu_job_done(job));
-    CHECK(!ddjvu_job_error(job));
+        if (done) {
+            CHECK(!ddjvu_job_error(job));
+            if ((!printing || percent == 100) && (!page || pageinfo))
+                return;
+            if (!finished)
+                finished = time(NULL);
+            CHECK(difftime(time(NULL), finished) < 5);
+        }
+    }
 }
 
 static void check_rejected(ddjvu_context_t *ctx, ddjvu_document_t *doc)
@@ -74,7 +108,7 @@ static void check_print(ddjvu_context_t *ctx, ddjvu_document_t *doc)
     FILE *out = tmpfile();
     CHECK(out);
     ddjvu_job_t *job = ddjvu_document_print(doc, out, COUNT(args), args);
-    wait_for(ctx, job);
+    wait_for(ctx, doc, NULL, job);
     ddjvu_job_release(job);
     rewind(out);
     char line[256];
@@ -135,6 +169,43 @@ static void check_packed(ddjvu_page_t *page, ddjvu_render_mode_t mode)
     }
 }
 
+/* Keep the decoded page open so the thumbnail can reuse it. */
+static void check_thumbnail(ddjvu_context_t *ctx, ddjvu_document_t *doc)
+{
+    ddjvu_status_t status = ddjvu_thumbnail_status(doc, 0, 1);
+    CHECK(status == DDJVU_JOB_STARTED || status == DDJVU_JOB_OK);
+    time_t started = time(NULL);
+    for (;;) {
+        ddjvu_message_t *msg = ddjvu_message_peek(ctx);
+        CHECK(difftime(time(NULL), started) < 10);
+        if (!msg)
+            continue;
+        CHECK(msg->m_any.tag != DDJVU_ERROR);
+        if (msg->m_any.tag == DDJVU_THUMBNAIL) {
+            CHECK(msg->m_any.context == ctx && msg->m_any.document == doc);
+            CHECK(!msg->m_any.page && msg->m_any.job == ddjvu_document_job(doc));
+            CHECK(msg->m_thumbnail.pagenum == 0);
+            ddjvu_message_pop(ctx);
+            break;
+        }
+        ddjvu_message_pop(ctx);
+    }
+    CHECK(ddjvu_thumbnail_status(doc, 0, 0) == DDJVU_JOB_OK);
+    int w = WIDTH, h = HEIGHT;
+    ddjvu_format_t *fmt = ddjvu_format_create(DDJVU_FORMAT_GREY8, 0, NULL);
+    CHECK(fmt);
+    char pixels[PIXELS] = {0};
+    CHECK(ddjvu_thumbnail_render(doc, 0, &w, &h, fmt, WIDTH, pixels));
+    CHECK(w > 0 && w <= WIDTH && h > 0 && h <= HEIGHT);
+    CHECK(w == WIDTH || h == HEIGHT);
+    int varied = 0;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            varied |= pixels[y * WIDTH + x] != pixels[0];
+    CHECK(varied);
+    ddjvu_format_release(fmt);
+}
+
 static void check_formats(ddjvu_context_t *ctx, ddjvu_document_t *doc)
 {
     unsigned int mask16[] = {0xf800, 0x07e0, 0x001f};
@@ -153,7 +224,7 @@ static void check_formats(ddjvu_context_t *ctx, ddjvu_document_t *doc)
     CHECK(!ddjvu_format_create(DDJVU_FORMAT_RGBMASK16, 3, NULL));
     ddjvu_page_t *page = ddjvu_page_create_by_pageno(doc, 0);
     CHECK(page);
-    wait_for(ctx, ddjvu_page_job(page));
+    wait_for(ctx, doc, page, ddjvu_page_job(page));
     render(page, DDJVU_FORMAT_RGB24, 0, NULL, 3, rgb);
     render(page, DDJVU_FORMAT_RGBMASK16, 3, mask16, 2, rgb16);
     render(page, DDJVU_FORMAT_RGBMASK32, 4, mask32, 4, rgb32);
@@ -169,6 +240,7 @@ static void check_formats(ddjvu_context_t *ctx, ddjvu_document_t *doc)
     }
     check_packed(page, DDJVU_RENDER_COLORONLY);
     check_packed(page, DDJVU_RENDER_MASKONLY);
+    check_thumbnail(ctx, doc);
     ddjvu_page_release(page);
     mask16[1] = 0;
     CHECK(!ddjvu_format_create(DDJVU_FORMAT_RGBMASK16, 3, mask16));
@@ -183,12 +255,12 @@ int main(int argc, char **argv)
     CHECK(ctx);
     ddjvu_document_t *doc = ddjvu_document_create_by_filename_utf8(ctx, argv[1], 0);
     CHECK(doc);
-    wait_for(ctx, ddjvu_document_job(doc));
+    wait_for(ctx, doc, NULL, ddjvu_document_job(doc));
     check_rejected(ctx, doc);
     check_print(ctx, doc);
     check_formats(ctx, doc);
     ddjvu_document_release(doc);
     ddjvu_context_release(ctx);
-    puts("PASS print options, page order, RGB masks, XOR, indexed color and packed tiles");
+    puts("PASS job progress, page messages, thumbnails, print options, page order, RGB masks, XOR, indexed color and packed tiles");
     return 0;
 }
