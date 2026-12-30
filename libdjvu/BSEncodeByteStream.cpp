@@ -932,16 +932,23 @@ BSByteStream::Encode::encode()
 BSByteStream::Encode::Encode(GP<ByteStream> xbs)
 : BSByteStream(xbs) {}
 
+// The public block size is in KiB. Small requests use the minimum,
+// whereas requests above the format limit must fail before conversion.
+static unsigned int
+encoding_block_bytes(int kib)
+{
+  if (kib > BSByteStream::MAXBLOCK)
+    G_THROW( ERR_MSG("ByteStream.blocksize") "\t" + GUTF8String(BSByteStream::MAXBLOCK) );
+  if (kib < BSByteStream::MINBLOCK)
+    kib = BSByteStream::MINBLOCK;
+  return static_cast<unsigned int>(kib) * 1024;
+}
+
 void
 BSByteStream::Encode::init(const int xencoding)
 {
   gzp=ZPCodec::create(gbs,true,true);
-  const int encoding=(xencoding<MINBLOCK)?MINBLOCK:xencoding;
-  if (encoding > MAXBLOCK)
-    G_THROW( ERR_MSG("ByteStream.blocksize") "\t" + GUTF8String(MAXBLOCK) );
-  // Record block size
-  blocksize = encoding * 1024;
-  // Initialize context array
+  blocksize = encoding_block_bytes(xencoding);
 }
 
 BSByteStream::Encode::~Encode()

@@ -146,18 +146,21 @@ JPEGDecoder::decode(ByteStream & bs )
   return retval;
 }
 
-void
-JPEGDecoder::decode(ByteStream & bs,GPixmap &pix)
+namespace {
+// Keep the libjpeg error target and decompressor together. Inheriting
+// the optional LIBJPEGNAME entry points keeps lookup through the loader.
+class JpegReader : private JPEGDecoder
 {
-  struct jpeg_decompress_struct cinfo;
+  jpeg_decompress_struct cinfo = {};
+  djvu_error_mgr jerr = {};
 
-  /* We use our private extension JPEG error handler. */
-  struct djvu_error_mgr jerr;
+public:
+  void read(ByteStream &bs, ByteStream &output);
+};
 
-  JSAMPARRAY buffer;    /* Output row buffer */
-  int row_stride;   /* physical row width in output buffer */
-  int isGrey,i;
-
+void
+JpegReader::read(ByteStream &bs, ByteStream &output)
+{
   cinfo.err = jpeg_std_error(&jerr.pub);
 
   jerr.pub.error_exit = djvu_error_exit;
@@ -195,55 +198,41 @@ JPEGDecoder::decode(ByteStream & bs,GPixmap &pix)
     jpeg_destroy_decompress(&cinfo);
     G_THROW("JPEGDecoder: invalid output dimensions or stride");
   }
-  
-  /* We may need to do some setup of our own at this point before reading
-   * the data.  After jpeg_start_decompress() we have the correct scaled
-   * output image dimensions available, as well as the output colormap
-   * if we asked for color quantization.
-   * In this example, we need to make an output work buffer of the right size.
-   */
 
-  /* JSAMPLEs per row in output buffer */
-  row_stride = cinfo.output_width * cinfo.output_components;
-
-  /* Make a one-row-high sample array that will go away when done with image */
-  buffer = (*cinfo.mem->alloc_sarray)
-    ((j_common_ptr) &cinfo, JPOOL_IMAGE, row_stride, 1);
-
-  GP<ByteStream> goutputBlock=ByteStream::create();
-  ByteStream &outputBlock=*goutputBlock;
-  outputBlock.format("P6\n%d %d\n%d\n",cinfo.output_width, 
-                                 cinfo.output_height,255);
-
-  isGrey = ( cinfo.out_color_space == JCS_GRAYSCALE) ? 1 : 0; 
-
+  const int stride = cinfo.output_width * cinfo.output_components;
+  JSAMPARRAY buffer = (*cinfo.mem->alloc_sarray)
+    ((j_common_ptr) &cinfo, JPOOL_IMAGE, stride, 1);
+  output.format("P6\n%d %d\n255\n", cinfo.output_width, cinfo.output_height);
+  const bool gray = cinfo.out_color_space == JCS_GRAYSCALE;
   while (cinfo.output_scanline < cinfo.output_height)
   {
     (void) jpeg_read_scanlines(&cinfo, buffer, 1);
-
-    if ( isGrey == 1 )
+    for (int i=0; i<stride; ++i)
     {
-      for (i=0; i<row_stride; i++)
+      const char sample = static_cast<char>(buffer[0][i]);
+      output.write8(sample);
+      if (gray)
       {
-        outputBlock.write8((char)buffer[0][i]); 
-        outputBlock.write8((char)buffer[0][i]); 
-        outputBlock.write8((char)buffer[0][i]); 
+        output.write8(sample);
+        output.write8(sample);
       }
-    }else
-    {
-      for (i=0; i<row_stride; i++) 
-        outputBlock.write8((char)buffer[0][i]); 
     }
   }
-
-  (void) jpeg_finish_decompress(&cinfo);   
-
+  (void) jpeg_finish_decompress(&cinfo);
   jpeg_destroy_decompress(&cinfo);
-  
-  outputBlock.seek(0,SEEK_SET);
+}
+}
 
-  pix.init(outputBlock);
-}         
+void
+JPEGDecoder::decode(ByteStream &bs, GPixmap &pix)
+{
+  // Keep the stream owner outside libjpeg's setjmp/longjmp frame.
+  GP<ByteStream> data = ByteStream::create();
+  JpegReader reader;
+  reader.read(bs, *data);
+  data->seek(0, SEEK_SET);
+  pix.init(*data);
+}
 
 /*** From here onwards code is to make ByteStream as the data
      source for the JPEG library */

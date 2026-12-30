@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace {
 void check(bool ok, const char *reason)
@@ -17,22 +18,50 @@ void check(bool ok, const char *reason)
     G_THROW(reason);
 }
 
+GP<ByteStream> encode_bzz(int kib, const unsigned char *data, size_t length)
+{
+  GP<ByteStream> stream = ByteStream::create();
+  {
+    GP<ByteStream> out = BSByteStream::create(stream, kib);
+    out->writall(data, length);
+  }
+  stream->seek(0);
+  return stream;
+}
+
 void bzz()
 {
   // More than three minimum-size blocks, with zeroes and all byte values.
   unsigned char source[32771], decoded[sizeof(source)];
   for (size_t i=0; i<sizeof(source); ++i)
     source[i] = static_cast<unsigned char>((i * 73) ^ (i >> 8));
-  GP<ByteStream> stream = ByteStream::create();
-  {
-    GP<ByteStream> out = BSByteStream::create(stream, 10);
-    out->writall(source, sizeof(source));
-  }
+  GP<ByteStream> stream = encode_bzz(BSByteStream::MINBLOCK, source, sizeof(source));
+  GP<ByteStream> small = encode_bzz(1, source, sizeof(source));
+  check(stream->size() > 0 && stream->size() == small->size(), "BZZ minimum length");
+  std::vector<unsigned char> expected(stream->size()), actual(small->size());
+  check(stream->readall(expected.data(), expected.size()) == expected.size() &&
+        small->readall(actual.data(), actual.size()) == actual.size() &&
+        expected == actual, "BZZ minimum block size");
   stream->seek(0);
   GP<ByteStream> in = BSByteStream::create(stream);
   in->readall(decoded, sizeof(decoded));
   check(!memcmp(source, decoded, sizeof(source)), "BZZ block data");
   check(in->read(decoded, 1) == 0, "BZZ end marker");
+
+  // Opening the maximum block size does not allocate the block until a write.
+  GP<ByteStream> output = ByteStream::create();
+  check(BSByteStream::create(output, BSByteStream::MAXBLOCK) != 0, "BZZ maximum block size");
+  bool rejected = false;
+  G_TRY
+    {
+      BSByteStream::create(ByteStream::create(), BSByteStream::MAXBLOCK+1);
+    }
+  G_CATCH(ex)
+    if (!strstr(ex.get_cause(), "ByteStream.blocksize"))
+      G_RETHROW;
+    rejected = true;
+  G_ENDCATCH
+  check(rejected, "BZZ oversized block");
 }
 
 void mmr()
@@ -59,7 +88,7 @@ void mmr()
   check(!decoder->scanruns() && !decoder->scanruns(), "MMR early end of block");
 }
 
-void jb2()
+void jb2(bool inset)
 {
   GP<JB2Image> image = JB2Image::create();
   image->set_dimension(1024, 512);
@@ -69,7 +98,8 @@ void jb2()
   shape.bits = GBitmap::create(7, 9);
   for (int y=0; y<7; ++y)
     for (int x=0; x<9; ++x)
-      (*shape.bits)[y][x] = (x+y) % 2 == 0;
+      (*shape.bits)[y][x] = (x+y) % 2 == 0 &&
+          (!inset || (x >= 2 && y >= 1 && x < 8 && y < 5));
   image->add_shape(shape);
   // Alternate large and small signed location differences and new rows.
   const JB2Blit marks[] = {
@@ -175,7 +205,8 @@ int main()
     {
       bzz();
       mmr();
-      jb2();
+      jb2(false);
+      jb2(true);
       iw44_reference();
       iw44(5, 3);
       iw44(32, 32);

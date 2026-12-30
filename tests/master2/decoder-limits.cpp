@@ -9,6 +9,7 @@
 #include "GPixmap.h"
 #include "IW44Image.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef HAVE_JPEG
@@ -167,6 +168,10 @@ static GP<ByteStream> jpeg_sample(unsigned w, unsigned h, bool gray, bool progre
   JSAMPLE pixels[65 * 3] = {0};
   JSAMPROW row = pixels;
   check(w <= 65, "JPEG test row too long");
+  // Distinct channels expose RGB/BGR swaps and missing gray expansion.
+  const JSAMPLE rgb[] = {168, 84, 36};
+  for (unsigned i=0; i<w * info.input_components; ++i)
+    pixels[i] = gray ? 124 : rgb[i % 3];
   while (info.next_scanline < info.image_height)
     jpeg_write_scanlines(&info, &row, 1);
   jpeg_finish_compress(&info);
@@ -192,6 +197,15 @@ static void jpeg_case(unsigned w, unsigned h, bool gray, bool progressive)
   check(rejected == (w * h > DJVU_MAX_JPEG_PIXELS), "Wrong JPEG budget decision");
   check(image->columns() == (rejected ? 0 : w) &&
         image->rows() == (rejected ? 0 : h), "Unexpected JPEG output dimensions");
+  // Allow for rounding in the JPEG colour conversion and quantization.
+  for (unsigned y=0; y<image->rows(); ++y)
+    for (unsigned x=0; x<image->columns(); ++x)
+      {
+        const GPixel &pixel = (*image)[y][x];
+        check(abs(pixel.r - (gray ? 124 : 168)) <= 3 &&
+              abs(pixel.g - (gray ? 124 : 84)) <= 3 &&
+              abs(pixel.b - (gray ? 124 : 36)) <= 3, "Unexpected JPEG pixel");
+      }
 }
 
 static void test_jpeg()

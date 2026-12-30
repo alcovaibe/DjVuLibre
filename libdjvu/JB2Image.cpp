@@ -1212,14 +1212,6 @@ struct ImageRecord
     return shape->bits;
   }
 
-  int add_shape(GTArray<int> &shape2lib) const
-  {
-    const int shapeno = checked_image().add_shape(*shape);
-    shape2lib.touch(shapeno);
-    shape2lib[shapeno] = -1;
-    return shapeno;
-  }
-
   void finish_shape(const GP<GBitmap> &bm, int shapeno) const
   {
     if (bm)
@@ -1235,32 +1227,44 @@ struct ImageRecord
   {
     return encoding ? blit->shapeno : 0;
   }
-
-  // Matched copies locate the ink bounding box, except in legacy mode.
-  template<class Bounds, class Place>
-  void place_copy(bool encoding, int shapeno, GTArray<Bounds> &libinfo,
-                  int match, Place place) const
-  {
-    if (!encoding)
-      blit->shapeno = shapeno;
-    GP<GBitmap> bm = image->get_shape(blit->shapeno).bits;
-    const Bounds &l = libinfo[match];
-    blit->left += l.left;
-    blit->bottom += l.bottom;
-    if (image->reproduce_old_bug)
-      place(bm->rows(), bm->columns());
-    else
-      place(l.top-l.bottom+1, l.right-l.left+1);
-    blit->left -= l.left;
-    blit->bottom -= l.bottom;
-    if (!encoding)
-      {
-        if (bm)
-          bm->compress();
-        image->add_blit(*blit);
-      }
-  }
 };
+
+// The inverse shape index belongs to the decoder. A new shape has no
+// library entry until the record actually requests one.
+int add_decoded_shape(JB2Image &image, const JB2Shape &shape, GTArray<int> &shape2lib)
+{
+  const int shapeno = image.add_shape(shape);
+  shape2lib.touch(shapeno);
+  shape2lib[shapeno] = -1;
+  return shapeno;
+}
+
+// A matched copy is positioned relative to its ink bounds. The legacy
+// encoder used the bitmap dimensions instead. Adjust the placement only
+// for the duration of location coding.
+template<class Bounds, class Place>
+void place_copy(const ImageRecord &item, bool encoding, int shapeno,
+                const Bounds &bounds, Place place)
+{
+  JB2Blit &blit = *item.blit;
+  if (!encoding)
+    blit.shapeno = shapeno;
+  GP<GBitmap> bm = item.image->get_shape(blit.shapeno).bits;
+  blit.left += bounds.left;
+  blit.bottom += bounds.bottom;
+  if (item.image->reproduce_old_bug)
+    place(bm->rows(), bm->columns());
+  else
+    place(bounds.top - bounds.bottom + 1, bounds.right - bounds.left + 1);
+  blit.left -= bounds.left;
+  blit.bottom -= bounds.bottom;
+  if (!encoding)
+    {
+      if (bm)
+        bm->compress();
+      item.image->add_blit(blit);
+    }
+}
 }
 
 void
@@ -1295,7 +1299,7 @@ JB2Dict::JB2Codec::code_record(
         code_relative_location(jblt, bm->rows(), bm->columns());
       if (!encoding)
         {
-          const int shapeno = item.add_shape(shape2lib);
+          const int shapeno = add_decoded_shape(item.checked_image(), *xjshp, shape2lib);
           if (item.in_library())
             add_library(shapeno, *xjshp);
           item.finish_shape(bm, shapeno);
@@ -1317,10 +1321,10 @@ JB2Dict::JB2Codec::code_record(
       {
         int shapeno = item.copy_index(encoding);
         const int match = code_match_index(shapeno, item.checked_image());
-        item.place_copy(encoding, shapeno, libinfo, match,
-                        [this,jblt](int rows, int cols) {
-                          code_relative_location(jblt, rows, cols);
-                        });
+        place_copy(item, encoding, shapeno, libinfo[match],
+                   [this,jblt](int rows, int cols) {
+                     code_relative_location(jblt, rows, cols);
+                   });
         break;
       }
     case PRESERVED_COMMENT:
