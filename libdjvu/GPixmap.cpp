@@ -306,70 +306,43 @@ GPixmap::init(int arows, int acolumns, const GPixel *filler)
 }
 
 
-void 
-GPixmap::init(const GBitmap &ref, const GPixel *userramp)
+static void
+copy_bitmap(GPixmap &image, const GBitmap &bitmap, const GRect &rect,
+            const GPixel *ramp)
 {
-  init(ref.rows(), ref.columns(), 0);
-  GPixel *xramp;
-  GPBuffer<GPixel> gxramp(xramp);
-  if (nrows>0 && ncolumns>0)
-  {
-    // Create pixel ramp
-    const GPixel *ramp = userramp;
-    if (!userramp)
-	{
-          gxramp.resize(256);
-          gxramp.clear();
-	  ramp = new_gray_ramp(ref.get_grays(),xramp);
-	}
-    // Copy pixels
-    for (int y=0; y<nrows; y++)
+  GRect area(0, 0, bitmap.columns(), bitmap.rows());
+  area.intersect(area, rect);
+  if (area.isempty())
+    return;
+
+  GPixel *gray;
+  GPBuffer<GPixel> storage(gray);
+  if (!ramp)
     {
-      GPixel *dst = (*this)[y];
-      const unsigned char *src = ref[y];
-      for (int x=0; x<ncolumns; x++)
-        dst[x] = ramp[ src[x] ];
+      storage.resize(256);
+      storage.clear();
+      ramp = new_gray_ramp(bitmap.get_grays(), gray);
     }
-    // Free ramp
-//    if (!userramp)
-//      delete [] (GPixel*)ramp;
-  }
+  for (int y = area.ymin; y < area.ymax; ++y)
+    {
+      const unsigned char *src = bitmap[y];
+      GPixel *dst = image[y - rect.ymin];
+      for (int x = area.xmin; x < area.xmax; ++x)
+        dst[x - rect.xmin] = ramp[src[x]];
+    }
 }
 
+void
+GPixmap::init(const GBitmap &ref, const GPixel *userramp)
+{
+  init(ref, GRect(0, 0, ref.columns(), ref.rows()), userramp);
+}
 
-void 
+void
 GPixmap::init(const GBitmap &ref, const GRect &rect, const GPixel *userramp)
 {
   init(rect.height(), rect.width(), 0);
-  // compute destination rectangle
-  GRect rect2(0, 0, ref.columns(), ref.rows() );
-  rect2.intersect(rect2, rect);
-  rect2.translate(-rect.xmin, -rect.ymin);
-  // copy bits
-  if (! rect2.isempty())
-  {
-    GPixel *xramp;
-    GPBuffer<GPixel> gxramp(xramp);
-    // allocate ramp
-    const GPixel *ramp = userramp;
-    if (!userramp)
-	{
-	  gxramp.resize(256);
-          gxramp.clear();
-          ramp = new_gray_ramp(ref.get_grays(),xramp);
-	}
-    // copy pixels
-    for (int y=rect2.ymin; y<rect2.ymax; y++)
-    {
-      GPixel *dst = (*this)[y];
-      const unsigned char *src = ref[y+rect.ymin] + rect.xmin;
-      for (int x=rect2.xmin; x<rect2.xmax; x++)
-        dst[x] = ramp[ src[x] ];
-    }
-    // free ramp
-//    if (!userramp)
-//      delete [] (GPixel*) ramp;
-  }
+  copy_bitmap(*this, ref, rect, userramp);
 }
 
 
@@ -465,176 +438,189 @@ read_integer(char &c, ByteStream &bs)
 }
 
 
-void 
-GPixmap::init(ByteStream &bs)
+// Raw PGM and PPM have the same row order and big-endian samples.
+static void
+read_raw_pnm(GPixmap &image, ByteStream &bs, const unsigned char *ramp,
+             int bytes, bool gray)
 {
-  // Read header
-  bool raw = false;
-  bool grey = false;
-  int magic = bs.read16();
-  GP<GBitmap> bm;
-  switch (magic)
+  const int width = image.columns();
+  const int stride = bytes * (gray ? 1 : 3);
+  const int length = width * stride;
+  GTArray<unsigned char> line(length);
+  for (int y = (int)image.rows() - 1; y >= 0; --y)
     {
-    case ('P'<<8)+'2':
-      grey = true;
-      break;
-    case ('P'<<8)+'3':
-      break;
-    case ('P'<<8)+'5':
-      raw = grey = true;
-      /* FALLTHRU */
-    case ('P'<<8)+'6':
-      raw = true;
-      break;
-    case ('P'<<8)+'1':
-    case ('P'<<8)+'4': 
-      bs.seek(0L);
-      bm = GBitmap::create(bs); 
-      init(*bm);
-      return;
-    default:
-#ifdef NEED_JPEG_DECODER
-      bs.seek(0L);
-      JPEGDecoder::decode(bs,*this);
-      return;
-#else
-      
-      G_THROW( ERR_MSG("GPixmap.unk_PPM") );
-#endif
+      GPixel *row = image[y];
+      const unsigned char *src = &line[0];
+      if (bs.readall(&line[0], length) < (size_t)length)
+        G_THROW(ByteStream::EndOfFile);
+      if (gray)
+        {
+          for (int x = 0; x < width; ++x, src += stride)
+            {
+              int value = bytes == 1 ? src[0] : src[0] * 256 + src[1];
+              row[x].r = row[x].g = row[x].b = ramp[value];
+            }
+        }
+      else if (bytes == 1)
+        {
+          for (int x = 0; x < width; ++x, src += 3)
+            {
+              row[x].r = ramp[src[0]];
+              row[x].g = ramp[src[1]];
+              row[x].b = ramp[src[2]];
+            }
+        }
+      else
+        {
+          for (int x = 0; x < width; ++x, src += 6)
+            {
+              row[x].r = ramp[src[0] * 256 + src[1]];
+              row[x].g = ramp[src[2] * 256 + src[3]];
+              row[x].b = ramp[src[4] * 256 + src[5]];
+            }
+        }
     }
-  // Read image size
+}
+
+static void
+read_plain_pnm(GPixmap &image, ByteStream &bs, const GTArray<unsigned char> &ramp,
+               char lookahead, bool gray)
+{
+  const int width = image.columns();
+  for (int y = (int)image.rows() - 1; y >= 0; --y)
+    {
+      GPixel *row = image[y];
+      for (int x = 0; x < width; ++x)
+        {
+          row[x].r = ramp[(int)read_integer(lookahead, bs)];
+          if (gray)
+            row[x].g = row[x].b = row[x].r;
+          else
+            {
+              row[x].g = ramp[(int)read_integer(lookahead, bs)];
+              row[x].b = ramp[(int)read_integer(lookahead, bs)];
+            }
+        }
+    }
+}
+
+static void
+read_pnm(GPixmap &image, ByteStream &bs, bool raw, bool gray)
+{
   char lookahead = '\n';
-  int bytesperrow = 0;
-  int bytespercomp = 1;
-  int acolumns = read_integer(lookahead, bs);
-  int arows = read_integer(lookahead, bs);
-  int maxval = read_integer(lookahead, bs);
+  const int width = read_integer(lookahead, bs);
+  const int height = read_integer(lookahead, bs);
+  const int maxval = read_integer(lookahead, bs);
   if (maxval > 65535)
     G_THROW("Cannot read PPM with depth greater than 48 bits.");
-  if (maxval > 255)
-    bytespercomp = 2;
-  init(arows, acolumns, 0);
-  // Prepare ramp
-  GTArray<unsigned char> ramp;
-  int maxbin = 1 << (8 * bytespercomp);
-  ramp.resize(0, maxbin-1);
-  for (int i=0; i<maxbin; i++)
-    ramp[i] = (i<maxval ? (255*i + maxval/2) / maxval : 255);
-  unsigned char *bramp = ramp;
-  // Read image data
-  if (raw && grey)
-    {
-      bytesperrow = ncolumns * bytespercomp;
-      GTArray<unsigned char> line(bytesperrow);
-      for (int y=nrows-1; y>=0; y--) 
-        {
-          GPixel *p = (*this)[y];
-          unsigned char *g = &line[0];
-          if ( bs.readall((void*)g, bytesperrow) < (size_t)bytesperrow)
-            G_THROW( ByteStream::EndOfFile );
-          if (bytespercomp <= 1)
-            {
-              for (int x=0; x<ncolumns; x+=1, g+=1)
-                p[x].r = p[x].g = p[x].b = bramp[g[0]];
-            }
-          else
-            {
-              for (int x=0; x<ncolumns; x+=1, g+=2)
-                p[x].r = p[x].g = p[x].b = bramp[g[0]*256+g[1]];
-            }
-        }
-    }
-  else if (raw)
-    {
-      bytesperrow = ncolumns * bytespercomp * 3;
-      GTArray<unsigned char> line(bytesperrow);
-      for (int y=nrows-1; y>=0; y--) 
-        {
-          GPixel *p = (*this)[y];
-          unsigned char *rgb = &line[0];
-          if ( bs.readall((void*)rgb, bytesperrow) < (size_t)bytesperrow)
-            G_THROW( ByteStream::EndOfFile );
-          if (bytespercomp <= 1)
-            {
-              for (int x=0; x<ncolumns; x+=1, rgb+=3)
-                {
-                  p[x].r = bramp[rgb[0]];
-                  p[x].g = bramp[rgb[1]];
-                  p[x].b = bramp[rgb[2]];
-                }
-            }
-          else
-            for (int x=0; x<ncolumns; x+=1, rgb+=6)
-              {
-                p[x].r = bramp[rgb[0]*256+rgb[1]];
-                p[x].g = bramp[rgb[2]*256+rgb[3]];
-                p[x].b = bramp[rgb[4]*256+rgb[5]];
-              }
-        }
-    }
+  image.init(height, width, 0);
+
+  const int bytes = maxval > 255 ? 2 : 1;
+  const int levels = 1 << (8 * bytes);
+  GTArray<unsigned char> ramp(levels - 1);
+  for (int i = 0; i < levels; ++i)
+    ramp[i] = i < maxval ? (255 * i + maxval / 2) / maxval : 255;
+  if (raw)
+    read_raw_pnm(image, bs, ramp, bytes, gray);
   else
+    read_plain_pnm(image, bs, ramp, lookahead, gray);
+}
+
+// Other decoders consume the complete stream, including the magic bytes.
+static void
+read_other_image(GPixmap &image, ByteStream &bs, int magic)
+{
+  if (magic == ('P' << 8) + '1' || magic == ('P' << 8) + '4')
     {
-      for (int y=nrows-1; y>=0; y--) 
+      bs.seek(0L);
+      GP<GBitmap> bitmap = GBitmap::create(bs);
+      image.init(*bitmap);
+      return;
+    }
+#ifdef NEED_JPEG_DECODER
+  bs.seek(0L);
+  JPEGDecoder::decode(bs, image);
+#else
+  G_THROW(ERR_MSG("GPixmap.unk_PPM"));
+#endif
+}
+
+void
+GPixmap::init(ByteStream &bs)
+{
+  const int magic = bs.read16();
+  switch (magic)
+    {
+    case ('P' << 8) + '2':
+    case ('P' << 8) + '3':
+    case ('P' << 8) + '5':
+    case ('P' << 8) + '6':
+      {
+        const int type = magic & 255;
+        const bool raw = type == '5' || type == '6';
+        const bool gray = type == '2' || type == '5';
+        read_pnm(*this, bs, raw, gray);
+        break;
+      }
+    default:
+      read_other_image(*this, bs, magic);
+    }
+}
+
+static void
+write_ppm_header(ByteStream &bs, int width, int height, bool raw)
+{
+  GUTF8String header;
+  header.format("P%c\n%d %d\n255\n", raw ? '6' : '3', width, height);
+  bs.writall((const char *)header, header.length());
+}
+
+static void
+write_raw_ppm(const GPixmap &image, ByteStream &bs)
+{
+  const int width = image.columns();
+  GTArray<unsigned char> line(width * 3);
+  for (int y = (int)image.rows() - 1; y >= 0; --y)
+    {
+      const GPixel *row = image[y];
+      unsigned char *dst = line;
+      for (int x = 0; x < width; ++x)
         {
-          GPixel *p = (*this)[y];
-          for (int x=0; x<ncolumns; x++)
-            if (grey)
-              {
-                p[x].g = p[x].b = p[x].r = ramp[(int)read_integer(lookahead, bs)];
-              }
-            else
-              {
-                p[x].r = ramp[(int)read_integer(lookahead, bs)];
-                p[x].g = ramp[(int)read_integer(lookahead, bs)];
-                p[x].b = ramp[(int)read_integer(lookahead, bs)];
-              }
+          *dst++ = row[x].r;
+          *dst++ = row[x].g;
+          *dst++ = row[x].b;
+        }
+      bs.writall(&line[0], width * 3);
+    }
+}
+
+static void
+write_plain_ppm(const GPixmap &image, ByteStream &bs)
+{
+  const int width = image.columns();
+  GUTF8String triple;
+  for (int y = (int)image.rows() - 1; y >= 0; --y)
+    {
+      const GPixel *row = image[y];
+      for (int x = 0; x < width; ++x)
+        {
+          triple.format("%d %d %d  ", row[x].r, row[x].g, row[x].b);
+          bs.writall((const char *)triple, triple.length());
+          if (x + 1 == width || (x + 1) % 8 == 0)
+            bs.write("\n", 1);
         }
     }
 }
 
-
-void 
+void
 GPixmap::save_ppm(ByteStream &bs, int raw) const
 {
-  GUTF8String head;
-  head.format("P%c\n%d %d\n255\n", (raw ? '6' : '3'), ncolumns, nrows);
-  bs.writall((void*)(const char *)head, head.length());
+  write_ppm_header(bs, ncolumns, nrows, raw);
   if (raw)
-    {
-      int rowsize = ncolumns+ncolumns+ncolumns;
-      GTArray<unsigned char> xrgb(rowsize);
-      for (int y=nrows-1; y>=0; y--) 
-        {
-          const GPixel *p = (*this)[y];
-          unsigned char *d = xrgb;
-          for (int x=0; x<ncolumns; x++) 
-            {
-              *d++ = p[x].r;
-              *d++ = p[x].g;
-              *d++ = p[x].b;
-            }
-          bs.writall((void*)(unsigned char*)xrgb, ncolumns * 3);
-        }
-    }
+    write_raw_ppm(*this, bs);
   else
-    {
-      for (int y=nrows-1; y>=0; y--) 
-        {
-          const GPixel *p = (*this)[y];
-          unsigned char eol='\n';
-          for (int x=0; x<ncolumns; )
-            {
-              head.format("%d %d %d  ", p[x].r, p[x].g, p[x].b);
-              bs.writall((void*)(const char *)head, head.length());
-              x += 1;
-              if (x==ncolumns || (x&0x7)==0) 
-                bs.write((void*)&eol, 1);          
-            }
-        }
-    }
+    write_plain_ppm(*this, bs);
 }
-
-
 
 
 //////////////////////////////////////////////////
@@ -1687,71 +1673,48 @@ GPixmap::stencil(const GBitmap *bm,
 }
 
 
-GP<GPixmap> GPixmap::rotate(int count)
+static void
+rotate_pixels(const GPixmap &src, GPixmap &dst, int turns)
 {
-  GP<GPixmap> newpixmap(this);
-  count = count & 3;
-  if(count)
-  {
-    if( count&0x01)
-      newpixmap = new GPixmap(ncolumns, nrows);
-    else
-      newpixmap = new GPixmap(nrows, ncolumns);
-
-    GPixmap &dpixmap = *newpixmap;
-
-    GMonitorLock lock(&pixmap_monitor());
-    switch(count)
+  GMonitorLock lock(&pixmap_monitor());
+  const int height = src.rows();
+  const int width = src.columns();
+  if (!width)
+    return;
+  for (int y = 0; y < height; ++y)
     {
-    case 3: //// rotate 90 counter clockwise
+      const GPixel *row = src[y];
+      if (turns == 2)
         {
-            int lastrow = dpixmap.rows()-1;
-
-            for(int y=0; y<nrows; y++)
-            {
-                const GPixel *r=operator [] (y);
-                for(int x=0,xnew=lastrow; xnew>=0; x++,xnew--)
-                {
-                    dpixmap[xnew][y] = r[x];
-                }
-            }
+          GPixel *out = dst[height - 1 - y];
+          for (int x = 0; x < width; ++x)
+            out[width - 1 - x] = row[x];
         }
-        break;
-    case 2: //// rotate 180 counter clockwise
+      else if (turns == 1)
         {
-            int lastrow = dpixmap.rows()-1;
-            int lastcolumn = dpixmap.columns()-1;
-
-            for(int y=0,ynew=lastrow; ynew>=0; y++,ynew--)
-            {
-                const GPixel *r=operator [] (y);
-                GPixel *d=dpixmap[ynew];
-                for(int xnew=lastcolumn; xnew>=0; r++,xnew--)
-                {
-                    d[xnew] = *r;
-                }
-            }
+          for (int x = 0; x < width; ++x)
+            dst[x][height - 1 - y] = row[x];
         }
-        break;
-    case 1: //// rotate 270 counter clockwise
+      else
         {
-            int lastcolumn = dpixmap.columns()-1;
-
-            for(int y=0,ynew=lastcolumn; ynew>=0; y++,ynew--)
-            {
-                const GPixel *r=operator [] (y);
-                for(int x=0; x<ncolumns; x++)
-                {
-                    dpixmap[x][ynew] = r[x];
-                }
-            }
+          for (int x = 0; x < width; ++x)
+            dst[width - 1 - x][y] = row[x];
         }
-        break;
     }
-  }
-  return newpixmap;
 }
 
+GP<GPixmap>
+GPixmap::rotate(int count)
+{
+  GP<GPixmap> result(this);
+  const int turns = count & 3;
+  if (turns)
+    {
+      result = (turns & 1) ? new GPixmap(ncolumns, nrows) : new GPixmap(nrows, ncolumns);
+      rotate_pixels(*this, *result, turns);
+    }
+  return result;
+}
 
 
 #ifdef HAVE_NAMESPACES
