@@ -65,7 +65,26 @@ from the top use `bottom = rendered_height - top - height`.
 
 ## Save selected pages · [#38](https://github.com/alcovaibe/DjVuLibre/issues/38)
 
-Build the C11 example against a shared installation.
+Use the installed command to create a new bundled file from a bundled
+or indirect source. Page numbers start at one and must increase. Repeated
+numbers, reversed ranges, missing pages and existing destinations are
+rejected before writing.
+
+~~~sh
+djvm -s book.djvu selected-with-outline.djvu 2-3,5
+djvused -u -e print-outline selected-with-outline.djvu
+~~~
+
+This command passes the downstream option -bookmarks to ddjvu_document_save.
+Numeric local targets and exact page IDs become positions in the new file.
+For example #5 becomes #3. A target on an omitted page becomes a heading
+if descendants survive. Other missing local targets disappear. External
+URLs retain their text. Relative or viewer-specific fragments are outside
+the supported local syntax. Links inside page annotations retain their
+original values. Page images and OCR are copied without recompression.
+
+To check the original API behavior without -bookmarks, build the C11
+example against a shared installation.
 
 ```sh
 cc -std=c11 "$src/tests/master2/save-pages.c" $(pkg-config --cflags --libs ddjvuapi) -o save-pages

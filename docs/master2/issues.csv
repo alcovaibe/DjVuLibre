@@ -35,7 +35,7 @@ github,sourceforge,status_at_source,source_updated_utc,area,master2_state,priori
 35,feature-requests/101,open,2020-12-17,packaging,partial,P2,
 36,feature-requests/102,open,2021-03-08,packaging,external,,
 37,patches/42,accepted,2021-07-11,viewer,external,,
-38,patches/43,open,2021-06-07,cli,partial,P2,
+38,patches/43,open,2021-06-07,cli,tested,P2,
 39,feature-requests/103,open,2021-08-04,viewer,external,,
 40,feature-requests/104,open,2021-08-08,viewer,external,,
 41,feature-requests/105,open,2021-09-07,viewer,external,,

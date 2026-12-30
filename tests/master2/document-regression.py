@@ -104,6 +104,39 @@ def test(prefix, source, work):
         output = work / "invalid.djvu"
         run("save-pages", copy, output, "-pages=" + pages, reject=True)
         check(not output.exists(), f"Unexpected output for {pages}")
+    # The installed command opts into outline remapping. The legacy API
+    # example above intentionally exercises the unchanged default.
+    selection = work / "selection.djvu"
+    marks = ('(bookmarks ("omit" "#4") ("heading" "#1" ("keep" "#2" '
+             '("Été 東京" "#nb0003.djvu")) ("omit too" "#48")) '
+             '("five" "#5") ("site" "https://example.org/"))')
+    expected = ('(bookmarks ("heading" "" ("keep" "#1" ("Été 東京" "#2"))) '
+                '("five" "#3") ("site" "https://example.org/"))')
+    sidecar.write_text(marks, encoding="utf-8")
+    run("djvused", "-s", "-e", "set-outline outline.txt", copy)
+    before = copy.read_bytes()
+    run("djvm", "-s", copy, selection, "2-3,5")
+    check(re.findall(tokens, outline(selection)) == re.findall(tokens, expected),
+          "Incorrect remapped outline " + outline(selection))
+    check(run("djvutxt", selection) == run("djvutxt", subset), "Selection OCR mismatch")
+    for page in (1, 2, 3):
+        check(render(selection, page, "-1") == render(subset, page, "-1"), "Pixel mismatch")
+    saved = selection.read_bytes()
+    for path in (selection, copy):
+        run("djvm", "-s", copy, path, "1", reject=True)
+    check(copy.read_bytes() == before and selection.read_bytes() == saved, "Overwrote input or output")
+    for bad in ("0", "49", "3-2", "2,2", "2-3-5", "", "2,"):
+        run("djvm", "-s", copy, output, bad, reject=True)
+        check(not output.exists(), f"Unexpected output for {bad}")
+    indirect = work / "indirect"
+    indirect.mkdir()
+    index = indirect / "index.djvu"
+    run("djvmcvt", "-i", copy, indirect, index.name)
+    extracted = work / "indirect.djvu"
+    run("djvm", "-save", index, extracted, "2-3,5")
+    check(run("djvutxt", extracted) == run("djvutxt", selection), "Indirect OCR mismatch")
+    check(outline(extracted) == outline(selection), "Indirect outline mismatch")
+    print("PASS #38: bundled and indirect sources, retained headings, IDs, URLs and page numbers")
     run("djvused", "-s", "-e", "remove-outline", copy)
     check(not outline(copy), "Failed to remove bookmarks")
     print("PASS #38: pages 2, 3, 5 match at native resolution and in text, overwrite refused")

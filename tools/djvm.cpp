@@ -135,6 +135,14 @@
 #include "GOS.h"
 #include "DjVuMessage.h"
 #include "common.h"
+#include "ddjvuapi.h"
+#include <fcntl.h>
+#ifdef _WIN32
+# include <io.h>
+# include <sys/stat.h>
+#else
+# include <unistd.h>
+#endif
 
 static const char * progname;
 
@@ -169,13 +177,16 @@ usage(void)
            "      where <doc.djvu> is the name of the docyment to be modified\n"
            "      and <page_num> is the number of the page to be deleted\n"
            "\n"
+           "   To save an increasing selection and remap bookmarks:\n"
+           "      %s -s[ave] <doc.djvu> <new.djvu> 2-3,5\n"
+           "\n"
            "   To list document contents:\n"
            "      %s -l[ist] <doc.djvu>\n"
            "\n"
            "Pages being inserted may reference other files by means of INCL chunks.\n"
            "Moreover, files shared between pages will be stored into the document\n"
            "only once.\n"
-           "\n", progname, progname, progname, progname );
+           "\n", progname, progname, progname, progname, progname );
 }
 
 static void
@@ -215,6 +226,103 @@ create(GArray<GUTF8String> &argv)
      }
    else
      doc->save_as(url, true);
+}
+
+/* The API treats pages as a set and clamps out-of-range numbers. Require
+   increasing one-based pages so the output matches the request exactly. */
+static int valid_pages(const char *p, int count)
+{
+    long last = 0;
+    int range = 0;
+    for (;;) {
+        char *end;
+        if (*p < '0' || *p > '9') return 0;
+        errno = 0;
+        long n = strtol(p, &end, 10);
+        if (errno || n <= last || n > count) return 0;
+        if (!*end) return 1;
+        if (*end != ',' && (*end != '-' || range)) return 0;
+        last = n;
+        range = (*end == '-');
+        p = end + 1;
+    }
+}
+
+static int wait_for(ddjvu_context_t *ctx, ddjvu_job_t *job)
+{
+    int failed = 0;
+    if (!job) return 0;
+    do {
+        if (!ddjvu_job_done(job)) ddjvu_message_wait(ctx);
+        ddjvu_message_t *msg;
+        while ((msg = ddjvu_message_peek(ctx))) {
+            if (msg->m_any.tag == DDJVU_ERROR) {
+                fprintf(stderr, "%s\n", msg->m_error.message);
+                failed = 1;
+            }
+            ddjvu_message_pop(ctx);
+        }
+    } while (!ddjvu_job_done(job));
+    return !failed && !ddjvu_job_error(job);
+}
+
+// Reserve the destination before handing it to the asynchronous save job.
+static FILE *
+new_output(const char *path)
+{
+#ifdef _WIN32
+  int fd=_open(path, _O_WRONLY|_O_CREAT|_O_EXCL|_O_BINARY, _S_IREAD|_S_IWRITE);
+  if (fd<0) return 0;
+  FILE *out=_fdopen(fd,"wb");
+  if (!out) _close(fd);
+#else
+  int fd=open(path, O_WRONLY|O_CREAT|O_EXCL, 0666);
+  if (fd<0) return 0;
+  FILE *out=fdopen(fd,"wb");
+  if (!out) close(fd);
+#endif
+  if (!out) remove(path);
+  return out;
+}
+
+static int
+save_selection(const GUTF8String &source, const char *path, const char *pages)
+{
+  ddjvu_context_t *ctx=ddjvu_context_create(progname);
+  if (!ctx) return 1;
+  ddjvu_document_t *doc=ddjvu_document_create_by_filename_utf8(ctx,source,0);
+  bool ok=false;
+  if (!doc || !wait_for(ctx,ddjvu_document_job(doc)))
+    fputs("Cannot open source document.\n",stderr);
+  else if (ddjvu_document_get_type(doc)!=DDJVU_DOCTYPE_BUNDLED &&
+           ddjvu_document_get_type(doc)!=DDJVU_DOCTYPE_INDIRECT)
+    fputs("Expected a bundled or indirect multipage document.\n",stderr);
+  else if (!valid_pages(pages,ddjvu_document_get_pagenum(doc)))
+    fputs("Use increasing, in-range page numbers and ranges.\n",stderr);
+  else
+    {
+      GUTF8String spec=GUTF8String("-pages=")+pages;
+      const char *opts[]={spec,"-bookmarks"};
+      FILE *out=new_output(path);
+      if (!out)
+        perror(path);
+      else
+        {
+          ddjvu_job_t *job=ddjvu_document_save(doc,out,2,opts);
+          ok=wait_for(ctx,job);
+          if (job) ddjvu_job_release(job);
+          if (ferror(out)) ok=false;
+          if (fclose(out)) ok=false;
+          if (!ok)
+            {
+              fputs("Cannot save page selection.\n",stderr);
+              if (remove(path)) perror(path);
+            }
+        }
+    }
+  if (doc) ddjvu_document_release(doc);
+  ddjvu_context_release(ctx);
+  return ok ? 0 : 1;
 }
 
 static void
@@ -323,6 +431,11 @@ main(int argc, char ** argv)
    G_TRY {
       if (argc<2) { usage(); exit(1); }
       if (!dargv[1].cmp("-c", 2)) create(dargv);
+      else if (dargv[1]=="-s" || dargv[1]=="-save")
+        {
+          if (argc!=5) { usage(); return 1; }
+          return save_selection(dargv[2],argv[3],argv[4]);
+        }
       else if (!dargv[1].cmp("-i", 2)) insert(dargv);
       else if (!dargv[1].cmp("-d", 2)) del(dargv);
       else if (!dargv[1].cmp("-l", 2)) list(dargv);

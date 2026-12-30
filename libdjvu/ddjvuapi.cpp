@@ -3102,6 +3102,7 @@ struct DJVUNS ddjvu_savejob_s : public ddjvu_runnablejob_s
   GURL           odir;  
   GUTF8String    oname;
   GUTF8String    pages;
+  bool           bookmarks;
   GTArray<char>       comp_flags;
   GArray<GUTF8String> comp_ids;
   GPArray<DjVuFile>   comp_files;
@@ -3230,6 +3231,70 @@ ddjvu_savejob_s::mark_included_files(DjVuFile *file)
     }
   iff->close_chunk();
   pool->clear_stream();
+}
+
+// Copy in preorder. Retain a parent as a heading only when a child
+// survives. Numeric local targets refer to the original page sequence.
+static GP<DjVmNav>
+subset_outline(DjVuDocument *doc, const bool *selected, int pages)
+{
+  GP<DjVmNav> src=doc->get_djvm_nav();
+  if (!src || !src->getBookMarkCount())
+    return 0;
+  GP<DjVmDir> dir=doc->get_djvm_dir();
+  GTArray<int> target(0,pages-1);
+  int number=0;
+  for (int i=0; i<pages; ++i)
+    target[i]=selected[i] ? ++number : 0;
+  const int count=src->getBookMarkCount();
+  GPArray<DjVmNav::DjVuBookMark> marks(0,count-1);
+  GTArray<int> parent(0,count-1), remaining(0,count-1);
+  int top=-1;
+  for (int i=0; i<count; ++i)
+    {
+      GP<DjVmNav::DjVuBookMark> mark;
+      if (!src->getBookMark(mark,i))
+        G_THROW("Cannot read document outline");
+      while (top>=0 && !remaining[top])
+        top=parent[top];
+      parent[i]=top;
+      if (top>=0)
+        --remaining[top];
+      remaining[i]=mark->count;
+      top=i;
+      GUTF8String url=mark->url;
+      if (url.length() && url[0]=='#')
+        {
+          GUTF8String id=url.substr(1,url.length()-1);
+          int end=0;
+          long page=id.toLong(0,end,10);
+          if (!id.length() || end!=(int)id.length() || id[0]<'0' || id[0]>'9')
+            {
+              GP<DjVmDir::File> file=dir->id_to_file(id);
+              page=(file && file->is_page()) ? file->get_page_num()+1 : 0;
+            }
+          url=GUTF8String();
+          if (page>0 && page<=pages && target[(int)page-1])
+            url=GUTF8String("#")+GUTF8String(target[(int)page-1]);
+        }
+      marks[i]=DjVmNav::DjVuBookMark::create(0,mark->displayname,url);
+    }
+  for (int i=count-1; i>=0; --i)
+    {
+      if (remaining[i])
+        G_THROW("Incomplete document outline");
+      if (!marks[i]->url.length() && !marks[i]->count)
+        marks[i]=0;
+      else if (parent[i]>=0)
+        ++marks[parent[i]]->count;
+    }
+  GP<DjVmNav> result=DjVmNav::create();
+  for (int i=0; i<count; ++i)
+    if (marks[i])
+      result->append(marks[i]);
+  if (!result->getBookMarkCount())
+    return 0;
+  return result;
 }
 
 ddjvu_status_t 
@@ -3370,6 +3435,8 @@ ddjvu_savejob_s::run()
             }
         }
     }
+  if (pages.length() && bookmarks)
+    djvm->set_djvm_nav(subset_outline(doc, (bool*)page_flags, npages));
   if (obs)
     djvm->write(obs);
   else if (odir.is_valid() && oname.length() > 0)
@@ -3386,6 +3453,7 @@ ddjvu_document_save(ddjvu_document_t *document, FILE *output,
   G_TRY
     {
       job = new ddjvu_savejob_s;
+      job->bookmarks = false;
       ref(job);
       job->myctx = document->myctx;
       job->mydoc = document;
@@ -3406,6 +3474,8 @@ ddjvu_document_save(ddjvu_document_t *document, FILE *output,
                 complain(uarg,"multiple page specifications");
               job->pages = uarg;
             }
+          else if (!strcmp(s1, "bookmarks"))
+            job->bookmarks = true;
           else if (!strncmp(s1, "indirect=", 9))
             {
               GURL oname = GURL::Filename::UTF8(s1 + 9);

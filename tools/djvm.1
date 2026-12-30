@@ -29,6 +29,8 @@ djvm \- Manipulate bundled multi-page DjVu documents.
 .SH SYNOPSIS
 .SS Creating a bundled document:
 .BI "djvm -c[reate] " "doc.djvu" " " "page1.djvu" " ... " "pageN.djvu"
+.SS Saving selected pages:
+.BI "djvm -s[ave] " "doc.djvu new.djvu pages"
 .SS Inserting:
 .BI "djvm -i[nsert] " "doc.djvu" " " "page.djvu" " [" "pagenum" "]"
 .SS Removing:
@@ -55,6 +57,16 @@ A bare dash as the output name writes to standard output.
 To create a file named with a single dash, specify an explicit path
 such as
 .BR ./\- .
+.TP
+.B -s[ave]
+Copy selected pages from a bundled or indirect document into a new
+bundled file. The destination must not exist. Use increasing one-based
+numbers and inclusive ranges separated by commas, for example
+.BR 2-3,5 .
+Local outline targets are renumbered. A bookmark pointing at an omitted
+page becomes a heading when it has remaining children and is removed
+otherwise. External links are retained. The command does not rewrite
+links embedded in page annotations.
 .TP
 .B -i[nsert]
 Modify the bundled DjVu document named

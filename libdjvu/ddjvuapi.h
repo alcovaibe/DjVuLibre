@@ -1388,7 +1388,11 @@ ddjvu_document_print(ddjvu_document_t *document, FILE *output,
    can be used to pass the following options:
    * Option "-pages=<pagespec>" specify a subset of pages
      using the same syntax as program <ddjvu>.
-     Reordering or duplicating pages is prohibited. 
+     Reordering or duplicating pages is prohibited.
+   * Downstream option "-bookmarks" with "-pages" retains the outline
+     for a selection. Numeric page targets and exact component IDs are
+     mapped to the new one-based positions. Missing targets with surviving
+     children become headings. Without this option a subset has no outline.
    * Option "-indirect=<filename>" causes the creation
      of an indirect document with index file <filename>
      and auxiliary files in the same directory.
