@@ -334,7 +334,7 @@ rename_reserved_files(DjVmDir &dir, GPList<DjVmDir::File> &files,
 
 // Use the same header for offset measurement and the final output.
 static void
-begin_bundle(IFFByteStream &iff, DjVmDir &dir, const GP<DjVmNav> &nav, bool rename)
+begin_document(IFFByteStream &iff, DjVmDir &dir, const GP<DjVmNav> &nav, bool rename)
 {
   iff.put_chunk("FORM:DJVM", 1);
   iff.put_chunk("DIRM");
@@ -345,6 +345,59 @@ begin_bundle(IFFByteStream &iff, DjVmDir &dir, const GP<DjVmNav> &nav, bool rena
       iff.put_chunk("NAVM");
       nav->encode(iff.get_bytestream());
       iff.close_chunk();
+    }
+}
+
+// Directory sizes must describe the rewritten bytes, including any
+// renamed INCL references. Indirect records have no component offsets.
+static void
+prepare_directory(const GPList<DjVmDir::File> &files,
+                  GPMap<GUTF8String,DataPool> &data, DjVmDir &dir,
+                  bool bundled, bool rename)
+{
+  GMap<GUTF8String,GUTF8String> incl;
+  for (GPosition pos=files; pos; ++pos)
+    {
+      DjVmDir::File &file = *files[pos];
+      file.offset = bundled ? 0xffffffff : 0;
+      GPosition entry = data.contains(file.get_load_name());
+      if (!entry)
+        G_THROW(ERR_MSG("DjVmDoc.no_data") "\t" + file.get_load_name());
+      if (rename)
+        {
+          GP<ByteStream> output = ByteStream::create();
+          {
+            GP<IFFByteStream> input = IFFByteStream::create(data[entry]->get_stream());
+            GP<IFFByteStream> target = IFFByteStream::create(output);
+            ::save_file(*input, *target, dir, incl);
+          }
+          output->seek(0L);
+          data[entry] = DataPool::create(output);
+        }
+      file.size = data[entry]->get_length();
+      if (!file.size)
+        G_THROW(ERR_MSG("DjVmDoc.zero_file"));
+    }
+}
+
+static int
+bundle_header_size(DjVmDir &dir, const GP<DjVmNav> &nav, bool rename)
+{
+  GP<IFFByteStream> header = IFFByteStream::create(ByteStream::create());
+  begin_document(*header, dir, nav, rename);
+  header->close_chunk();
+  return header->tell();
+}
+
+static void
+position_components(const GPList<DjVmDir::File> &files, int offset)
+{
+  for (GPosition pos=files; pos; ++pos)
+    {
+      if (offset & 1)
+        ++offset;
+      files[pos]->offset = offset;
+      offset += files[pos]->size;
     }
 }
 
@@ -360,57 +413,17 @@ DjVmDoc::write(const GP<ByteStream> &gstr,
   if (do_rename)
     rename_reserved_files(*dir, files_list, reserved);
 
-  GPosition pos;
-  GMap<GUTF8String,GUTF8String> incl;
   DEBUG_MSG("pass 2: create dummy DIRM chunk and calculate offsets...\n");
-  for(pos=files_list;pos;++pos)
-  {
-    GP<DjVmDir::File> file=files_list[pos];
-    file->offset=0xffffffff;
-    GPosition data_pos=data.contains(file->get_load_name());
-    if (!data_pos)
-      G_THROW( ERR_MSG("DjVmDoc.no_data") "\t" + file->get_load_name());
-    if(do_rename)
-    {
-      GP<ByteStream> gout(ByteStream::create());
-      {
-        const GP<IFFByteStream> giff_in(
-          IFFByteStream::create(data[data_pos]->get_stream()));
-        const GP<IFFByteStream> giff_out(IFFByteStream::create(gout));
-        ::save_file(*giff_in,*giff_out,*dir,incl);
-      }
-      gout->seek(0L);
-      data[data_pos]=DataPool::create(gout);
-    }
-    file->size=data[data_pos]->get_length();
-    if (!file->size)
-      G_THROW( ERR_MSG("DjVmDoc.zero_file") );
-  }
-   
-  const GP<ByteStream> tmp_str(ByteStream::create());
-  const GP<IFFByteStream> gtmp_iff(IFFByteStream::create(tmp_str));
-  IFFByteStream &tmp_iff=*gtmp_iff;
-  begin_bundle(tmp_iff, *dir, nav, do_rename);
-  tmp_iff.close_chunk();
-  int offset=tmp_iff.tell();
-
-  for(pos=files_list;pos;++pos)
-  {
-    if ((offset & 1)!=0)
-      offset++;
-      
-    GP<DjVmDir::File> & file=files_list[pos];
-    file->offset=offset;
-    offset+=file->size;	// file->size has been set in the first pass
-  }
+  prepare_directory(files_list, data, *dir, true, do_rename);
+  position_components(files_list, bundle_header_size(*dir, nav, do_rename));
 
   DEBUG_MSG("pass 3: store the file contents.\n");
 
   GP<IFFByteStream> giff=IFFByteStream::create(gstr);
   IFFByteStream &iff=*giff;
-  begin_bundle(iff, *dir, nav, do_rename);
+  begin_document(iff, *dir, nav, do_rename);
 
-  for(pos=files_list;pos;++pos)
+  for(GPosition pos=files_list;pos;++pos)
   {
     GP<DjVmDir::File> & file=files_list[pos];
 
@@ -429,40 +442,55 @@ DjVmDoc::write(const GP<ByteStream> &gstr,
   DEBUG_MSG("done storing DjVm file.\n");
 }
 
-void
-DjVmDoc::read(const GP<DataPool> & pool)
+// Read exactly the first directory. The caller still owns the open FORM
+// while creating component pools. Only file-backed input can follow links.
+static void
+read_component_directory(IFFByteStream &iff, DjVmDir &dir, const char *form_error)
 {
-   DEBUG_MSG("DjVmDoc::read(): reading the BUNDLED doc contents from the pool\n");
-   DEBUG_MAKE_INDENT(3);
-   
-   const GP<ByteStream> str(pool->get_stream());
-   
-   GP<IFFByteStream> giff=IFFByteStream::create(str);
-   IFFByteStream &iff=*giff;
-   GUTF8String chkid;
-   iff.get_chunk(chkid);
-   if (chkid!="FORM:DJVM")
-      G_THROW( ERR_MSG("DjVmDoc.no_form_djvm") );
+  GUTF8String id;
+  iff.get_chunk(id);
+  if (id != "FORM:DJVM")
+    G_THROW(form_error);
+  iff.get_chunk(id);
+  if (id != "DIRM")
+    G_THROW(ERR_MSG("DjVmDoc.no_dirm_chunk"));
+  dir.decode(iff.get_bytestream());
+  iff.close_chunk();
+}
 
-   iff.get_chunk(chkid);
-   if (chkid!="DIRM")
-      G_THROW( ERR_MSG("DjVmDoc.no_dirm_chunk") );
-   dir->decode(iff.get_bytestream());
-   iff.close_chunk();
+static void
+load_components(DjVmDir &dir, GPMap<GUTF8String,DataPool> &data,
+                const GP<DataPool> &pool, const GURL *base)
+{
+  data.empty();
+  if (!base && dir.is_indirect())
+    G_THROW(ERR_MSG("DjVmDoc.cant_read_indr"));
 
-   data.empty();
+  const GPList<DjVmDir::File> files = dir.get_files_list();
+  for (GPosition pos=files; pos; ++pos)
+    {
+      const DjVmDir::File &file = *files[pos];
+      const GUTF8String &name = file.get_load_name();
+      DEBUG_MSG("reading contents of file '" << name << "'\n");
+      if (base)
+        {
+          const GURL::UTF8 url(DjVmDir::File::safe_component(name), *base);
+          data[name] = DataPool::create(url);
+        }
+      else
+        data[name] = DataPool::create(pool, file.offset, file.size);
+    }
+}
 
-   if (dir->is_indirect())
-      G_THROW( ERR_MSG("DjVmDoc.cant_read_indr") );
-
-   GPList<DjVmDir::File> files_list=dir->get_files_list();
-   for(GPosition pos=files_list;pos;++pos)
-   {
-      DjVmDir::File * f=files_list[pos];
-      
-      DEBUG_MSG("reading contents of file '" << f->get_load_name() << "'\n");
-      data[f->get_load_name()]=DataPool::create(pool, f->offset, f->size);
-   }
+void
+DjVmDoc::read(const GP<DataPool> &pool)
+{
+  DEBUG_MSG("DjVmDoc::read(): reading the BUNDLED doc contents from the pool\n");
+  DEBUG_MAKE_INDENT(3);
+  const GP<ByteStream> str(pool->get_stream());
+  GP<IFFByteStream> iff = IFFByteStream::create(str);
+  read_component_directory(*iff, *dir, ERR_MSG("DjVmDoc.no_form_djvm"));
+  load_components(*dir, data, pool, 0);
 }
 
 void
@@ -489,40 +517,15 @@ DjVmDoc::read(const GURL &url)
 
    GP<DataPool> pool=DataPool::create(url);
    const GP<ByteStream> str(pool->get_stream());
-   GP<IFFByteStream> giff=IFFByteStream::create(str);
-   IFFByteStream &iff=*giff;
-   GUTF8String chkid;
-   iff.get_chunk(chkid);
-   if (chkid!="FORM:DJVM")
-      G_THROW( ERR_MSG("DjVmDoc.no_form_djvm2") );
-
-   iff.get_chunk(chkid);
-   if (chkid!="DIRM")
-      G_THROW( ERR_MSG("DjVmDoc.no_dirm_chunk") );
-   dir->decode(iff.get_bytestream());
-   iff.close_chunk();
-
+   GP<IFFByteStream> iff = IFFByteStream::create(str);
+   read_component_directory(*iff, *dir, ERR_MSG("DjVmDoc.no_form_djvm2"));
    if (dir->is_bundled())
      read(pool);
    else
-   {
-//      GUTF8String full_name=GOS::expand_name(name);
-//      GUTF8String dir_name=GOS::dirname(GOS::url_to_filename(url.base()));
-      GURL dirbase=url.base();
-
-      data.empty();
-
-      GPList<DjVmDir::File> files_list=dir->get_files_list();
-      for(GPosition pos=files_list;pos;++pos)
-      {
-	 DjVmDir::File * f=files_list[pos];
-      
-	 DEBUG_MSG("reading contents of file '" << f->get_load_name() << "'\n");
-
-         const GURL::UTF8 url(DjVmDir::File::safe_component(f->get_load_name()),dirbase);
-	 data[f->get_load_name()]=DataPool::create(url);
-      }
-   }
+     {
+       const GURL base = url.base();
+       load_components(*dir, data, pool, &base);
+     }
 }
 
 void
@@ -531,34 +534,11 @@ DjVmDoc::write_index(const GP<ByteStream> &str)
    DEBUG_MSG("DjVmDoc::write_index(): Storing DjVm index file\n");
    DEBUG_MAKE_INDENT(3);
 
-   GPList<DjVmDir::File> files_list=dir->get_files_list();
-   for(GPosition pos=files_list;pos;++pos)
-   {
-      GP<DjVmDir::File> file=files_list[pos];
-      file->offset=0;
-
-      GPosition data_pos=data.contains(file->get_load_name());
-      if (!data_pos)
-	G_THROW( ERR_MSG("DjVmDoc.no_data") "\t" + file->get_load_name());
-      file->size=data[data_pos]->get_length();
-      if (!file->size)
-        G_THROW( ERR_MSG("DjVmDoc.zero_file") );
-   }
-
-   GP<IFFByteStream> giff=IFFByteStream::create(str);
-   IFFByteStream &iff=*giff;
-   iff.put_chunk("FORM:DJVM", 1);
-   iff.put_chunk("DIRM");
-   dir->encode(iff.get_bytestream());
-   iff.close_chunk();
-   if (nav)
-     {
-       iff.put_chunk("NAVM");
-       nav->encode(iff.get_bytestream());
-       iff.close_chunk();
-     }
-   iff.close_chunk();
-   iff.flush();
+   prepare_directory(dir->get_files_list(), data, *dir, false, false);
+   GP<IFFByteStream> iff = IFFByteStream::create(str);
+   begin_document(*iff, *dir, nav, false);
+   iff->close_chunk();
+   iff->flush();
 }
 
 void
@@ -584,16 +564,25 @@ DjVmDoc::save_file(
   save_file(codebase,file,0);
 }
 
-GUTF8String 
+// Both the indirect index and the page streams must release an existing
+// file-backed pool before opening the same path for writing.
+static GURL
+component_output_url(const GURL &base, const GUTF8String &name)
+{
+  const GURL::UTF8 url(name, base);
+  DEBUG_MSG("storing file '" << url << "'\n");
+  DataPool::load_file(url);
+  return url;
+}
+
+GUTF8String
 DjVmDoc::save_file(const GURL &codebase, const DjVmDir::File &file,
   GMap<GUTF8String,GUTF8String> &incl, const GP<DataPool> &pool) const
 {
   const GUTF8String save_name(DjVmDir::File::safe_component(file.get_save_name()));
-  const GURL::UTF8 new_url(save_name,codebase);
-  DEBUG_MSG("storing file '"<<new_url<<"'\n");
-  DataPool::load_file(new_url);
+  const GURL url = component_output_url(codebase, save_name);
   const GP<ByteStream> str_in(pool->get_stream());
-  const GP<ByteStream> str_out(ByteStream::create(new_url, "wb"));
+  const GP<ByteStream> str_out(ByteStream::create(url, "wb"));
   ::save_file( *IFFByteStream::create(str_in),
       *IFFByteStream::create(str_out), *dir, incl);
   return save_name;
@@ -647,12 +636,8 @@ DjVmDoc::expand(const GURL &codebase, const GUTF8String &idx_name)
 
    if (idx_name.length())
    {
-      const GURL::UTF8 idx_url(idx_name, codebase);
-   
-      DEBUG_MSG("storing index file '" << idx_url << "'\n");
-
-      DataPool::load_file(idx_url);
-      GP<ByteStream> str=ByteStream::create(idx_url, "wb");
+      const GURL url = component_output_url(codebase, idx_name);
+      GP<ByteStream> str = ByteStream::create(url, "wb");
       write_index(str);
    }
 }

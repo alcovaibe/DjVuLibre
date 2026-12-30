@@ -178,18 +178,39 @@ struct DJVUNS ddjvu_job_s : public DjVuPort
   virtual void stop() {}
 };
 
+// Both indexes refer to the same set of streams. Stream zero can be
+// written by the caller before the decoder requests its URL.
+struct DocumentStreams
+{
+  GPMap<int,DataPool> pools;
+  GMap<GUTF8String,int> names;
+};
+
+// Preserve the original storage order, including the lifetime of the
+// protected expressions. The job still owns the monitor guarding this state.
+struct DocumentState
+{
+#if defined(__MINGW32__) && defined(__clang__)
+  // Keep the original DLL constructor on ddjvu_document_s. Without
+  // inlining, LLVM-MinGW emits the constructor of its private state instead.
+  __attribute__((always_inline)) DocumentState() = default;
+#endif
+  GP<DjVuDocument> doc;
+  DocumentStreams input;
+  GPMap<int,ddjvu_thumbnail_p> thumbnails;
+  int streamid = -1;
+  bool fileflag = false;
+  bool urlflag = false;
+  bool docinfoflag = false;
+  bool pageinfoflag = false;
+  minivar_t protect;
+
+  bool active() const { return doc != 0; }
+};
+
 struct DJVUNS ddjvu_document_s : public ddjvu_job_s
 {
-  GP<DjVuDocument> doc;
-  GPMap<int,DataPool> streams;
-  GMap<GUTF8String, int> names;
-  GPMap<int,ddjvu_thumbnail_p> thumbnails;
-  int streamid;
-  bool fileflag;
-  bool urlflag;
-  bool docinfoflag;
-  bool pageinfoflag;
-  minivar_t protect;
+  DocumentState state;
   // virtual job functions:
   ddjvu_status_t status() override;
   void release() override;
@@ -793,34 +814,51 @@ ddjvu_message_set_callback(ddjvu_context_t *ctx,
 // Document callbacks
 
 
-void
-ddjvu_document_s::release()
+static void
+detach_thumbnails(GPMap<int,ddjvu_thumbnail_p> &thumbnails)
 {
-  GPosition p;
-  GMonitorLock lock(&monitor);
-  doc = 0;
-  for (p=thumbnails; p; ++p)
+  for (GPosition p=thumbnails; p; ++p)
     {
       ddjvu_thumbnail_p *thumb = thumbnails[p];
       if (thumb->pool)
-        thumb->pool->del_trigger(ddjvu_thumbnail_p::callback, (void*)thumb);
+        thumb->pool->del_trigger(ddjvu_thumbnail_p::callback, thumb);
     }
-  for (p = streams; p; ++p)
+}
+
+static void
+detach_streams(DocumentStreams &input, ddjvu_document_t *owner)
+{
+  for (GPosition p=input.pools; p; ++p)
     {
-      GP<DataPool> pool = streams[p];
+      GP<DataPool> pool = input.pools[p];
       if (pool)
-        pool->del_trigger(callback, (void*)this);
+        pool->del_trigger(ddjvu_document_s::callback, owner);
       if (pool && !pool->is_eof())
         pool->stop();
     }
 }
 
-ddjvu_status_t
-ddjvu_document_s::status()
+static void
+close_document(ddjvu_document_t &job, DocumentState &state)
 {
-  if (!doc)
+  GMonitorLock lock(&job.monitor);
+  state.doc = 0;
+  detach_thumbnails(state.thumbnails);
+  detach_streams(state.input, &job);
+}
+
+void
+ddjvu_document_s::release()
+{
+  close_document(*this, state);
+}
+
+static ddjvu_status_t
+document_status(const DocumentState &state)
+{
+  if (!state.doc)
     return DDJVU_JOB_NOTSTARTED;
-  long flags = doc->get_doc_flags();
+  long flags = state.doc->get_doc_flags();
   if (flags & DjVuDocument::DOC_INIT_OK)
     return DDJVU_JOB_OK;
   else if (flags & DjVuDocument::DOC_INIT_FAILED)
@@ -828,94 +866,132 @@ ddjvu_document_s::status()
   return DDJVU_JOB_STARTED;
 }
 
+ddjvu_status_t
+ddjvu_document_s::status()
+{
+  return document_status(state);
+}
+
+// A direct job subclass adds its own port name before asking the base
+// class. Qualify the base call to avoid virtual dispatch back to the job.
+static bool
+matches_job(const ddjvu_job_s &job, const GUTF8String &name, const char *type)
+{
+  return name == type || job.ddjvu_job_s::inherits(name);
+}
+
 bool
 ddjvu_document_s::inherits(const GUTF8String &classname) const
 {
-  return (classname == "ddjvu_document_s")
-    || ddjvu_job_s::inherits(classname);
+  return matches_job(*this, classname, "ddjvu_document_s");
 }
 
 bool 
 ddjvu_document_s::notify_error(const DjVuPort *, const GUTF8String &m)
 {
-  if (!doc) return false;
+  if (!state.active()) return false;
   return post_error(this, m);
 }
  
 bool 
 ddjvu_document_s::notify_status(const DjVuPort *p, const GUTF8String &m)
 {
-  if (!doc) return false;
+  if (!state.active()) return false;
   return post_info(this, m);
 }
 
-void 
+static void
+post_document_event(ddjvu_document_t *owner, ddjvu_message_tag_t event)
+{
+  msg_push(xhead(event, owner));
+}
+
+static void
+publish_document_status(ddjvu_document_t &owner, DocumentState &state)
+{
+  GMonitorLock lock(&owner.monitor);
+  if (state.docinfoflag || !state.active())
+    return;
+  const ddjvu_status_t status = document_status(state);
+  if (status == DDJVU_JOB_OK || status == DDJVU_JOB_FAILED)
+    {
+      post_document_event(&owner, DDJVU_DOCINFO);
+      state.docinfoflag = true;
+    }
+}
+
+void
 ddjvu_document_s::notify_doc_flags_changed(const DjVuDocument *, long, long)
 {
-  GMonitorLock lock(&monitor);
-  if (docinfoflag || !doc) return;
-  long flags = doc->get_doc_flags();
-  if ((flags & DjVuDocument::DOC_INIT_OK) ||
-      (flags & DjVuDocument::DOC_INIT_FAILED) )
-  {
-    msg_push(xhead(DDJVU_DOCINFO, this));
-    docinfoflag = true;
-  }
+  publish_document_status(*this, state);
 }
 
-
-void 
+void
 ddjvu_document_s::callback(void *arg)
 {
-  ddjvu_document_t *doc = (ddjvu_document_t *)arg;
-  if (doc && doc->pageinfoflag && !doc->fileflag) 
-    msg_push(xhead(DDJVU_PAGEINFO, doc));
+  ddjvu_document_t *owner = static_cast<ddjvu_document_t *>(arg);
+  if (owner && owner->state.pageinfoflag && !owner->state.fileflag)
+    post_document_event(owner, DDJVU_PAGEINFO);
 }
 
-
-GP<DataPool> 
-ddjvu_document_s::request_data(const DjVuPort *p, const GURL &url)
+static void
+post_stream_request(ddjvu_document_t *owner, int id,
+                    const GUTF8String &name, const GURL *url)
 {
-  // Note: the following line try to restore
-  //       the bytes stored in the djvu file
-  //       despite LT's i18n and gurl classes.
-  GUTF8String name = (const char*)url.fname(); 
-  GMonitorLock lock(&monitor);
-  GP<DataPool> pool;
-  if (names.contains(name))
+  GP<ddjvu_message_p> message = new ddjvu_message_p;
+  auto &request = message->p.m_newstream;
+  request.streamid = id;
+  message->tmp1 = name;
+  request.name = (const char*)message->tmp1;
+  request.url = 0;
+  if (url)
     {
-      int streamid = names[name];
-      return streams[streamid];
+      message->tmp2 = (const char*)url->get_string();
+      request.url = (const char*)message->tmp2;
     }
-  else if (fileflag)
-    {
-      if (doc && url.is_local_file_url())
-        return DataPool::create(url);
-    }
-  else if (doc)
-    {
-      // prepare pool
-      if (++streamid > 0)
-        streams[streamid] = pool = DataPool::create();
-      else
-        pool = streams[(streamid = 0)];
-      names[name] = streamid;
-      pool->add_trigger(-1, callback, (void*)this);
-      // build message
-      GP<ddjvu_message_p> p = new ddjvu_message_p;
-      p->p.m_newstream.streamid = streamid;
-      p->tmp1 = name;
-      p->p.m_newstream.name = (const char*)(p->tmp1);
-      p->p.m_newstream.url = 0;
-      if (urlflag)
-        {
-          // Should be urlencoded.
-          p->tmp2 = (const char*)url.get_string();
-          p->p.m_newstream.url = (const char*)(p->tmp2);
-        }
-      msg_push(xhead(DDJVU_NEWSTREAM, this), p);
-    }
+  msg_push(xhead(DDJVU_NEWSTREAM, owner), message);
+}
+
+// Check for an existing stream and register a new one under the same lock.
+// A local file never sends a stream request to the C caller.
+static GP<DataPool>
+open_document_stream(ddjvu_document_t &owner, DocumentState &state, const GURL &url)
+{
+  // Preserve the original bytes of the component name.
+  GUTF8String name = (const char*)url.fname();
+  GMonitorLock lock(&owner.monitor);
+  DocumentStreams &input = state.input;
+  if (input.names.contains(name))
+    return input.pools[input.names[name]];
+  if (!state.active())
+    return 0;
+  if (state.fileflag)
+    return url.is_local_file_url() ? DataPool::create(url) : GP<DataPool>();
+
+  const int id = ++state.streamid;
+  if (id > 0)
+    input.pools[id] = DataPool::create();
+  GP<DataPool> pool = input.pools[id];
+  input.names[name] = id;
+  pool->add_trigger(-1, ddjvu_document_s::callback, &owner);
+  post_stream_request(&owner, id, name, state.urlflag ? &url : 0);
   return pool;
+}
+
+GP<DataPool>
+ddjvu_document_s::request_data(const DjVuPort *, const GURL &url)
+{
+  return open_document_stream(*this, state, url);
+}
+
+// Hold a reference across I/O but never hold the job lock while writing.
+static GP<DataPool>
+find_document_stream(ddjvu_document_t *owner, int id)
+{
+  GMonitorLock lock(&owner->monitor);
+  GPMap<int,DataPool> &pools = owner->state.input.pools;
+  GPosition p = pools.contains(id);
+  return p ? pools[p] : GP<DataPool>();
 }
 
 
@@ -935,32 +1011,33 @@ watch_components(DataPool &pool, ddjvu_document_t *document,
       }
 }
 
+static void
+watch_document_pages(ddjvu_document_t *owner, DocumentState &state)
+{
+  DjVuDocument &doc = *state.doc;
+  const int type = doc.get_doc_type();
+  if (type != DjVuDocument::BUNDLED && type != DjVuDocument::OLD_BUNDLED)
+    return;
+  GP<DataPool> pool = find_document_stream(owner, 0);
+  if (!pool)
+    return;
+  if (type == DjVuDocument::BUNDLED)
+    watch_components(*pool, owner, doc.get_djvm_dir(),
+                     [](DjVmDir &dir, int i) { return dir.pos_to_file(i); });
+  else
+    watch_components(*pool, owner, doc.get_djvm_dir0(),
+                     [](DjVmDir0 &dir, int i) { return dir.get_file(i); });
+}
+
 bool
 ddjvu_document_s::want_pageinfo()
 {
-  if (!doc || !docinfoflag || pageinfoflag)
-    return pageinfoflag;
-  pageinfoflag = true;
-  const int type = doc->get_doc_type();
-  if (type != DjVuDocument::BUNDLED && type != DjVuDocument::OLD_BUNDLED)
-    return pageinfoflag;
-
-  GP<DataPool> pool;
-  {
-    GMonitorLock lock(&monitor);
-    if (streams.contains(0))
-      pool = streams[0];
-  }
-  if (pool)
+  if (state.active() && state.docinfoflag && !state.pageinfoflag)
     {
-      if (type == DjVuDocument::BUNDLED)
-        watch_components(*pool, this, doc->get_djvm_dir(),
-                         [](DjVmDir &dir, int i) { return dir.pos_to_file(i); });
-      else
-        watch_components(*pool, this, doc->get_djvm_dir0(),
-                         [](DjVmDir0 &dir, int i) { return dir.get_file(i); });
+      state.pageinfoflag = true;
+      watch_document_pages(this, state);
     }
-  return pageinfoflag;
+  return state.pageinfoflag;
 }
 
 
@@ -981,28 +1058,23 @@ ddjvu_document_create(ddjvu_context_t *ctx,
       d = new ddjvu_document_s;
       ref(d);
       GMonitorLock lock(&d->monitor);
-      d->streams[0] = DataPool::create();
-      d->streamid = -1;
-      d->fileflag = false;
-      d->docinfoflag = false;
-      d->pageinfoflag = false;
+      d->state.input.pools[0] = DataPool::create();
       d->myctx = ctx;
       d->mydoc = 0;
-      d->doc = DjVuDocument::create_noinit();
+      d->state.doc = DjVuDocument::create_noinit();
       if (url)
         {
           GURL gurl = GUTF8String(url);
           gurl.clear_djvu_cgi_arguments();
-          d->urlflag = true;
-          d->doc->start_init(gurl, d, xcache);
+          d->state.urlflag = true;
+          d->state.doc->start_init(gurl, d, xcache);
         }
       else
         {
           GUTF8String s;
           s.format("ddjvu:///doc%d/index.djvu", ++(ctx->uniqueid));;
           GURL gurl = s;
-          d->urlflag = false;
-          d->doc->start_init(gurl, d, xcache);
+          d->state.doc->start_init(gurl, d, xcache);
         }
     }
   G_CATCH(ex)
@@ -1034,15 +1106,11 @@ ddjvu_document_create_by_filename_imp(ddjvu_context_t *ctx,
       d = new ddjvu_document_s;
       ref(d);
       GMonitorLock lock(&d->monitor);
-      d->streamid = -1;
-      d->fileflag = true;
-      d->pageinfoflag = false;
-      d->urlflag = false;
-      d->docinfoflag = false;
+      d->state.fileflag = true;
       d->myctx = ctx;
       d->mydoc = 0;
-      d->doc = DjVuDocument::create_noinit();
-      d->doc->start_init(gurl, d, xcache);
+      d->state.doc = DjVuDocument::create_noinit();
+      d->state.doc->start_init(gurl, d, xcache);
     }
   G_CATCH(ex)
     {
@@ -1090,12 +1158,7 @@ ddjvu_stream_write(ddjvu_document_t *doc,
 {
   G_TRY
     {
-      GP<DataPool> pool;
-      { 
-        GMonitorLock lock(&doc->monitor); 
-        GPosition p = doc->streams.contains(streamid);
-        if (p) pool = doc->streams[p];
-      }
+      GP<DataPool> pool = find_document_stream(doc, streamid);
       if (! pool)
         G_THROW("Unknown stream ID");
       if (datalen > 0)
@@ -1115,12 +1178,7 @@ ddjvu_stream_close(ddjvu_document_t *doc,
 {
   G_TRY
     {
-      GP<DataPool> pool;
-      { 
-        GMonitorLock lock(&doc->monitor); 
-        GPosition p = doc->streams.contains(streamid);
-        if (p) pool = doc->streams[p];
-      }
+      GP<DataPool> pool = find_document_stream(doc, streamid);
       if (! pool)
         G_THROW("Unknown stream ID");
       if (stop)
@@ -1144,7 +1202,7 @@ ddjvu_document_get_type(ddjvu_document_t *document)
 {
   G_TRY
     {
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc)
         {
           switch (doc->get_doc_type())
@@ -1178,7 +1236,7 @@ ddjvu_document_get_pagenum(ddjvu_document_t *document)
 {
   G_TRY
     {
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc)
         return doc->get_pages_num();
     }
@@ -1196,7 +1254,7 @@ ddjvu_document_get_filenum(ddjvu_document_t *document)
 {
   G_TRY
     {
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (! (doc && doc->is_init_ok()))
         return 0;
       int doc_type = doc->get_doc_type();
@@ -1268,7 +1326,7 @@ ddjvu_document_get_fileinfo_imp(ddjvu_document_t *document, int fileno,
       memset(info, 0, infosz);
       if (infosz > sizeof(myinfo))
         return DDJVU_JOB_FAILED;
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (! doc)
         return DDJVU_JOB_NOTSTARTED;
       if (! doc->is_init_ok())
@@ -1334,7 +1392,7 @@ ddjvu_document_search_pageno(ddjvu_document_t *document, const char *name)
 {
   G_TRY
     {
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (! (doc && doc->is_init_ok()))
         return -1;
       GP<DjVmDir> dir = doc->get_djvm_dir();
@@ -1374,7 +1432,7 @@ ddjvu_document_check_pagedata(ddjvu_document_t *document, int pageno)
   G_TRY
     {
       document->want_pageinfo();
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc && doc->is_init_ok())
         {
           bool dontcreate = false;
@@ -1387,7 +1445,7 @@ ddjvu_document_check_pagedata(ddjvu_document_t *document, int pageno)
                 {
                   GUTF8String name = (const char*)url.fname();
                   GMonitorLock lock(&document->monitor);
-                  if (document->names.contains(name))
+                  if (document->state.input.names.contains(name))
                     dontcreate = false;
                 }
             }
@@ -1483,7 +1541,7 @@ ddjvu_document_get_pageinfo_imp(ddjvu_document_t *document, int pageno,
       memset(pageinfo, 0, infosz);
       if (infosz > sizeof(myinfo))
         return DDJVU_JOB_FAILED;
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc)
         {
           document->want_pageinfo();
@@ -1530,7 +1588,7 @@ ddjvu_document_get_pagedump(ddjvu_document_t *document, int pageno)
 {
   G_TRY
     {
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc)
         {
           document->want_pageinfo();
@@ -1553,7 +1611,7 @@ ddjvu_document_get_filedump(ddjvu_document_t *document, int fileno)
 {
   G_TRY
     {
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       document->want_pageinfo();
       if (doc)
         {
@@ -1593,7 +1651,7 @@ ddjvu_page_create(ddjvu_document_t *document, ddjvu_job_t *job,
   ddjvu_page_t *p = 0;
   G_TRY
     {
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (! doc) return 0;
       p = new ddjvu_page_s;
       ref(p);
@@ -1684,8 +1742,7 @@ ddjvu_page_s::status()
 bool
 ddjvu_page_s::inherits(const GUTF8String &classname) const
 {
-  return (classname == "ddjvu_page_s")
-    || ddjvu_job_s::inherits(classname);
+  return matches_job(*this, classname, "ddjvu_page_s");
 }
 
 bool 
@@ -2667,7 +2724,7 @@ read_thumbnail(ddjvu_thumbnail_p &thumb, DataPool &pool)
 static void
 post_thumbnail(ddjvu_document_t *document, int pagenum)
 {
-  if (!document->doc)
+  if (!document->state.doc)
     return;
   GP<ddjvu_message_p> p = new ddjvu_message_p;
   p->p.m_thumbnail.pagenum = pagenum;
@@ -2696,13 +2753,13 @@ ddjvu_thumbnail_status(ddjvu_document_t *document, int pagenum, int start)
   G_TRY
     {
       GP<ddjvu_thumbnail_p> thumb;
-      DjVuDocument* doc = document->doc;
+      DjVuDocument* doc = document->state.doc;
       if (doc)
         {
           GMonitorLock lock(&document->monitor);
-          GPosition p = document->thumbnails.contains(pagenum);
+          GPosition p = document->state.thumbnails.contains(pagenum);
           if (p)
-            thumb = document->thumbnails[p];
+            thumb = document->state.thumbnails[p];
         }
       if (!thumb && doc)
         {
@@ -2714,7 +2771,7 @@ ddjvu_thumbnail_status(ddjvu_document_t *document, int pagenum, int start)
               thumb->document = document;
               thumb->pagenum = pagenum;
               thumb->pool = pool;
-              document->thumbnails[pagenum] = thumb;
+              document->state.thumbnails[pagenum] = thumb;
             }
           if (thumb)
             pool->add_trigger(-1, ddjvu_thumbnail_p::callback, 
@@ -2749,7 +2806,7 @@ ddjvu_thumbnail_render(ddjvu_document_t *document, int pagenum,
       if (status == DDJVU_JOB_OK)
         {
           GMonitorLock lock(&document->monitor);
-          thumb = document->thumbnails[pagenum];
+          thumb = document->state.thumbnails[pagenum];
         }
       if (! (thumb && wptr && hptr))
         return FALSE;
@@ -2773,7 +2830,7 @@ ddjvu_thumbnail_render(ddjvu_document_t *document, int pagenum,
         return TRUE;
       /* Render and scale image */
       GP<GPixmap> pm = iw->get_pixmap();
-      double thumbgamma = document->doc->get_thumbnails_gamma();
+      double thumbgamma = document->state.doc->get_thumbnails_gamma();
       pm->color_correct(format->gamma/thumbgamma, format->white);
       GP<GPixmapScaler> scaler = GPixmapScaler::create(w, h, *wptr, *hptr);
       GP<GPixmap> scaledpm = GPixmap::create();
@@ -2905,8 +2962,7 @@ ddjvu_runnablejob_s::cbstart(void *arg)
 bool 
 ddjvu_runnablejob_s::inherits(const GUTF8String &classname) const
 {
-  return (classname == "ddjvu_runnablejob_s") 
-    || ddjvu_job_s::inherits(classname);
+  return matches_job(*this, classname, "ddjvu_runnablejob_s");
 }
 
 ddjvu_status_t 
@@ -2951,8 +3007,8 @@ ddjvu_printjob_s::inherits(const GUTF8String &classname) const
 static void
 print_document(ddjvu_printjob_s &job)
 {
-  job.mydoc->doc->wait_for_complete_init();
-  job.printer.print(*job.obs, job.mydoc->doc, job.pages);
+  job.mydoc->state.doc->wait_for_complete_init();
+  job.printer.print(*job.obs, job.mydoc->state.doc, job.pages);
 }
 
 ddjvu_status_t
@@ -3457,7 +3513,7 @@ struct SavePlan
 static void
 select_save_pages(ddjvu_savejob_s &job, SavePlan &plan)
 {
-  DjVuDocument *doc = job.mydoc->doc;
+  DjVuDocument *doc = job.mydoc->state.doc;
   doc->wait_for_complete_init();
   plan.doc = doc;
   const int npages = doc->get_pages_num();
@@ -3726,11 +3782,11 @@ static void
 miniexp_protect(ddjvu_document_t *document, miniexp_t expr)
 {
   GMonitorLock lock(&document->myctx->monitor);
-  for(miniexp_t p=document->protect; miniexp_consp(p); p=miniexp_cdr(p))
+  for(miniexp_t p=document->state.protect; miniexp_consp(p); p=miniexp_cdr(p))
     if (miniexp_car(p) == expr)
       return;
   if (miniexp_consp(expr) || miniexp_objectp(expr))
-    document->protect = miniexp_cons(expr, document->protect);
+    document->state.protect = miniexp_cons(expr, document->state.protect);
 }
 
 void
@@ -3738,7 +3794,7 @@ ddjvu_miniexp_release(ddjvu_document_t *document, miniexp_t expr)
 {
   GMonitorLock lock(&document->myctx->monitor);
   miniexp_t q = miniexp_nil;
-  miniexp_t p = document->protect;
+  miniexp_t p = document->state.protect;
   while (miniexp_consp(p))
     {
       if (miniexp_car(p) != expr)
@@ -3746,7 +3802,7 @@ ddjvu_miniexp_release(ddjvu_document_t *document, miniexp_t expr)
       else if (q)
         miniexp_rplacd(q, miniexp_cdr(p));
       else
-        document->protect = miniexp_cdr(p);
+        document->state.protect = miniexp_cdr(p);
       p = miniexp_cdr(p);
     }
 }
@@ -3783,7 +3839,7 @@ ddjvu_document_get_outline(ddjvu_document_t *document)
       ddjvu_status_t status = document->status();
       if (status != DDJVU_JOB_OK)
         return miniexp_status(status);
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc)
         {
           GP<DjVmNav> nav = doc->get_djvm_nav();
@@ -3882,10 +3938,10 @@ ddjvu_document_get_pagetext(ddjvu_document_t *document, int pageno,
       ddjvu_status_t status = document->status();
       if (status != DDJVU_JOB_OK)
         return miniexp_status(status);
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc)
         {
-          document->pageinfoflag = true;
+          document->state.pageinfoflag = true;
           GP<DjVuFile> file = doc->get_djvu_file(pageno);
           if (! file || ! file->is_data_present() )
             return miniexp_dummy;
@@ -4140,10 +4196,10 @@ ddjvu_document_get_pageanno(ddjvu_document_t *document, int pageno)
       ddjvu_status_t status = document->status();
       if (status != DDJVU_JOB_OK)
         return miniexp_status(status);
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc)
         {
-          document->pageinfoflag = true;
+          document->state.pageinfoflag = true;
           minivar_t result = get_file_anno( doc->get_djvu_file(pageno) );
           if (miniexp_consp(result))
             miniexp_protect(document, result);
@@ -4167,7 +4223,7 @@ ddjvu_document_get_anno(ddjvu_document_t *document, int compat)
       ddjvu_status_t status = document->status();
       if (status != DDJVU_JOB_OK)
         return miniexp_status(status);
-      DjVuDocument *doc = document->doc;
+      DjVuDocument *doc = document->state.doc;
       if (doc)
         {
 #if EXPERIMENTAL_DOCUMENT_ANNOTATIONS
@@ -4367,7 +4423,7 @@ ddjvu_get_DjVuImage(ddjvu_page_t *page)
 GP<DjVuDocument>
 ddjvu_get_DjVuDocument(ddjvu_document_t *document)
 {
-  return document->doc;
+  return document->state.doc;
 }
 
 DDJVUAPI miniexp_t

@@ -778,6 +778,39 @@ DjVuDocEditor::insert_file(const GP<DataPool> &file_pool,
   return false;
 }
 
+// During a group import the original and the renamed document must both
+// stay alive while insert_file resolves shared components through their ports.
+template<class Insert>
+static void
+import_pages(DjVuDocEditor &editor, const GURL &url,
+             DjVuPort::ErrorRecoveryAction recovery, bool verbose, Insert insert)
+{
+  GMap<GUTF8String,void *> reserved;
+  editor.map_ids(reserved);
+  DEBUG_MSG("Read DjVuDocument furl='" << url << "'\n");
+  GP<ByteStream> bytes = ByteStream::create();
+  GP<DjVuDocument> source = DjVuDocument::create_noinit();
+  source->set_verbose_eof(verbose);
+  source->set_recover_errors(recovery);
+  source->init(url);
+  source->wait_for_complete_init();
+  DjVuPort::get_portcaster()->add_route(source, &editor);
+  DEBUG_MSG("Saving DjVuDocument url='" << url << "' with unique names\n");
+  source->write(bytes, reserved);
+  bytes->seek(0L);
+  DEBUG_MSG("Loading unique names\n");
+  GP<DjVuDocument> renamed = DjVuDocument::create(bytes);
+  renamed->set_verbose_eof(verbose);
+  renamed->set_recover_errors(recovery);
+  renamed->wait_for_complete_init();
+  DjVuPort::get_portcaster()->add_route(renamed, &editor);
+  bytes = 0;
+  DEBUG_MSG("Inserting pages\n");
+  const int count = renamed->get_pages_num();
+  for (int page=0; page<count; ++page)
+    insert(renamed->page_to_url(page), renamed);
+}
+
 void
 DjVuDocEditor::insert_group(const GList<GURL> & file_urls, int page_num,
                              void (* _refresh_cb)(void *), void * _cl_data)
@@ -828,33 +861,10 @@ DjVuDocEditor::insert_group(const GList<GURL> & file_urls, int page_num,
         IFFByteStream::create(xdata_pool->get_stream())->get_chunk(chkid);
         if (name2id.contains(furl.fname())||(chkid=="FORM:DJVM"))
         {
-          GMap<GUTF8String,void *> map;
-          map_ids(map);
-          DEBUG_MSG("Read DjVuDocument furl='" << furl << "'\n");
-          GP<ByteStream> gbs(ByteStream::create());
-          GP<DjVuDocument> doca(DjVuDocument::create_noinit());
-          doca->set_verbose_eof(verbose_eof);
-          doca->set_recover_errors(recover_errors);
-          doca->init(furl /* ,this */ );
-          doca->wait_for_complete_init();
-          get_portcaster()->add_route(doca,this);
-          DEBUG_MSG("Saving DjVuDocument url='" << furl << "' with unique names\n");
-          doca->write(gbs,map);
-          gbs->seek(0L);
-          DEBUG_MSG("Loading unique names\n");
-          GP<DjVuDocument> doc(DjVuDocument::create(gbs));
-          doc->set_verbose_eof(verbose_eof);
-          doc->set_recover_errors(recover_errors);
-          doc->wait_for_complete_init();
-          get_portcaster()->add_route(doc,this);
-          gbs=0;
-          DEBUG_MSG("Inserting pages\n");
-          int pages_num=doc->get_pages_num();
-          for(int page_num=0;page_num<pages_num;page_num++)
-          {
-            const GURL url(doc->page_to_url(page_num));
-            insert_file(url, true, file_pos, name2id, doc);
-          }
+          import_pages(*this, furl, recover_errors, verbose_eof,
+                       [&](const GURL &url, DjVuDocument *source) {
+                         insert_file(url, true, file_pos, name2id, source);
+                       });
         }
         else
         {
@@ -1945,13 +1955,13 @@ write_indirect_index(IFFByteStream &iff, DjVmDir &directory, const GP<DjVmNav> &
 // one-page DJVM representation in memory for subsequent edits.
 static void
 write_standalone_page(DjVuDocument &document, const GP<DjVmDir> &directory,
-                      EditorFiles &files, DjVuPortcaster *ports, const GURL &target)
+                      EditorFiles &files, const GURL &target)
 {
   const GURL url=document.page_to_url(0);
   const GUTF8String id(directory->page_to_file(0)->get_load_name());
   GP<DataPool> pool=cached_output(files, id, true);
   if (!pool)
-    pool=ports->request_data(&document, url);
+    pool=DjVuPort::get_portcaster()->request_data(&document, url);
   if (pool)
     {
       DEBUG_MSG("Saving '" << url << "' to '" << target << "'\n");
@@ -2121,8 +2131,6 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
 
    GCriticalSectionLock lock(&files_lock);
 
-   DjVuPortcaster * pcaster=DjVuPort::get_portcaster();
-
       // First consider saving in SINGLE_FILE format (one file)
    if(needs_compression())
    {
@@ -2141,7 +2149,7 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
      {
        // Here 'bundled' has no effect: we will save it as one page.
        DEBUG_MSG("saving one file...\n");
-       write_standalone_page(*this, djvm_dir, files_map, pcaster, save_doc_url);
+       write_standalone_page(*this, djvm_dir, files_map, save_doc_url);
        store_bundle(*this, 0, doc_pool, init_data_pool, djvm_dir);
      } else if (save_doc_type==INDIRECT)
      {

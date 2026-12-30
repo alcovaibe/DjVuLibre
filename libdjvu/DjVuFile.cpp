@@ -2225,58 +2225,37 @@ DjVuFile::get_djvu_data(const bool included_too, const bool no_ndir)
   return DataPool::create(pbs);
 }
 
+// Component streams are independent. Concatenating to a nonempty stream
+// requires one NUL separator, but a missing component writes nothing.
+static void
+append_component(ByteStream &out, const GP<ByteStream> &component)
+{
+  if (!component)
+    return;
+  component->seek(0);
+  if (out.tell())
+    out.write((void *) "", 1);
+  out.copy(*component);
+}
+
 void
 DjVuFile::merge_anno(ByteStream &out)
 {
-  // Reuse get_merged_anno(), which is better than the previous
-  // implementation due to three things:
-  //  1. It works even before the file is completely decoded
-  //  2. It merges annotations taking into account where a child DjVuFile
-  //     is included.
-  //  3. It handles loops in DjVuFile's hierarchy
-  
-  const GP<ByteStream> str(get_merged_anno());
-  if (str)
-  {
-    str->seek(0);
-    if (out.tell())
-    {
-      out.write((void *) "", 1);
-    }
-    out.copy(*str);
-  }
+  // Resolve includes in order and handle cycles even before decode finishes.
+  append_component(out, get_merged_anno());
 }
 
 void
 DjVuFile::get_text(ByteStream &out)
 {
-  const GP<ByteStream> str(get_text());
-  if (str)
-  {
-    str->seek(0);
-    if (out.tell())
-    {
-      out.write((void *) "", 1);
-    }
-    out.copy(*str);
-  }
+  append_component(out, get_text());
 }
 
 void
 DjVuFile::get_meta(ByteStream &out)
 {
-  const GP<ByteStream> str(get_meta());
-  if (str)
-  {
-    str->seek(0);
-    if (out.tell())
-    {
-      out.write((void *) "", 1);
-    }
-    out.copy(*str);
-  }
+  append_component(out, get_meta());
 }
-
 
 
 //****************************************************************************

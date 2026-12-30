@@ -796,52 +796,68 @@ DjVmDir::confine_save_names(void)
   }
 }
 
+typedef GMap<GUTF8String,void *> SavedNames;
+typedef GMap<GUTF8String,GPList<DjVmDir::File> > NameConflicts;
+
+static void
+collect_conflicts(const GPList<DjVmDir::File> &files, bool bundled,
+                  SavedNames &used, NameConflicts &conflicts)
+{
+  for (GPosition pos=files; pos; ++pos)
+    {
+      const GUTF8String name = files[pos]->check_save_name(bundled).downcase();
+      if (used.contains(name))
+        conflicts[name].append(files[pos]);
+      else
+        used[name] = 0;
+    }
+}
+
+static GUTF8String
+numbered_name(const GUTF8String &name, int &count, const SavedNames &used)
+{
+  const int dot = name.rsearch('.', 0);
+  const GUTF8String stem = dot < 0 ? name : name.substr(0, dot);
+  const GUTF8String suffix = dot < 0 ? GUTF8String() : name.substr(dot, -1);
+  GUTF8String candidate;
+  do
+    candidate = stem + "-" + GUTF8String(count++) + suffix;
+  while (used.contains(candidate.downcase()));
+  return candidate;
+}
+
+// Keep the first spelling in each case-insensitive group. For subsequent
+// files try the load name before assigning a numbered suffix.
+static void
+resolve_names(const GPList<DjVmDir::File> &files, bool bundled,
+              void (DjVmDir::File::*rename)(const GUTF8String &))
+{
+  SavedNames used;
+  NameConflicts conflicts;
+  collect_conflicts(files, bundled, used, conflicts);
+  for (GPosition pos=conflicts; pos; ++pos)
+    {
+      int count = 1;
+      const GPList<DjVmDir::File> &group = conflicts[pos];
+      for (GPosition item=group; item; ++item)
+        {
+          DjVmDir::File &file = *group[item];
+          GUTF8String name = file.get_load_name();
+          if (!native_component_name(name) || conflicts.contains(name))
+            name = numbered_name(conflicts.key(pos), count, used);
+          (file.*rename)(name);
+          used[name] = 0;
+        }
+    }
+}
+
 GPList<DjVmDir::File>
 DjVmDir::resolve_duplicates(const bool save_as_bundled)
 {
-  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  // Make sure all the filenames are unique.
-  GPosition pos;
-  GMap<GUTF8String,void *> save_map;
-  GMap<GUTF8String,GPList<DjVmDir::File> > conflicts;
-  for(pos=files_list;pos;++pos)
-  {
-    const GUTF8String save_name=files_list[pos]->check_save_name(save_as_bundled).downcase();
-    if(save_map.contains(save_name))
-    {
-      conflicts[save_name].append(files_list[pos]);
-    }else
-    {
-      save_map[save_name]=0;
-    }
-  }
-  for(pos=conflicts;pos;++pos)
-  {
-    const GUTF8String &save_name=conflicts.key(pos);
-    const int dot=save_name.rsearch('.',0);
-    GPList<DjVmDir::File> &cfiles=conflicts[pos];
-    int count=1;
-    for(GPosition qpos=cfiles;qpos;++qpos)
-    {
-      GUTF8String new_name=cfiles[qpos]->get_load_name();
-      if((new_name != GUTF8String(GNativeString(new_name)))
-        ||conflicts.contains(new_name))
-      {
-        do
-        {
-          new_name=(dot<0)
-            ?(save_name+"-"+GUTF8String(count++))
-            :(save_name.substr(0,dot)+"-"+GUTF8String(count++)+
-              save_name.substr(dot,(unsigned int)(-1)));
-        } while(save_map.contains(new_name.downcase()));
-      }
-      cfiles[qpos]->set_save_name(new_name);
-      save_map[new_name]=0;
-    }
-  }
+  GCriticalSectionLock lock(&class_lock);
+  resolve_names(files_list, save_as_bundled, &File::set_save_name);
   return files_list;
 }
-
 
 #ifdef HAVE_NAMESPACES
 }
