@@ -51,7 +51,8 @@ extern "C" {
 # endif
 #endif
 
-#include <stddef.h>  
+#include <stddef.h>
+#include <stdio.h>
 
 /* -------------------------------------------------- */
 /* LISP EXPRESSIONS                                   */
@@ -68,7 +69,9 @@ extern "C" {
    information */
 
 
+#ifndef DDJVUAPI_H
 typedef struct miniexp_s* miniexp_t;
+#endif
 
 
 /* There are four basic types of lisp expressions,
@@ -605,10 +608,8 @@ MINILISPAPI void miniexp_io_init(miniexp_io_t *io);
    Override the file descriptor used for input or output.
    You must call <miniexp_io_init> before. */
 
-#if defined(stdin)
 MINILISPAPI void miniexp_io_set_output(miniexp_io_t *io, FILE *f);
 MINILISPAPI void miniexp_io_set_input(miniexp_io_t *io, FILE *f);
-#endif
 
 /* miniexp_read_r --
    Reads an expression by repeatedly
@@ -655,10 +656,8 @@ extern MINILISPAPI miniexp_t (*minilisp_diezechar_parser[128])(void);
 extern MINILISPAPI miniexp_macrochar_t miniexp_macrochar[128];
 extern MINILISPAPI minivar_t miniexp_macroqueue;
 extern MINILISPAPI int minilisp_print_7bits;
-#if defined(stdin)
 MINILISPAPI void minilisp_set_output(FILE *f);
 MINILISPAPI void minilisp_set_input(FILE *f);
-#endif
 
 /* -------------------------------------------------- */
 /* STUFF FOR C++ ONLY                                 */

@@ -21,55 +21,13 @@ cd "$workdir"
 count=0
 ok(){ count=$((count+1)); printf 'OK %02d   %s\n' "$count" "$*"; }
 printf "DjVuLibre %s, %s profile\n" "$(pkg-config --modversion ddjvuapi)" "$profile"
-cat > read.c <<'C'
-#include <libdjvu/ddjvuapi.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-static void pump(ddjvu_context_t *ctx) {
-  ddjvu_message_t *msg;
-  ddjvu_message_wait(ctx);
-  while ((msg=ddjvu_message_peek(ctx))) {
-    if(msg->m_any.tag==DDJVU_ERROR) {fprintf(stderr,"%s\n",msg->m_error.message);exit(1);}
-    ddjvu_message_pop(ctx);
-  }
-}
-int main(int argc, char **argv){
-  if (argc != 3) return 2;
-  ddjvu_context_t *ctx=ddjvu_context_create("smoke");
-  if (!ctx) return 3;
-  ddjvu_document_t *doc=ddjvu_document_create_by_filename_utf8(ctx,argv[1],0);
-  if (!doc) return 4;
-  while (!ddjvu_document_decoding_done(doc)) pump(ctx);
-  if (ddjvu_document_decoding_error(doc)) return 5;
-  int n=ddjvu_document_get_pagenum(doc);
-  if(n != atoi(argv[2])) return 6;
-  ddjvu_format_t *fmt=ddjvu_format_create(DDJVU_FORMAT_GREY8,0,NULL);
-  if(!fmt) return 7;
-  for (int i=0; i<n; i++){
-    ddjvu_page_t *page=ddjvu_page_create_by_pageno(doc,i);
-    if(!page) return 8;
-    while (!ddjvu_page_decoding_done(page)) pump(ctx);
-    if (ddjvu_page_decoding_error(page)) return 9;
-    if (ddjvu_page_get_width(page)<1 || ddjvu_page_get_height(page)<1) return 10;
-    ddjvu_rect_t rect={0,0,96,128};
-    char buf[128*96];
-    if(!ddjvu_page_render(page,DDJVU_RENDER_COLOR,&rect,&rect,fmt,96,buf)) return 11;
-    ddjvu_page_release(page);
-  }
-  ddjvu_format_release(fmt);
-  ddjvu_document_release(doc);
-  ddjvu_context_release(ctx);
-  return 0;
-}
-C
-cc -std=c11 -Wall -Wextra $(pkg-config --cflags ddjvuapi) -c read.c
+cc -std=c11 -Wall -Wextra $(pkg-config --cflags ddjvuapi) -c "$source_dir/tests/master2/read.c" -o read.o
 if [[ $profile == small ]]; then
   c++ read.o $(pkg-config --static --libs ddjvuapi) -o read
 else
   cc read.o $(pkg-config --libs ddjvuapi) -o read
 fi
-ok 'C11 public API headers and link'
+ok 'C11 public headers, API 24 and link'
 for i in 'djvu2spec 39' 'djvu3spec 71' 'djvulibre-book-en 57' 'djvulibre-book-ru 48' 'lizard2002 2' 'lizard2007 2'; do
   file="$source_dir/doc/${i% *}.djvu"
   n=${i#* }

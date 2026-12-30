@@ -95,6 +95,7 @@ update-mime:
 # extra
 
 EXTRA_DIST = \
+djvulibre-mime.xml \
 djvu.svg \
 prebuilt-hi128-djvu.png \
 prebuilt-hi16-djvu.png \

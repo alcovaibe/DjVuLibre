@@ -1,0 +1,20 @@
+#!/bin/sh
+# Native make check, before installation. Use the build's libtool wrappers.
+set -eu
+tools=$1/tools
+src=$2
+ext=$3
+work=$(mktemp -d "${TMPDIR:-/tmp}/djvulibre-check.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+pages=$("$tools/djvused$ext" -e n "$src/doc/lizard2002.djvu")
+if test "$pages" != 2; then
+    echo "Expected 2 pages in lizard2002.djvu, got $pages" >&2
+    exit 1
+fi
+printf 'DjVuLibre round trip\n' > "$work/text"
+"$tools/bzz$ext" -e "$work/text" "$work/text.bzz"
+"$tools/bzz$ext" -d "$work/text.bzz" "$work/restored"
+cmp "$work/text" "$work/restored"
+echo "PASS: djvused page count and bzz round trip"

@@ -156,9 +156,6 @@
     <ClCompile Include="..\..\..\libdjvu\IW44Image.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="..\..\..\libdjvu\JB2EncodeCodec.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="..\..\..\libdjvu\JB2Image.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

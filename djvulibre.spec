@@ -1,22 +1,13 @@
-%define release 1
-%define version 3.5.30
-
-Summary: DjVu viewers, encoders and utilities.
+Summary: DjVu library, encoders and utilities
 Name: djvulibre
-Version: %{version}
-Release: %{release}
+Version: 3.5.30
+Release: 1.master2%{?dist}
 License: GPL
 Group: Applications/Publishing
-Source: djvulibre-%{version}.tar.gz
-BuildRoot: %{_tmppath}/%{name}-root
-URL: http://djvu.sourceforge.net
+Source: %{name}-%{version}.tar.gz
+URL: https://djvu.sourceforge.net/
 
-# BuildRequires: qt-devel
-# BuildRequires: qt-designer
-# BuildRequires: libjpeg-devel
-# BuildRequires: libtiff-devel
-# BuildRequires: glibc-devel
-# BuildRequires: gcc-c++
+BuildRequires: gcc-c++, make, libjpeg-devel, libtiff-devel
 
 %description 
 
@@ -46,22 +37,15 @@ DjVulibre-3.5 contains:
 %setup -q
 
 %build
-%configure
-make depend
-make
+%configure --disable-static
+make %{?_smp_mflags}
 
 %install
-rm -rf %{buildroot}
 make DESTDIR=%{buildroot} install
+rm -f %{buildroot}%{_libdir}/libdjvulibre.la
 
-# Quick fix to stop ldconfig from complaining
-find %{buildroot}%{_libdir} -name "*.so*" -exec chmod 755 {} \;
-
-# Quick cleanup of the docs
-rm -rf doc/CVS 2>/dev/null || :
-
-%clean
-rm -rf %{buildroot}
+%check
+make check
 
 %post 
 # LIBS: Run ldconfig
@@ -76,12 +60,15 @@ exit 0
 
 %files
 %defattr(-, root, root)
-%doc README COPYRIGHT COPYING NEWS doc
-%{_bindir}
-%{_libdir}
+%license COPYING COPYRIGHT
+%doc README NEWS doc
+%{_bindir}/*
+%{_libdir}/libdjvulibre.so*
+%{_libdir}/pkgconfig/ddjvuapi.pc
 %{_includedir}/libdjvu
-%{_datadir}
-%{_mandir}
+%{_datadir}/djvu
+%{_datadir}/icons/hicolor/*/mimetypes/image-vnd.djvu.*
+%{_mandir}/man1/*.1*
 
 %changelog
 * Sun Feb 08 2015 Leon Bottou <leon@bottou.org> 3.5.27-1

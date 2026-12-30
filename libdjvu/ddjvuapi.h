@@ -149,7 +149,7 @@ extern "C" {
      14    Initial version.
 */
 
-#define DDJVUAPI_VERSION 23
+#define DDJVUAPI_VERSION 24
 
 typedef struct ddjvu_context_s    ddjvu_context_t;
 typedef union  ddjvu_message_s    ddjvu_message_t;
@@ -310,8 +310,8 @@ ddjvu_message_pop(ddjvu_context_t *context);
 
 /* ddjvu_message_set_callback ---
    Defines a callback function invoked whenever
-   a new message is posted to the ddjvuapi message queue,
-   and returns a pointer to the previous callback function.
+   a new message is posted to the ddjvuapi message queue.
+   This function does not return the previous callback.
    This callback function can be called at any time
    while other code is executing. Do not call ddjvuapi
    functions from this callback. It should simply signal
