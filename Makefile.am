@@ -45,6 +45,8 @@ EXTRA_DIST += tests/master2/xml-performance.py tests/master2/xml-decode.cpp docs
 
 EXTRA_DIST += docs/master2/searchable-pdf.md tests/master2/pdf-native.py
 
+EXTRA_DIST += docs/master2/windows-arm64.md tests/master2/windows-arm64.py
+
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)
