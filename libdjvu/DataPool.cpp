@@ -1030,10 +1030,10 @@ DataPool::add_data(const void * buffer, int offset, int size)
 	 for(int i=data->size();i<offset;i++)
 	    data->write(&ch, 1);
       } else
-      {
-	 data->seek(offset, SEEK_SET);
-	 data->writall(buffer, size);
-      }
+         data->seek(offset, SEEK_SET);
+
+      // Store the block after any padding, before notifying readers.
+      data->writall(buffer, size);
    }
 
    added_data(offset, size);

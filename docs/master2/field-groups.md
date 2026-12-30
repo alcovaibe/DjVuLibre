@@ -121,3 +121,54 @@ creation date and converter diagnostics matched ec464d8.
 ```sh
 python3 tests/master2/switch-tiff.py "$BUILD" --baseline "$BASE"
 ```
+
+## Separate fix for out-of-order DataPool writes
+
+On ec464d8, writing `ab`, placing `ef` at offset 4 and appending `cd`
+left just `abcd`. The gap-padding path registered the tail without
+writing its bytes. The regression test also failed before filling the
+gap when reading offset 4 directly.
+
+Both paths now write the payload under the data lock before registering
+its range. The zero padding stays unavailable to readers and callbacks
+until real data arrives. The positioned write leaves the sequential
+cursor unchanged. The test checks the tail immediately, checks both
+callbacks fire once at the expected times and verifies `abcdef` and a
+length of six at EOF.
+
+## Integration results on Linux x86-64
+
+CodeQL CLI 2.27.7 and `codeql/cpp-queries` 1.10.2 analyzed fresh
+full builds with the same [five quality queries](../../tests/master2/quality.qls).
+The count went from 84 to 77. All seven `cpp/class-many-fields`
+recommendations disappeared. There were no long switch, complex
+condition or cyclomatic complexity results. The suite and its thresholds
+are unchanged. This run covers maintainability only.
+
+The same 77 declarations still have high dependency counts. Introducing
+the internal groups changed the number of types counted as dependencies
+in six existing reports. No new type crossed that threshold.
+
+| Type | ec464d8 | After |
+| --- | ---: | ---: |
+| FCPools | 18 | 19 |
+| DataPool | 42 | 44 |
+| DjVuDocEditor | 86 | 88 |
+| DjVuDocument | 94 | 95 |
+| DjVuFile | 68 | 73 |
+| JB2Codec | 30 | 35 |
+
+Both full and small builds passed `make check`, their 20 and 16 smoke
+groups respectively and the layout probes. The installed headers and
+all 2,857 defined dynamic symbol names and types matched. The SONAME
+remains `libdjvulibre.so.21`. The static archive kept every existing
+symbol and gained two weak destructor entries for the internal JB2
+`NumberCells` group. A client compiled with the previous headers also
+ran against the new static archive.
+
+A C++ client built with each header set read the six bundled documents
+with each shared library. All four combinations produced matching
+dimensions, file sizes and chunk counts across 219 pages. Rendered PGM
+and text hashes also matched the baseline. All 38 header probes passed.
+The Windows check covered project metadata only. No native Windows
+binary test was performed.

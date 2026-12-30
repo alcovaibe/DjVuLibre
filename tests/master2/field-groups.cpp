@@ -185,6 +185,27 @@ static void page_files(const char *path)
   puts("PASS page file state and public dimensions");
 }
 
+static void sparse_write()
+{
+  char bytes[8];
+  int tail = 0, whole = 0;
+  GP<DataPool> pool = DataPool::create();
+  pool->add_trigger(4, 2, count_trigger, &tail);
+  pool->add_trigger(0, 6, count_trigger, &whole);
+  pool->add_data("ab", 2);
+  pool->add_data("ef", 4, 2);
+  check(tail == 1 && whole == 0 && pool->has_data(4, 2) && !pool->has_data(2, 2),
+        "Padding must not count as data");
+  check(pool->get_data(bytes, 4, 2) == 2 && !memcmp(bytes, "ef", 2),
+        "Positioned write lost the bytes beyond the gap");
+  pool->add_data("cd", 2);
+  pool->set_eof();
+  check(whole == 1 && tail == 1 && pool->get_length() == 6 &&
+        pool->get_data(bytes, 0, 6) == 6 && !memcmp(bytes, "abcdef", 6),
+        "Sequential fill must preserve the tail");
+  puts("PASS positioned write beyond the end, gap and trigger ordering");
+}
+
 int main(int argc, char **argv)
 {
   G_TRY
@@ -199,6 +220,7 @@ int main(int argc, char **argv)
           document(argv[1]);
           page_files(argv[1]);
         }
+      sparse_write();
     }
   G_CATCH(ex)
     {
