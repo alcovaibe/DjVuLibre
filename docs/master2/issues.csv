@@ -1,5 +1,5 @@
 github,sourceforge,status_at_source,source_updated_utc,area,master2_state,priority,verified_at_commit
-2,feature-requests/4,open,2012-11-08,codec,observed,P3,
+2,feature-requests/4,open,2012-11-08,codec,tested,P3,
 3,feature-requests/8,open,2012-11-08,codec,verified,P1,1dbf84948c8edeec8e936dec6dc1fd003603b8c0
 4,bugs/38,open,2012-11-08,xml,verified,P1,1dbf84948c8edeec8e936dec6dc1fd003603b8c0
 5,bugs/71,open,2021-06-03,xml,tested,P2,

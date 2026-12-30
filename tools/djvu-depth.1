@@ -1,0 +1,60 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.TH DJVU-DEPTH 1 "December 2026" "DjVuLibre master2" "DjVuLibre Tools"
+.SH NAME
+djvu-depth.py \- preserve high-depth PGM or PPM samples with a DjVu preview
+.SH SYNOPSIS
+.B djvu-depth.py encode
+.I source.pnm page.djvu
+.RB [ \-\-window
+.IR low " " high ]
+.PP
+.B djvu-depth.py extract
+.I page.djvu output.pnm
+.RB [ \-\-window
+.IR low " " high ]
+.SH DESCRIPTION
+.B encode
+reads a single binary PGM (P5) or PPM (P6) image with a maximum
+between 256 and 65535. It calls
+.BR c44 (1)
+to encode an eight-bit preview. It also appends a private HD16 chunk
+with reversible integer Haar coefficients for the full input samples.
+Existing viewers display the lossy preview. The HD16 extension is
+experimental and does not change standard IW44 precision.
+.PP
+.B extract
+verifies the checksum and recovers the samples, dimensions, channel count
+and maximum from the original single-page file. It writes a new PNM header.
+It cannot recover high-depth data from a regular DjVu image.
+.SH OPTIONS
+.TP
+.BI "\-\-window " "low high"
+Use a linear display window with integer endpoints satisfying
+0 <= low < high <= input maximum. Values at or below low map to zero.
+Values at or above high map to 255. Apply the same window to each channel.
+For encoding this affects only the preview, which defaults to the full range.
+For extraction this requests eight-bit output instead of the original samples.
+.SH EXAMPLES
+.nf
+djvu-depth.py encode scan.pgm scan.djvu \-\-window 128 2048
+djvu-depth.py extract scan.djvu full.pgm
+djvu-depth.py extract scan.djvu detail.pgm \-\-window 1800 1900
+.fi
+.SH LIMITS
+The tool requires Python 3 and a destination filesystem supporting hard links.
+It refuses to overwrite an existing path. Allow temporary space in the
+destination directory. Input has at most 33554432 component samples,
+65535 pixels per dimension, a header of at most 65536 bytes, and exactly
+one whitespace byte after the maximum. Samples use two bytes, most significant
+byte first.
+.PP
+Keep the source. Editing, converting or repackaging the page may discard
+HD16 or invalidate its checksum. Display windowing keeps all original
+values in the DjVu file. This tool is not validated for diagnostic use.
+.SH EXIT STATUS
+Zero on success. A nonzero status indicates an argument, input, codec or
+file error.
+.SH SEE ALSO
+.BR c44 (1),
+.BR ddjvu (1),
+.BR djvudump (1)
