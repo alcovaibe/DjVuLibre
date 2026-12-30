@@ -533,6 +533,21 @@ public:
 
 
 
+// Small partitions only need insertion sort. Keep the same <= comparison
+// as the partition step so elements need no additional operators.
+template <class TYPE> static inline void
+garray_insertion_sort(TYPE *data, int lo, int hi)
+{
+  for (int i=lo+1; i<=hi; ++i)
+    {
+      int j = i;
+      TYPE tmp = data[i];
+      while (--j >= lo && !(data[j] <= tmp))
+        data[j+1] = data[j];
+      data[j+1] = tmp;
+    }
+}
+
 /* That one must be implemented as a regular template function. */
 template <class TYPE> void
 GArrayTemplate<TYPE>::sort(int lo, int hi)
@@ -544,17 +559,9 @@ GArrayTemplate<TYPE>::sort(int lo, int hi)
         return;
       if (hi > hibound || lo<lobound)
         G_THROW( ERR_MSG("GContainer.illegal_subscript") );
-      // Test for insertion sort
       if (hi <= lo + 50)
         {
-          for (int i=lo+1; i<=hi; i++)
-            {
-              int j = i;
-              TYPE tmp = data[i];
-              while ((--j>=lo) && !(data[j]<=tmp))
-                data[j+1] = data[j];
-              data[j+1] = tmp;
-            }
+          garray_insertion_sort(data, lo, hi);
           return;
         }
       // -- determine median-of-three pivot

@@ -1074,266 +1074,71 @@ upsample_2x2_to_3x3 (const GPixel *s, int sadd, GPixel *d, int dadd)
 }
 
 
-static inline void
-copy_to_partial(int w, int h,
-                const GPixel *s, int sadd,
-                GPixel *d, int dadd, int xmin, int xmax, int ymin, int ymax)
+static GRect
+checked_pixel_region(int width, int height, const GRect *requested, const char *error)
 {
-  int y = 0;
-  while (y<ymin  && y<h)
-    {
-      y += 1;
-      s += sadd;
-      d += dadd;
-    }
-  while (y<ymax && y<h)
-    {
-      int x = (xmin>0 ? xmin : 0);
-      while (x<w && x<xmax)
-        {
-          d[x] = s[x];
-          x++;
-        }
-      y += 1;
-      s += sadd;
-      d += dadd;
-    }
+  if (!requested)
+    return GRect(0, 0, width, height);
+  if (requested->xmin < 0 || requested->ymin < 0 ||
+      requested->xmax > width || requested->ymax > height)
+    G_THROW(error);
+  return *requested;
 }
 
-
-static inline void
-copy_line(const GPixel *s, int smin, int smax,
-          GPixel *d, int dmin, int dmax)
+// Both filters emit 3x3 tiles. Extend a partial input tile by repeating
+// the last valid source pixel on each axis, then crop only the output.
+template<int Size>
+static void
+scale_tiles(const GPixmap &src, GPixmap &dst, const GRect *requested,
+            const char *error, void (*filter)(const GPixel *, int, GPixel *, int))
 {
-  int x = dmin;
-  while (x < smin) 
-  { 
-    d[x] = s[smin]; 
-    x++; 
-  }
-  while (x < dmax && x < smax)  
-  { 
-    d[x] = s[x]; 
-    x++; 
-  }
-  while (x < dmax)              
-  {
-    d[x] = s[smax-1]; 
-    x++; 
-  }
+  const int width = src.columns();
+  const int height = src.rows();
+  const GRect rect = checked_pixel_region((width*3 + Size-1) / Size,
+                                          (height*3 + Size-1) / Size, requested, error);
+  dst.init(rect.height(), rect.width(), 0);
+  // Start at the tile containing the lower left corner of the requested region.
+  const int x0 = (rect.xmin / 3) * 3;
+  const int y0 = (rect.ymin / 3) * 3;
+  for (int y = y0; y < rect.ymax; y += 3)
+    for (int x = x0; x < rect.xmax; x += 3)
+      {
+        const int sx = (x / 3) * Size;
+        const int sy = (y / 3) * Size;
+        const GPixel *pixels = src[sy] + sx;
+        int stride = src.rowsize();
+        GPixel edge[Size * Size];
+        if (sx+Size > width || sy+Size > height)
+          {
+            for (int j = 0; j < Size; ++j)
+              for (int i = 0; i < Size; ++i)
+                edge[j*Size+i] = src[mini(sy+j, height-1)][mini(sx+i, width-1)];
+            pixels = edge;
+            stride = Size;
+          }
+        if (x >= rect.xmin && y >= rect.ymin && x+3 <= rect.xmax && y+3 <= rect.ymax)
+          filter(pixels, stride, dst[y-rect.ymin]+(x-rect.xmin), dst.rowsize());
+        else
+          {
+            GPixel tile[9];
+            filter(pixels, stride, tile, 3);
+            for (int j = maxi(y, rect.ymin); j < mini(y+3, rect.ymax); ++j)
+              for (int i = maxi(x, rect.xmin); i < mini(x+3, rect.xmax); ++i)
+                dst[j-rect.ymin][i-rect.xmin] = tile[(j-y)*3+i-x];
+          }
+      }
 }
 
-
-static inline void
-copy_from_partial(int w, int h,
-                  const GPixel *s, int sadd, int xmin, int xmax, int ymin, int ymax,
-                  GPixel *d, int dadd)
-{
-  int y = 0;
-  s += (ymin>0 ? sadd * ymin : 0);
-  while (y<ymin  && y<h)
-    {
-      copy_line(s, xmin, xmax, d, 0, w);
-      y += 1;
-      d += dadd;
-    }
-  while (y<ymax && y<h)
-    {
-      copy_line(s, xmin, xmax, d, 0, w);
-      y += 1;
-      s += sadd;
-      d += dadd;
-    }
-  s -= sadd;
-  while (y < h)
-    {
-      copy_line(s, xmin, xmax, d, 0, w);
-      y += 1;
-      d += dadd;
-    }
-}
-
-
-
-
-
-void  
+void
 GPixmap::downsample43(const GPixmap *src, const GRect *pdr)
 {
-  // check arguments
-  int srcwidth = src->columns();
-  int srcheight = src->rows();
-  int destwidth = (srcwidth * 3 + 3 ) / 4;
-  int destheight = (srcheight * 3 + 3) / 4;
-  GRect rect(0, 0, destwidth, destheight);
-  if (pdr != 0)
-  {
-    if (pdr->xmin < rect.xmin || 
-        pdr->ymin < rect.ymin || 
-        pdr->xmax > rect.xmax || 
-        pdr->ymax > rect.ymax  )
-      G_THROW( ERR_MSG("GPixmap.overflow3") );
-    rect = *pdr;
-    destwidth = rect.width();
-    destheight = rect.height();
-  }
-  // initialize pixmap
-  init(destheight, destwidth, 0);
-
-  // compute bounds
-  int dxz, dy;   // location of bottomleft block in destination image
-  int sxz, sy;   // location of bottomleft block in source image
-  euclidian_ratio(rect.ymin, 3, sy, dy);
-  euclidian_ratio(rect.xmin, 3, sxz, dxz);
-  sxz = 4 * sxz;   
-  sy  = 4 * sy;
-  dxz = - dxz;
-  dy  = - dy;
-
-  // prepare variables
-  int sadd = src->rowsize();
-  int dadd = this->rowsize();
-  const GPixel *sptr = (*src)[0]  + sy * sadd;
-  GPixel *dptr = (*this)[0] + dy * dadd;
-  int s4add = 4 * sadd;
-  int d3add = 3 * dadd;
-
-  // iterate over row blocks
-  while (dy < destheight)
-  {
-    int sx = sxz;
-    int dx = dxz;
-    // iterate over column blocks
-    while (dx < destwidth)
-    {
-      GPixel xin[16], xout[9];
-
-      if (dx>=0 && dy>=0 && dx+3<=destwidth && dy+3<=destheight)
-        {
-          if (sx+4<=srcwidth && sy+4<=srcheight)
-            {
-              downsample_4x4_to_3x3(sptr+sx, sadd, dptr+dx, dadd);
-            }
-          else
-            {
-              copy_from_partial(4,4, sptr+sx,sadd,-sx,srcwidth-sx,-sy,srcheight-sy, xin,4);
-              downsample_4x4_to_3x3(xin, 4, dptr+dx, dadd);
-            }
-        }
-      else
-        {
-          if (sx+4<=srcwidth && sy+4<=srcheight)
-            {
-              downsample_4x4_to_3x3(sptr+sx, sadd, xout, 3);  
-              copy_to_partial(3,3, xout, 3, dptr+dx, dadd,-dx,destwidth-dx,-dy,destheight-dy);
-            }
-          else
-            {
-              copy_from_partial(4,4, sptr+sx,sadd,-sx,srcwidth-sx,-sy,srcheight-sy, xin,4);
-              downsample_4x4_to_3x3(xin, 4, xout, 3);  
-              copy_to_partial(3,3, xout,3, dptr+dx,dadd,-dx,destwidth-dx,-dy,destheight-dy);
-            }
-        }
-      // next column
-      dx += 3;
-      sx += 4;
-    }
-    // next row
-    dy += 3;
-    dptr += d3add;
-    sy += 4;
-    sptr += s4add;
-  }
+  scale_tiles<4>(*src, *this, pdr, ERR_MSG("GPixmap.overflow3"), downsample_4x4_to_3x3);
 }
 
-
-void  
+void
 GPixmap::upsample23(const GPixmap *src, const GRect *pdr)
 {
-  // check arguments
-  int srcwidth = src->columns();
-  int srcheight = src->rows();
-  int destwidth = (srcwidth * 3 + 1 ) / 2;
-  int destheight = (srcheight * 3 + 1) / 2;
-  GRect rect(0, 0, destwidth, destheight);
-  if (pdr != 0)
-  {
-    if (pdr->xmin < rect.xmin || 
-        pdr->ymin < rect.ymin || 
-        pdr->xmax > rect.xmax || 
-        pdr->ymax > rect.ymax  )
-      G_THROW( ERR_MSG("GPixmap.overflow4") );
-    rect = *pdr;
-    destwidth = rect.width();
-    destheight = rect.height();
-  }
-  // initialize pixmap
-  init(destheight, destwidth, 0);
-
-  // compute bounds
-  int dxz, dy;   // location of bottomleft block in destination image
-  int sxz, sy;   // location of bottomleft block in source image
-  euclidian_ratio(rect.ymin, 3, sy, dy);
-  euclidian_ratio(rect.xmin, 3, sxz, dxz);
-  sxz = 2 * sxz;   
-  sy  = 2 * sy;
-  dxz = - dxz;
-  dy  = - dy;
-
-  // prepare variables
-  int sadd = src->rowsize();
-  int dadd = this->rowsize();
-  const GPixel *sptr = (*src)[0]  + sy * sadd;
-  GPixel *dptr = (*this)[0] + dy * dadd;
-  int s2add = 2 * sadd;
-  int d3add = 3 * dadd;
-
-  // iterate over row blocks
-  while (dy < destheight)
-  {
-    int sx = sxz;
-    int dx = dxz;
-    // iterate over column blocks
-    while (dx < destwidth)
-    {
-      GPixel xin[4], xout[9];
-
-      if (dx>=0 && dy>=0 && dx+3<=destwidth && dy+3<=destheight)
-      {
-        if (sx+2<=srcwidth && sy+2<=srcheight)
-        {
-          upsample_2x2_to_3x3( sptr+sx, sadd, dptr+dx, dadd);
-        }
-        else
-        {
-          copy_from_partial(2, 2, sptr+sx, sadd, -sx, srcwidth-sx, -sy, srcheight-sy, xin, 2);
-          upsample_2x2_to_3x3(xin, 2, dptr+dx, dadd);
-        }
-      }
-      else
-      {
-        if (sx+2<=srcwidth && sy+2<=srcheight)
-        {
-          upsample_2x2_to_3x3( sptr+sx, sadd, xout, 3);  
-          copy_to_partial(3,3, xout, 3, dptr+dx, dadd, -dx, destwidth-dx, -dy, destheight-dy);
-        }
-        else
-        {
-          copy_from_partial(2, 2, sptr+sx, sadd, -sx, srcwidth-sx, -sy, srcheight-sy, xin, 2);
-          upsample_2x2_to_3x3(xin, 2, xout, 3);  
-          copy_to_partial(3,3, xout, 3, dptr+dx, dadd, -dx, destwidth-dx, -dy, destheight-dy);
-        }
-      }
-      // next column
-      dx += 3;
-      sx += 2;
-    }
-    // next row
-    dy += 3;
-    dptr += d3add;
-    sy += 2;
-    sptr += s2add;
-  }
+  scale_tiles<2>(*src, *this, pdr, ERR_MSG("GPixmap.overflow4"), upsample_2x2_to_3x3);
 }
 
 
@@ -1582,29 +1387,10 @@ GPixmap::stencil(const GBitmap *bm,
                 const GPixmap *pm, int pms, const GRect *pmr, 
                  double corr, GPixel white)
 {
-  // Check arguments
-  GRect rect(0, 0, pm->columns()*pms, pm->rows()*pms);
-  if (pmr != 0)
-    {
-      if (pmr->xmin < rect.xmin || 
-          pmr->ymin < rect.ymin || 
-          pmr->xmax > rect.xmax || 
-          pmr->ymax > rect.ymax  )
-        G_THROW( ERR_MSG("GPixmap.overflow5") );
-      rect = *pmr;
-    }
-  // Compute number of rows
-  int xrows = nrows;
-  if ((int)bm->rows() < xrows)
-    xrows = bm->rows();
-  if (rect.height() < xrows)
-    xrows = rect.height();
-  // Compute number of columns
-  int xcolumns = ncolumns;
-  if ((int)bm->columns() < xcolumns)
-    xcolumns = bm->columns();
-  if (rect.width() < xcolumns)
-    xcolumns = rect.width();
+  const GRect rect = checked_pixel_region(pm->columns()*pms, pm->rows()*pms,
+                                          pmr, ERR_MSG("GPixmap.overflow5"));
+  const int xrows = mini(nrows, mini(bm->rows(), rect.height()));
+  const int xcolumns = mini(ncolumns, mini(bm->columns(), rect.width()));
   // Precompute multiplier map
   unsigned int multiplier[256];
   unsigned int maxgray = bm->get_grays() - 1;

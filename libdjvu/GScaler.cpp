@@ -395,6 +395,18 @@ GBitmapScaler::get_line(int fy,
 }
 
 
+// A cropped input must match its declared extent and cover every sample
+// required for interpolation, including the filter border.
+static void
+check_scaler_input(const GRect &provided, const GRect &required, int width, int height)
+{
+  if (provided.width() != width || provided.height() != height)
+    G_THROW( ERR_MSG("GScaler.no_match") );
+  if (provided.xmin > required.xmin || provided.ymin > required.ymin ||
+      provided.xmax < required.xmax || provided.ymax < required.ymax)
+    G_THROW( ERR_MSG("GScaler.too_small") );
+}
+
 void 
 GBitmapScaler::scale( const GRect &provided_input, const GBitmap &input,
                       const GRect &desired_output, GBitmap &output )
@@ -403,15 +415,7 @@ GBitmapScaler::scale( const GRect &provided_input, const GBitmap &input,
   GRect required_input; 
   GRect required_red;
   make_rectangles(desired_output, required_red, required_input);
-  // Parameter validation
-  if (provided_input.width() != (int)input.columns() ||
-      provided_input.height() != (int)input.rows() )
-    G_THROW( ERR_MSG("GScaler.no_match") );
-  if (provided_input.xmin > required_input.xmin ||
-      provided_input.ymin > required_input.ymin ||
-      provided_input.xmax < required_input.xmax ||
-      provided_input.ymax < required_input.ymax  )
-    G_THROW( ERR_MSG("GScaler.too_small") );
+  check_scaler_input(provided_input, required_input, input.columns(), input.rows());
   // Adjust output pixmap
   if (desired_output.width() != (int)output.columns() ||
       desired_output.height() != (int)output.rows() )
@@ -598,15 +602,7 @@ GPixmapScaler::scale( const GRect &provided_input, const GPixmap &input,
   GRect required_input; 
   GRect required_red;
   make_rectangles(desired_output, required_red, required_input);
-  // Parameter validation
-  if (provided_input.width() != (int)input.columns() ||
-      provided_input.height() != (int)input.rows() )
-    G_THROW( ERR_MSG("GScaler.no_match") );
-  if (provided_input.xmin > required_input.xmin ||
-      provided_input.ymin > required_input.ymin ||
-      provided_input.xmax < required_input.xmax ||
-      provided_input.ymax < required_input.ymax  )
-    G_THROW( ERR_MSG("GScaler.too_small") );
+  check_scaler_input(provided_input, required_input, input.columns(), input.rows());
   // Adjust output pixmap
   if (desired_output.width() != (int)output.columns() ||
       desired_output.height() != (int)output.rows() )

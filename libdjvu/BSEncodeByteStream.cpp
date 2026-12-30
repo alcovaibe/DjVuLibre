@@ -656,6 +656,19 @@ _BSort::radixsort16(void)
 
 
 
+// The high byte of a sorted suffix records how many following entries
+// can be skipped on the next rank-doubling pass.
+static void
+thread_sorted_suffixes(unsigned int *posn, int first, int limit)
+{
+  while (first < limit-1)
+    {
+      const int step = mini(255, limit-1-first);
+      posn[first] = (posn[first] & 0xffffff) | (step << 24);
+      first += step + 1;
+    }
+}
+
 // _BSort::run -- main sort loop
 
 void
@@ -713,25 +726,14 @@ _BSort::run(int &markerpos)
               else
                 {
                   again += 1;
-                  while (sorted_lo < lo-1)
-                    {
-                      int step = mini(255, lo-1-sorted_lo);
-                      posn[sorted_lo] = (posn[sorted_lo]&0xffffff) | (step<<24);
-                      sorted_lo += step+1;
-                    }
+                  thread_sorted_suffixes(posn, sorted_lo, lo);
                   quicksort3r(lo, hi, depth);
                   sorted_lo = hi + 1;
                 }
               lo = hi;
             }
         }
-      // Finish threading
-      while (sorted_lo < lo-1)
-        {
-          int step = mini(255, lo-1-sorted_lo);
-          posn[sorted_lo] = (posn[sorted_lo]&0xffffff) | (step<<24);
-          sorted_lo += step+1;
-        }
+      thread_sorted_suffixes(posn, sorted_lo, lo);
       // Double depth
       depth += depth;
     }

@@ -1031,6 +1031,18 @@ write_brush_pixels(ByteStream &str, GPixmap &brush, const GRect &region,
   write(str,"~> %d %d P\n", w, h);
 }
 
+// A pattern is emitted only when at least one selected shape intersects
+// the tile. The same selection rule applies to the remaining shapes.
+static int
+next_pattern_blit(JB2Image &jb2, const unsigned char *selected,
+                  const GRect &tile, int first, int count)
+{
+  for (int i = first; i < count; ++i)
+    if (selected[i] && blit_intersects(jb2, *jb2.get_blit(i), tile))
+      return i;
+  return count;
+}
+
 static void
 write_pattern_blits(ByteStream &str, DjVuImage &dimg, const GRect &cprn_rect,
                     const unsigned char *blit_list, bool color, const unsigned char *ramp)
@@ -1090,36 +1102,25 @@ write_pattern_blits(ByteStream &str, DjVuImage &dimg, const GRect &cprn_rect,
             int currentx = x * red;
             int currenty = y * red;
             // Find first intersecting blit
-            int current_blit;
-            int num_blits = jb2->get_blit_count();
-            GRect rect1(currentx,currenty, w*red, h*red);
-            for(current_blit=0; current_blit<num_blits; current_blit++)
-              if (blit_list[current_blit])
-                {
-                  JB2Blit *blit = jb2->get_blit(current_blit);
-                  if (blit_intersects(*jb2,*blit,rect1))
-                    break;
-                }
+            const int num_blits = jb2->get_blit_count();
+            const GRect tile(currentx, currenty, w*red, h*red);
+            int current_blit = next_pattern_blit(*jb2, blit_list, tile, 0, num_blits);
             if (current_blit >= num_blits)
               continue;
             // Setup pattern
             write(str,"gsave %d %d translate\n", currentx, currenty);
             write(str,"<~");
             write_brush_pixels(str,*brush,GRect(x,y,w,h),color_nb,ramp,s,s_ascii_encoded);
-            // Keep performing blits
-            for(; current_blit<num_blits; current_blit++)
-              if (blit_list[current_blit])
-                {
-                  JB2Blit *blit = jb2->get_blit(current_blit);
-                  if (blit_intersects(*jb2,*blit,rect1))
-                    {
-                      write(str,"/%d %d %d s\n",
-                            blit->shapeno,
-                            blit->left-currentx, blit->bottom-currenty);
-                      currentx = blit->left;
-                      currenty = blit->bottom;
-                    }
-                }
+            while (current_blit < num_blits)
+              {
+                const JB2Blit *blit = jb2->get_blit(current_blit);
+                write(str,"/%d %d %d s\n", blit->shapeno,
+                      blit->left-currentx, blit->bottom-currenty);
+                currentx = blit->left;
+                currenty = blit->bottom;
+                current_blit = next_pattern_blit(*jb2, blit_list, tile,
+                                                 current_blit+1, num_blits);
+              }
             write(str,"grestore\n");
           }
       // Cleanup
@@ -1607,6 +1608,39 @@ write_hex_band(ByteStream &str, unsigned char *buffer, const GP<GPixmap> &pm,
 }
 
 static void
+write_level_one_header(ByteStream &str, const GRect &prn_rect,
+                       bool do_color_or_gray, bool do_color)
+{
+  if (do_color)
+    write(str, "/buffer24 %d string def\n", 3*prn_rect.width());
+  if (do_color_or_gray)
+    write(str, "/buffer8 %d string def\n", prn_rect.width());
+  else
+    write(str, "/buffer8 %d string def\n", (prn_rect.width()+7)/8);
+  if (do_color)
+    {
+      write(str,
+            "%d %d 8 [ 1 0 0 1 0 0 ]\n"
+            "{ ColorProc } false 3 ColorImage\n",
+            prn_rect.width(), prn_rect.height());
+    }
+  else if (do_color_or_gray)
+    {
+      write(str,
+            "%d %d 8 [ 1 0 0 1 0 0 ]\n"
+            "{ currentfile buffer8 readhexstring pop } image\n",
+            prn_rect.width(), prn_rect.height());
+    }
+  else
+    {
+      write(str,
+            "%d %d 1 [ 1 0 0 1 0 0 ]\n"
+            "{ currentfile buffer8 readhexstring pop } image\n",
+            prn_rect.width(), prn_rect.height());
+    }
+}
+
+static void
 write_level_one(ByteStream &str, DjVuImage &dimg, const GRect &prn_rect,
                 const DjVuToPS::Options &options, const unsigned char *ramp,
                 const PrintHooks &hooks)
@@ -1638,33 +1672,7 @@ write_level_one(ByteStream &str, DjVuImage &dimg, const GRect &prn_rect,
     do_color = true;
   if (do_color)
     buffer_size *= 3;
-  if (do_color)
-    write(str, "/buffer24 %d string def\n", 3*prn_rect.width());
-  if (do_color_or_gray)
-    write(str, "/buffer8 %d string def\n", prn_rect.width());
-  else
-    write(str, "/buffer8 %d string def\n", (prn_rect.width()+7)/8);
-  if (do_color)
-    {
-      write(str,
-            "%d %d 8 [ 1 0 0 1 0 0 ]\n"
-            "{ ColorProc } false 3 ColorImage\n",
-            prn_rect.width(), prn_rect.height());
-    }
-  else if (do_color_or_gray)
-    {
-      write(str,
-            "%d %d 8 [ 1 0 0 1 0 0 ]\n"
-            "{ currentfile buffer8 readhexstring pop } image\n",
-            prn_rect.width(), prn_rect.height());
-    }
-  else
-    {
-      write(str,
-            "%d %d 1 [ 1 0 0 1 0 0 ]\n"
-            "{ currentfile buffer8 readhexstring pop } image\n",
-            prn_rect.width(), prn_rect.height());
-    }
+  write_level_one_header(str, prn_rect, do_color_or_gray, do_color);
   unsigned char * buffer;
   GPBuffer<unsigned char> gbuffer(buffer,buffer_size);
     {
@@ -1959,31 +1967,28 @@ print_image(ByteStream &str,
     {
       print_image_lev1(str, dimg, prn_rect);
     }
-  else if (options.get_level() < 3 && has_foreground_brush(*dimg))
+  else
     {
+      // Level two cannot use a pattern brush. Render a pixmap for modes
+      // needing that brush, and keep the usual layer order otherwise.
+      const bool flatten = options.get_level() < 3 && has_foreground_brush(*dimg);
       switch(options.get_mode())
         {
         case Options::COLOR:
-        case Options::FORE:
-          print_image_lev2(str, dimg, prn_rect);
-          break;
-        case Options::BW:
-          print_fg(str, dimg, prn_rect);
-          break;
-        case Options::BACK:
-          print_bg(str, dimg, prn_rect);
-          break;
-        }
-    }
-  else 
-    {
-      switch(options.get_mode())
-        {
-        case Options::COLOR:
-          print_bg(str, dimg, prn_rect);
-          print_fg(str, dimg, prn_rect);
+          if (flatten)
+            print_image_lev2(str, dimg, prn_rect);
+          else
+            {
+              print_bg(str, dimg, prn_rect);
+              print_fg(str, dimg, prn_rect);
+            }
           break;
         case Options::FORE:
+          if (flatten)
+            print_image_lev2(str, dimg, prn_rect);
+          else
+            print_fg(str, dimg, prn_rect);
+          break;
         case Options::BW:
           print_fg(str, dimg, prn_rect);
           break;

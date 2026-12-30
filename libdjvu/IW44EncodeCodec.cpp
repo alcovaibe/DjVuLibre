@@ -897,6 +897,18 @@ IW44Image::Map::Encode::slashres(int res)
       blocks[blockno].zero(buckno);
 }
 
+// A previously emitted coefficient stays active regardless of threshold.
+static int
+coefficient_state(int value, int estimate, int threshold)
+{
+  typedef IW44Image::Codec Codec;
+  if (estimate)
+    return Codec::ACTIVE;
+  if (value >= threshold || value <= -threshold)
+    return Codec::NEW | Codec::UNK;
+  return Codec::UNK;
+}
+
 // encode_prepare
 // -- compute the states prior to encoding the buckets
 int
@@ -913,34 +925,16 @@ IW44Image::Codec::Encode::encode_prepare(int band, int fbucket, int nbucket, IW4
         {
           const short *pcoeff = blk.data(fbucket+buckno);
           const short *epcoeff = eblk.data(fbucket+buckno);
-          int bstatetmp = 0;
-          if (! pcoeff)
+          // A missing bucket needs no per-coefficient state.
+          int bstatetmp = UNK;
+          if (pcoeff)
             {
-              bstatetmp = UNK;
-              // cstate[i] is not used and does not need initialization
-            }
-          else if (! epcoeff)
-            {
-              for (int i=0; i<16; i++)
+              bstatetmp = 0;
+              for (int i=0; i<16; ++i)
                 {
-                  int cstatetmp = UNK;
-                  if  ((int)(pcoeff[i])>=thres || (int)(pcoeff[i])<=-thres)
-                    cstatetmp = NEW|UNK;
-                  cstate[i] = cstatetmp;
-                  bstatetmp |= cstatetmp;
-                }
-            }
-          else
-            {
-              for (int i=0; i<16; i++)
-                {
-                  int cstatetmp = UNK;
-                  if (epcoeff[i])
-                    cstatetmp = ACTIVE;
-                  else if  ((int)(pcoeff[i])>=thres || (int)(pcoeff[i])<=-thres)
-                    cstatetmp = NEW|UNK;
-                  cstate[i] = cstatetmp;
-                  bstatetmp |= cstatetmp;
+                  const int estimate = epcoeff ? epcoeff[i] : 0;
+                  cstate[i] = coefficient_state(pcoeff[i], estimate, thres);
+                  bstatetmp |= cstate[i];
                 }
             }
           bucketstate[buckno] = bstatetmp;
@@ -955,18 +949,9 @@ IW44Image::Codec::Encode::encode_prepare(int band, int fbucket, int nbucket, IW4
       char *cstate = coeffstate;
       for (int i=0; i<16; i++)
         {
-          int thres = quant_lo[i];
-          int cstatetmp = cstate[i];
-          if (cstatetmp != ZERO)
-            {
-              cstatetmp = UNK;
-              if (epcoeff[i])
-                cstatetmp = ACTIVE;
-              else if ((int)(pcoeff[i])>=thres || (int)(pcoeff[i])<=-thres)
-                cstatetmp = NEW|UNK;
-            }
-          cstate[i] = cstatetmp;
-          bbstate |= cstatetmp;
+          if (cstate[i] != ZERO)
+            cstate[i] = coefficient_state(pcoeff[i], epcoeff[i], quant_lo[i]);
+          bbstate |= cstate[i];
         }
       bucketstate[0] = bbstate;
     }
@@ -1297,6 +1282,16 @@ write_chunk_headers(const GP<ByteStream> &out, int serial, int nslices,
   tertiary.encode(out);
 }
 
+// Byte and slice limits are cumulative across progressive chunks.
+bool
+reached_chunk_limit(const IWEncoderParms &parm, const ChunkPosition &pos,
+                    ByteStream &payload, float estdb, int nslices)
+{
+  return (parm.decibels > 0 && estdb >= parm.decibels) ||
+         (parm.bytes > 0 && payload.tell()+pos.bytes >= parm.bytes) ||
+         (parm.slices > 0 && nslices+pos.slices >= parm.slices);
+}
+
 int
 encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
                      ChunkPosition pos, IW44Image::Codec::Encode &y,
@@ -1317,11 +1312,7 @@ encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
     GP<ZPCodec> zp = ZPCodec::create(payload, true, true);
     while (flag)
       {
-        if (parm.decibels>0 && estdb>=parm.decibels)
-          break;
-        if (parm.bytes>0 && payload->tell()+pos.bytes>=parm.bytes)
-          break;
-        if (parm.slices>0 && nslices+pos.slices>=parm.slices)
+        if (reached_chunk_limit(parm, pos, *payload, estdb, nslices))
           break;
         DJVU_PROGRESS_RUN(chunk, (1+nslices-pos.slices)|0xf);
         flag = y.code_slice(*zp);

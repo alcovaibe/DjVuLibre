@@ -607,13 +607,8 @@ DjVuImage::is_legal_compound() const
     fgred = 1;
   else if (fgpm)
     fgred = compute_red(width, height, fgpm->columns(), fgpm->rows());
-  if (fgred<1 || fgred>12)
-    return 0;
-  // Check that all components are present
-  if (fgjb && bgred && fgred)
-    return 1;
-  // Unrecognized
-  return 0;
+  // The JB2 layer and background reduction have already been validated.
+  return fgred >= 1 && fgred <= 12;
 }
 
 
@@ -1582,8 +1577,18 @@ DjVuImage::writeXMLPage(ByteStream &str_out, const GURL &doc_url, int flags,
                         const GP<DjVuInfo> &info, int rotation,
                         const GUTF8String &mime) const
 {
-  const int width=info ? ((rotation&1) ? info->height : info->width) : 0;
-  const int height=info ? ((rotation&1) ? info->width : info->height) : 0;
+  int width = 0, height = 0;
+  if (info)
+    {
+      width = info->width;
+      height = info->height;
+      if (rotation & 1)
+        {
+          const int unrotated_width = width;
+          width = height;
+          height = unrotated_width;
+        }
+    }
   static const char *Object="<OBJECT data=\"";
   const GURL url(get_djvu_file()->get_url());
   const GUTF8String pagename(url.fname());
