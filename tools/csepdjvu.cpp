@@ -377,36 +377,33 @@ BufferByteStream::read_geometry(GRect &r)
 }
 
 static void
-add_to_string(GUTF8String &s, char *buffer, int len, int &bom)
+add_to_string(GUTF8String &s, char *buffer, int len)
 {
-  if (!s && !bom && len>=2)
+  // Comment strings are required to be UTF-8 (see the csepdjvu manual
+  // page).  Silently skip a leading UTF-8 byte order mark.  A leading
+  // 0xFE 0xFF or 0xFF 0xFE is a UTF-16 byte order mark; such strings
+  // cannot be represented and are rejected.  (Neither pair is a valid
+  // UTF-8 lead byte, so this test cannot misfire on real UTF-8 data.)
+  if (!s && len >= 3 &&
+      (unsigned char)buffer[0]==0xef &&
+      (unsigned char)buffer[1]==0xbb &&
+      (unsigned char)buffer[2]==0xbf)
     {
-      if (buffer[0]==(char)0xfe && buffer[1]==(char)0xff)
-        bom = 0xfeff;
-      if (buffer[0]==(char)0xff && buffer[1]==(char)0xfe)
-        bom = 0xfffe;
-      if (bom)
-        {
-          buffer += 2; 
-          len -= 2;
-        }
+      buffer += 3;
+      len -= 3;
     }
-  if (bom == 0xfeff)
-    for (int i=0; i<len; i+=2)
-      *(uint16_t*)(buffer+i) = ((buffer[i]<<8) | buffer[i+1]);
-  if (bom == 0xfffe)
-    for (int i=0; i<len; i+=2)
-      *(uint16_t*)(buffer+i) = ((buffer[i+1]<<8) | buffer[i]);
-  if (bom)
-    s += GUTF8String((const uint16_t*)buffer, len/2);
-  else
-    s += GUTF8String((const char*)buffer, len);
+  else if (!s && len >= 2 &&
+           (((unsigned char)buffer[0]==0xfe && (unsigned char)buffer[1]==0xff) ||
+            ((unsigned char)buffer[0]==0xff && (unsigned char)buffer[1]==0xfe)))
+    {
+      G_THROW("csepdjvu: byte order mark in text comment (expected UTF-8)");
+    }
+  s += GUTF8String((const char*)buffer, len);
 }
 
 bool 
 BufferByteStream::read_ps_string(GUTF8String &s)
 {
-  int bom = 0;
   unsigned int pos = 0;
   char buffer[512];
   if (get() != '(') 
@@ -455,12 +452,12 @@ BufferByteStream::read_ps_string(GUTF8String &s)
         return false;
       if (pos >= (int)sizeof(buffer))
         {
-          add_to_string(s, buffer, pos, bom);
+          add_to_string(s, buffer, pos);
           pos = 0;
         }
       buffer[pos++] = c;
     }
-  add_to_string(s, buffer, pos, bom);
+  add_to_string(s, buffer, pos);
   return true;
 }
 

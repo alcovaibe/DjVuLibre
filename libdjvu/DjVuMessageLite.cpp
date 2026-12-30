@@ -488,7 +488,7 @@ DjVuMessageLite::LookUpSingle( const GUTF8String &Single_Message ) const
   //  information will not be lost.  The argument is substituted into
   //  the parameter line and is never parsed, so that an argument
   //  cannot select another message name.
-  for (int i = 1; i < count; i++)
+  for (int i = 0; i < count; i++)
   {
     if (used[i])
       continue;

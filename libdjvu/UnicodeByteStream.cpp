@@ -62,6 +62,7 @@
 
 #include "UnicodeByteStream.h"
 #include "ByteStream.h"
+#include "GException.h"
 
 
 #ifdef HAVE_NAMESPACES
@@ -71,17 +72,22 @@ namespace DJVU {
 #endif
 #endif
 
+// XML documents are required to be UTF-8 encoded.  A leading UTF-8
+// byte order mark (EF BB BF) is silently discarded.  Any other
+// encoding -- UTF-16, UCS-4, EBCDIC, or a legacy code page declared
+// in the XML prolog -- is rejected with an exception.  This is the
+// single place where the encoding of an XML document is decided; the
+// rest of the library only ever sees UTF-8.
+
 UnicodeByteStream::UnicodeByteStream(const UnicodeByteStream &uni)
 : bs(uni.bs), buffer(uni.buffer), bufferpos(uni.bufferpos), linesread(0)
 {
   startpos=bs->tell();
 }
 
-UnicodeByteStream::UnicodeByteStream(
-  GP<ByteStream> ibs,const GStringRep::EncodeType et)
+UnicodeByteStream::UnicodeByteStream(GP<ByteStream> ibs)
 : bs(ibs), bufferpos(0), linesread(0)
 {
-  buffer=GUTF8String::create(0,0,et);
   startpos=bs->tell();
 }
 
@@ -99,19 +105,22 @@ CountLines(const GUTF8String &str)
 }
 
 void
-UnicodeByteStream::set_encodetype(const GStringRep::EncodeType et)
-{
-  seek(startpos,SEEK_SET);
-  bufferpos=0;
-  buffer=GUTF8String::create(0,0,et);
-}
-
-void
 UnicodeByteStream::set_encoding(const GUTF8String &xencoding)
 {
+  // The document declares an encoding in its prolog.  Only UTF-8
+  // (and the ASCII subset) is accepted.  Anything else is rejected
+  // rather than transcoded.
+  const GUTF8String e=xencoding.upcase();
+  if(e != "UTF-8" && e != "UTF8" && e != "US-ASCII" && e != "ASCII")
+  {
+    GUTF8String mesg;
+    mesg.format("XML document is not UTF-8 encoded (declared encoding '%s').",
+                (const char *)xencoding);
+    G_THROW(mesg);
+  }
   seek(startpos,SEEK_SET);
   bufferpos=0;
-  buffer=GUTF8String::create(0,0,xencoding);
+  buffer=GUTF8String();
 }
 
 size_t
@@ -121,11 +130,10 @@ UnicodeByteStream::read(void *buf, size_t size)
   const int retval=bs->read(buf,size);
   if(retval)
   {
-    buffer=GUTF8String::create(
-      (unsigned char const *)buf,retval,buffer.get_remainder());
+    buffer=GUTF8String((const char*)buf,(unsigned int)retval);
   }else
   {
-    buffer=GUTF8String::create(0,0,buffer.get_remainder());
+    buffer=GUTF8String();
   }
   return retval;
 }
@@ -134,7 +142,7 @@ size_t
 UnicodeByteStream::write(const void *buf, size_t size)
 {
   bufferpos=0;
-  buffer=GUTF8String::create(0,0,buffer.get_remainder());
+  buffer=GUTF8String();
   return bs->write(buf,size);
 }
 
@@ -159,7 +167,7 @@ UnicodeByteStream::seek
 {
   int retval=bs->seek(offset,whence,nothrow);
   bufferpos=0;
-  buffer=GUTF8String::create(0,0,buffer.get_remainder());
+  buffer=GUTF8String();
   return retval;
 }
 
@@ -168,7 +176,7 @@ UnicodeByteStream::flush(void)
 {
   bs->flush();
   bufferpos=0;
-  buffer=GUTF8String::create(0,0,buffer.get_remainder());
+  buffer=GUTF8String();
 }
 
 
@@ -225,7 +233,7 @@ XMLByteStream::XMLByteStream(UnicodeByteStream &uni)
 : UnicodeByteStream(uni) {}
 
 XMLByteStream::XMLByteStream(GP<ByteStream> &ibs) 
-: UnicodeByteStream(ibs,GStringRep::XOTHER)
+: UnicodeByteStream(ibs)
 {}
 
 GP<XMLByteStream>
@@ -240,117 +248,74 @@ XMLByteStream::create(GP<ByteStream> ibs)
 void
 XMLByteStream::init(void)
 {
-  unsigned char buf[4];
+  // Inspect the first four bytes to detect the document encoding.
+  // A UTF-8 document (with or without a UTF-8 BOM) is accepted; the
+  // BOM is discarded.  Every other encoding is rejected.  The
+  // detection mirrors the byte patterns used by the XML specification
+  // to identify UTF-16 and UCS-4 documents that lack a BOM.
+  unsigned char buf[4] = {0,0,0,0};
   GP<ByteStream> ibs=bs;
   bufferpos=0;
-  bs->readall(buf,sizeof(buf));
-  const unsigned int i=(buf[0]<<8)+buf[1];
+  const size_t n=bs->readall(buf,sizeof(buf));
+  const unsigned int i=(n>=2)?((buf[0]<<8)+buf[1]):0;
   switch(i)
   {
     case 0x0000:
     {
-      const unsigned int j=(buf[2]<<8)+buf[3];
-      switch(j)
-      {
-        case 0x003C:
-        {
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4BE);
-          break;
-        }
-        case 0x3C00:
-        {
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4_2143);
-          break;
-        }
-        case 0xFEFF:
-        {
-          buffer=GUTF8String::create(0,0,GStringRep::XUCS4BE);
-          startpos+=sizeof(buf);
-          break;
-        }
-        case 0xFFFE:
-        {
-          buffer=GUTF8String::create(0,0,GStringRep::XUCS4_2143);
-          startpos+=sizeof(buf);
-          break;
-        }
-        default:
-        {
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-          break;
-        }
-      }
+      // 00 00 xx xx : UCS-4 big-endian family, or a UCS-4 BOM.
+      G_THROW("XML document is not UTF-8 encoded (UCS-4 detected).");
       break;
     }
     case 0x003C:
     {
-      const unsigned int j=(buf[2]<<8)+buf[3];
-      switch(j)
-      {
-        case 0x0000:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4_3412);
-          break;
-        case 0x003F:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF16BE);
-          break;
-        default:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-          break;
-      }
+      // 00 3C xx xx : UCS-4 (3412) or UTF-16 big-endian '<'.
+      G_THROW("XML document is not UTF-8 encoded (UTF-16/UCS-4 detected).");
       break;
     }
     case 0x3C00:
     {
-      const unsigned int j=(buf[2]<<8)+buf[3];
-      switch(j)
-      {
-        case 0x0000:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4LE);
-          break;
-        case 0x3F00:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF16LE);
-          break;
-        default:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-          break;
-      }
+      // 3C 00 xx xx : UCS-4 little-endian or UTF-16 little-endian '<'.
+      G_THROW("XML document is not UTF-8 encoded (UTF-16/UCS-4 detected).");
       break;
     }
     case 0x4C6F:
     {
-      const unsigned int j=(buf[2]<<8)+buf[3];
-      buffer=GUTF8String::create(buf,sizeof(buf),
-         (j == 0xA794)?(GStringRep::XEBCDIC):(GStringRep::XUTF8));
+      // 4C 6F : 'L' 'o' in EBCDIC, the start of an EBCDIC prolog.
+      const unsigned int j=(n>=4)?((buf[2]<<8)+buf[3]):0;
+      if(j == 0xA794)
+        G_THROW("XML document is not UTF-8 encoded (EBCDIC detected).");
+      buffer=GUTF8String((const char*)buf,(unsigned int)n);
       break;
     }
     case 0xFFFE:
     {
-      buffer=GUTF8String::create(buf+2,sizeof(buf)-2,GStringRep::XUTF16LE);
-      startpos+=2;
+      // FF FE : UTF-16 little-endian (or UCS-4 LE) BOM.
+      G_THROW("XML document is not UTF-8 encoded (UTF-16/UCS-4 BOM).");
       break;
     }
     case 0xFEFF:
     {
-      buffer=GUTF8String::create(buf+2,sizeof(buf)-2,GStringRep::XUTF16BE);
-      startpos+=2;
+      // FE FF : UTF-16 big-endian BOM.
+      G_THROW("XML document is not UTF-8 encoded (UTF-16 BOM).");
       break;
     }
     case 0xEFBB:
     {
-      if(buf[2] == 0xBF)
+      // EF BB BF : UTF-8 BOM.  Discard it and keep the rest.
+      if(n>=3 && buf[2] == 0xBF)
       {
-        buffer=GUTF8String::create(buf+3,sizeof(buf)-3,GStringRep::XUTF8);
+        buffer=GUTF8String((const char*)buf+3,(unsigned int)(n-3));
         startpos+=3;
       }else
       {
-        buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
+        buffer=GUTF8String((const char*)buf,(unsigned int)n);
       }
       break;
     }
-    case 0x3C3F:
+    case 0x3C3F: // "<?" : a normal UTF-8 prolog
     default:
     {
-      buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
+      buffer=GUTF8String((const char*)buf,(unsigned int)n);
       break;
     }
   }

@@ -12,7 +12,7 @@ libdjvulibre_la_SOURCES = Arrays.cpp BSByteStream.cpp			\
  DjVuPalette.cpp DjVuPort.cpp DjVuText.cpp DjVuToPS.cpp GBitmap.cpp	\
  GContainer.cpp GException.cpp GIFFManager.cpp GMapAreas.cpp GOS.cpp	\
  GPixmap.cpp GRect.cpp GScaler.cpp GSmartPointer.cpp GString.cpp	\
- GThreads.cpp GURL.cpp GUnicode.cpp IFFByteStream.cpp			\
+ GThreads.cpp GURL.cpp IFFByteStream.cpp			\
  IW44EncodeCodec.cpp IW44Image.cpp JB2Image.cpp	\
  JPEGDecoder.cpp MMRDecoder.cpp MMX.cpp UnicodeByteStream.cpp		\
  XMLParser.cpp XMLTags.cpp ZPCodec.cpp atomic.cpp ddjvuapi.cpp		\
