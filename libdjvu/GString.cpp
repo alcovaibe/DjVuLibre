@@ -70,7 +70,6 @@
 #endif
 
 #include "GString.h"
-#include "DjVuOverride.h"
 #include "GThreads.h"
 #include "debug.h"
 
@@ -285,34 +284,34 @@ public:
   // default constructor
   Native(void);
   // virtual destructor
-  ~Native() DJVU_OVERRIDE;
+  ~Native() override;
 
     // Other virtual methods.
       // Create an empty string.
-  GP<GStringRep> blank(const unsigned int sz = 0) const DJVU_OVERRIDE;
+  GP<GStringRep> blank(const unsigned int sz = 0) const override;
       // Append a string.
-  GP<GStringRep> append(const GP<GStringRep> &s2) const DJVU_OVERRIDE;
+  GP<GStringRep> append(const GP<GStringRep> &s2) const override;
       // Test if Native.
-  bool isNative(void) const DJVU_OVERRIDE;
+  bool isNative(void) const override;
       // Convert to Native.
   GP<GStringRep> toNative(
-    const EscapeMode escape=UNKNOWN_ESCAPED) const DJVU_OVERRIDE;
+    const EscapeMode escape=UNKNOWN_ESCAPED) const override;
       // Convert to UTF8.
-  GP<GStringRep> toUTF8(const bool nothrow=false) const DJVU_OVERRIDE;
+  GP<GStringRep> toUTF8(const bool nothrow=false) const override;
       // Convert to UTF8.
   GP<GStringRep> toThis(
-     const GP<GStringRep> &rep,const GP<GStringRep> &) const DJVU_OVERRIDE;
+     const GP<GStringRep> &rep,const GP<GStringRep> &) const override;
       // Compare with #s2#.
-  int cmp(const GP<GStringRep> &s2, const int len=(-1)) const DJVU_OVERRIDE;
+  int cmp(const GP<GStringRep> &s2, const int len=(-1)) const override;
 
   // Convert strings to numbers.
-  int toInt(void) const DJVU_OVERRIDE;
+  int toInt(void) const override;
   long toLong(
-    const int pos, int &endpos, const int base=10) const DJVU_OVERRIDE;
+    const int pos, int &endpos, const int base=10) const override;
   unsigned long toULong(
-    const int pos, int &endpos, const int base=10) const DJVU_OVERRIDE;
+    const int pos, int &endpos, const int base=10) const override;
   double toDouble(
-    const int pos, int &endpos) const DJVU_OVERRIDE;
+    const int pos, int &endpos) const override;
 
     // Create an empty string
   static GP<GStringRep> create(const unsigned int sz = 0);
@@ -342,17 +341,17 @@ public:
   static GP<GStringRep> create(const char fmt[],va_list &args);
 
   unsigned char *UCS4toString(
-    const uint32_t w,unsigned char *ptr, mbstate_t *ps=0) const DJVU_OVERRIDE;
+    const uint32_t w,unsigned char *ptr, mbstate_t *ps=0) const override;
 
   // Tests if a string is legally encoded in the current character set.
-  bool is_valid(void) const DJVU_OVERRIDE;
+  bool is_valid(void) const override;
 
-  int ncopy(wchar_t * const buf, const int buflen) const DJVU_OVERRIDE;
+  int ncopy(wchar_t * const buf, const int buflen) const override;
 
   friend class GBaseString;
 protected:
   // Return the next character and increment the source pointer.
-  uint32_t getValidUCS4(const char *&source) const DJVU_OVERRIDE;
+  uint32_t getValidUCS4(const char *&source) const override;
 };
 
 GP<GStringRep>
@@ -1010,6 +1009,14 @@ GStringRep::create(const unsigned int sz, TYPE *)
   }
   return gaddr;
 }
+
+#if defined(__MINGW32__) && defined(__clang__)
+// Retain the C++98 DLL exports even when Clang inlines the factory.
+template GP<GStringRep> GStringRep::create(unsigned int, GStringRep::UTF8 *);
+# if HAS_WCHAR
+template GP<GStringRep> GStringRep::create(unsigned int, GStringRep::Native *);
+# endif
+#endif
 
 GP<GStringRep>
 GStringRep::strdup(const char *s) const

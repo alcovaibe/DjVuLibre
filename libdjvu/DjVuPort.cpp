@@ -683,6 +683,17 @@ DjVuSimplePort::notify_status(const DjVuPort * source, const GUTF8String &msg)
 
 
 
+#ifdef _WIN32
+// Give the DLL a key function so MinGW also exports the vtable for
+// clients that construct a DjVuMemoryPort outside the library.
+bool
+DjVuMemoryPort::inherits(const GUTF8String &class_name) const
+{
+   return
+      (class_name == "DjVuMemoryPort") || DjVuPort::inherits(class_name);
+}
+#endif
+
 GP<DataPool>
 DjVuMemoryPort::request_data(const DjVuPort * source, const GURL & url)
 {

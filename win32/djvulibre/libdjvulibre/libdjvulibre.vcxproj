@@ -140,6 +140,7 @@
     <ClCompile Include="..\..\..\libdjvu\IW44Image.cpp" />
     <ClCompile Include="..\..\..\libdjvu\JB2Image.cpp" />
     <ClCompile Include="..\..\..\libdjvu\JPEGDecoder.cpp" />
+    <ClCompile Include="..\..\..\libdjvu\LegacyExports.cpp" />
     <ClCompile Include="..\..\..\libdjvu\miniexp.cpp" />
     <ClCompile Include="..\..\..\libdjvu\MMRDecoder.cpp" />
     <ClCompile Include="..\..\..\libdjvu\MMX.cpp" />

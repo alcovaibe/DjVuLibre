@@ -12,9 +12,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+# The upstream Python wheel includes the suffix, distribution packages may omit it.
+TIDY_RUNNER = 'run-clang-tidy.py' if shutil.which('run-clang-tidy.py') else 'run-clang-tidy'
 TOOLS = {
     'codeql': ['codeql', 'autoreconf', 'make'],
-    'clang-tidy': ['clang-tidy', 'run-clang-tidy', 'bear', 'autoreconf', 'make'],
+    'clang-tidy': ['clang-tidy', TIDY_RUNNER, 'bear', 'autoreconf', 'make'],
     'lizard': ['lizard'],
     'shellcheck': ['shellcheck'],
 }
@@ -55,21 +57,23 @@ def codeql(src, out, jobs):
 
 
 def check_header_overrides(src, out):
-    """Verify both macro expansions and catch a disabled header filter."""
+    """Check internal headers at the C++ minimum and catch a disabled header filter."""
     with tempfile.TemporaryDirectory(dir=out) as directory:
         probe = Path(directory)
         unit = probe / 'probe.cpp'
         include = src / 'libdjvu'
         headers = [h for h in sorted(include.glob('*.h'))
-                   if b'DJVU_OVERRIDE' in h.read_bytes()]
+                   if re.search(rb'\boverride\s*[;={]', h.read_bytes())]
+        if not headers:
+            raise ValueError('Found no override declarations in libdjvu headers')
         # Use the same guard as IW44Image.cpp to see both codec subclasses.
         unit.write_text('#define IW44IMAGE_IMPLIMENTATION\n' +
                         ''.join(f'#include "{h.name}"\n' for h in headers))
         cmd = ['clang-tidy', '-quiet', f'--config-file={src / ".clang-tidy"}',
                unit, '--', '-DHAVE_CONFIG_H', f'-I{src}', f'-I{include}']
-        for standard in ('c++98', 'c++11'):
+        for standard in ('c++11', 'c++17'):
             run(probe, out / f'header-{standard}.log', *cmd, f'-std={standard}',
-                '-Werror=c++11-extensions')
+                '-pedantic-errors')
 
         # A missing specifier in an included header must fail for this rule.
         unit.write_text('#include "probe.h"\n')
@@ -92,7 +96,9 @@ def tidy(src, out, jobs):
     if not files:
         raise ValueError('Bear captured no compilation commands')
     log = out / 'clang-tidy.log'
-    run(src, log, 'run-clang-tidy', '-p', out, '-j', str(jobs), '-quiet',
+    # A distro runner may otherwise pick its own versioned clang-tidy binary.
+    run(src, log, TIDY_RUNNER, '-clang-tidy-binary', shutil.which('clang-tidy'),
+        '-p', out, '-j', str(jobs), '-quiet',
         '-config-file', src / '.clang-tidy')
     warnings = re.findall(r'warning: .*?\[([\w.-]+)\]$', log.read_text(), re.M)
     return {'translation_units': len(files), 'diagnostics': dict(Counter(warnings))}

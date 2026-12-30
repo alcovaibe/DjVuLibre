@@ -62,7 +62,6 @@
 # pragma interface
 #endif
 
-#include "DjVuOverride.h"
 #include "GException.h"
 #include "GSmartPointer.h"
 #include <string.h>
@@ -206,7 +205,7 @@ public:
 	    int lobound, int hibound);
    ArrayRep(const ArrayRep & rep);
    
-   ~ArrayRep() DJVU_OVERRIDE;
+   ~ArrayRep() override;
    
       // Following is the standard interface to DArray. DArray will call these
       // functions to access data.
@@ -360,7 +359,7 @@ public:
        @param howmany number of elements to delete. */
    void del(int n, unsigned int howmany=1);
 
-   ~ArrayBase(void) DJVU_OVERRIDE {};
+   ~ArrayBase(void) override {};
 };
 
 inline void
@@ -448,7 +447,7 @@ template <class TYPE>
 class ArrayBaseT : public ArrayBase
 {
 public:
-   ~ArrayBaseT(void) DJVU_OVERRIDE {};
+   ~ArrayBaseT(void) override {};
    
    /** Returns a reference to the array element for subscript #n#.  This
        reference can be used for both reading (as "#a[n]#") and writing (as
@@ -646,7 +645,7 @@ public:
        @param hibound upper bound of the initial subscript range. */
    TArray(int lobound, int hibound);
    
-   ~TArray() DJVU_OVERRIDE {};
+   ~TArray() override {};
 private:
       // Callbacks called from ArrayRep
    static void		destroy(void * data, int lo, int hi);
@@ -760,7 +759,7 @@ public:
        @param hibound upper bound of the initial subscript range. */
    DArray(const int lobound, const int hibound);
    
-   ~DArray() DJVU_OVERRIDE {};
+   ~DArray() override {};
 private:
       // Callbacks called from ArrayRep
    static void		destroy(void * data, int lo, int hi);
@@ -885,7 +884,7 @@ public:
   DPArray(int lobound, int hibound);
   DPArray(const DPArray<TYPE> &gc);
   // -- DESTRUCTOR
-  ~DPArray() DJVU_OVERRIDE;
+  ~DPArray() override;
   // -- ACCESS
   GP<TYPE>& operator[](int n);
   const GP<TYPE>& operator[](int n) const;

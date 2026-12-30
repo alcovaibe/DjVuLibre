@@ -63,7 +63,6 @@
 #endif
 
 
-#include "DjVuOverride.h"
 #include "GSmartPointer.h"
 #include "GContainer.h"
 #include "GString.h"
@@ -140,7 +139,7 @@ public:
 //   static GP<GMapArea> create(void) {return new GMapArea();}
 
       /// Virtual destructor.
-   ~GMapArea() DJVU_OVERRIDE;
+   ~GMapArea() override;
 
    static const char MAPAREA_TAG [];
    static const char RECT_TAG [];
@@ -297,7 +296,7 @@ public:
    /// Create with the specified GRect.
    static GP<GMapRect> create(const GRect &rect) {return new GMapRect(rect);}
 
-   ~GMapRect() DJVU_OVERRIDE;
+   ~GMapRect() override;
 
       /// Returns the width of the rectangle
    int		get_width(void) const { return xmax-xmin; }
@@ -310,29 +309,29 @@ public:
       /// Returns \Ref{GRect} describing the map area's rectangle
    operator GRect(void);
    
-   GUTF8String get_xmltag(const int height) const DJVU_OVERRIDE;
+   GUTF8String get_xmltag(const int height) const override;
       /// Returns MapRect
-   MapAreaType const get_shape_type( void ) const DJVU_OVERRIDE { return RECT; };
+   MapAreaType const get_shape_type( void ) const override { return RECT; };
       /// Returns #"rect"#
-   char const * const	get_shape_name(void) const DJVU_OVERRIDE;
+   char const * const	get_shape_name(void) const override;
       /// Returns a copy of the rectangle
-   GP<GMapArea>	get_copy(void) const DJVU_OVERRIDE;
+   GP<GMapArea>	get_copy(void) const override;
       /// Virtual function maps rectangle from one area to another using mapper
-   void map(GRectMapper &mapper) DJVU_OVERRIDE;
+   void map(GRectMapper &mapper) override;
       /// Virtual function unmaps rectangle from one area to another using mapper
-   void unmap(GRectMapper &mapper) DJVU_OVERRIDE;
+   void unmap(GRectMapper &mapper) override;
 protected:
    int			xmin, ymin, xmax, ymax;
-   int		gma_get_xmin(void) const DJVU_OVERRIDE;
-   int		gma_get_ymin(void) const DJVU_OVERRIDE;
-   int		gma_get_xmax(void) const DJVU_OVERRIDE;
-   int		gma_get_ymax(void) const DJVU_OVERRIDE;
-   void		gma_move(int dx, int dy) DJVU_OVERRIDE;
-   void		gma_resize(int new_width, int new_height) DJVU_OVERRIDE;
-   void		gma_transform(const GRect & grect) DJVU_OVERRIDE;
-   bool		gma_is_point_inside(const int x, const int y) const DJVU_OVERRIDE;
-   char const * const gma_check_object(void) const DJVU_OVERRIDE;
-   GUTF8String	gma_print(void) DJVU_OVERRIDE;
+   int		gma_get_xmin(void) const override;
+   int		gma_get_ymin(void) const override;
+   int		gma_get_xmax(void) const override;
+   int		gma_get_ymax(void) const override;
+   void		gma_move(int dx, int dy) override;
+   void		gma_resize(int new_width, int new_height) override;
+   void		gma_transform(const GRect & grect) override;
+   bool		gma_is_point_inside(const int x, const int y) const override;
+   char const * const gma_check_object(void) const override;
+   GUTF8String	gma_print(void) override;
 };
 
 // ---------- GMAPPOLY ---------
@@ -359,7 +358,7 @@ public:
    {return new GMapPoly(xx,yy,points,open);}
 
    /// Virtual destructor.
-   ~GMapPoly() DJVU_OVERRIDE;
+   ~GMapPoly() override;
 
       /// Returns 1 if side #side# crosses the specified rectangle #rect#.
    bool		does_side_cross_rect(const GRect & grect, int side);
@@ -389,30 +388,30 @@ public:
       /// Checks validity of the polygon 
    char const * const	check_data(void);
 
-   GUTF8String get_xmltag(const int height) const DJVU_OVERRIDE;
+   GUTF8String get_xmltag(const int height) const override;
       /// Returns MapPoly
-   MapAreaType const get_shape_type( void ) const DJVU_OVERRIDE { return POLY; };
+   MapAreaType const get_shape_type( void ) const override { return POLY; };
       /// Returns #"poly"# all the time
-   char const * const 	get_shape_name(void) const DJVU_OVERRIDE;
+   char const * const 	get_shape_name(void) const override;
       /// Returns a copy of the polygon
-   GP<GMapArea>	get_copy(void) const DJVU_OVERRIDE;
+   GP<GMapArea>	get_copy(void) const override;
       /// Virtual function generating a list of defining coordinates
-   void get_coords( GList<int> & CoordList ) const DJVU_OVERRIDE;
+   void get_coords( GList<int> & CoordList ) const override;
       /// Virtual function maps polygon from one area to another using mapper
-   void map(GRectMapper &mapper) DJVU_OVERRIDE;
+   void map(GRectMapper &mapper) override;
    /// Virtual function unmaps polygon from one area to another using mapper
-   void unmap(GRectMapper &mapper) DJVU_OVERRIDE;
+   void unmap(GRectMapper &mapper) override;
 protected:
-   int		gma_get_xmin(void) const DJVU_OVERRIDE;
-   int		gma_get_ymin(void) const DJVU_OVERRIDE;
-   int		gma_get_xmax(void) const DJVU_OVERRIDE;
-   int		gma_get_ymax(void) const DJVU_OVERRIDE;
-   void		gma_move(int dx, int dy) DJVU_OVERRIDE;
-   void		gma_resize(int new_width, int new_height) DJVU_OVERRIDE;
-   void		gma_transform(const GRect & grect) DJVU_OVERRIDE;
-   bool		gma_is_point_inside(const int x, const int y) const DJVU_OVERRIDE;
-   char const * const gma_check_object(void) const DJVU_OVERRIDE;
-   GUTF8String	gma_print(void) DJVU_OVERRIDE;
+   int		gma_get_xmin(void) const override;
+   int		gma_get_ymin(void) const override;
+   int		gma_get_xmax(void) const override;
+   int		gma_get_ymax(void) const override;
+   void		gma_move(int dx, int dy) override;
+   void		gma_resize(int new_width, int new_height) override;
+   void		gma_transform(const GRect & grect) override;
+   bool		gma_is_point_inside(const int x, const int y) const override;
+   char const * const gma_check_object(void) const override;
+   GUTF8String	gma_print(void) override;
 private:
    bool		open;
    int		points, sides;
@@ -444,7 +443,7 @@ public:
    static GP<GMapOval> create(const GRect &rect) {return new GMapOval(rect);}
 
    /// Virtual destructor. 
-   ~GMapOval() DJVU_OVERRIDE;
+   ~GMapOval() override;
 
       /// Returns (xmax-xmin)/2
    int		get_a(void) const;
@@ -455,28 +454,28 @@ public:
       /// Returns the greater of \Ref{get_a}() and \Ref{get_b}()
    int		get_rmax(void) const;
 
-   GUTF8String get_xmltag(const int height) const DJVU_OVERRIDE;
+   GUTF8String get_xmltag(const int height) const override;
       /// Returns MapOval
-   MapAreaType const get_shape_type( void ) const DJVU_OVERRIDE { return OVAL; };
+   MapAreaType const get_shape_type( void ) const override { return OVAL; };
       /// Returns #"oval"#
-   char const * const get_shape_name(void) const DJVU_OVERRIDE;
+   char const * const get_shape_name(void) const override;
       /// Returns a copy of the oval
-   GP<GMapArea>	get_copy(void) const DJVU_OVERRIDE;
+   GP<GMapArea>	get_copy(void) const override;
       /// Virtual function maps oval from one area to another using mapper
-   void map(GRectMapper &mapper) DJVU_OVERRIDE;
+   void map(GRectMapper &mapper) override;
       /// Virtual function unmaps oval from one area to another using mapper
-   void unmap(GRectMapper &mapper) DJVU_OVERRIDE;
+   void unmap(GRectMapper &mapper) override;
 protected:
-   int		gma_get_xmin(void) const DJVU_OVERRIDE;
-   int		gma_get_ymin(void) const DJVU_OVERRIDE;
-   int		gma_get_xmax(void) const DJVU_OVERRIDE;
-   int		gma_get_ymax(void) const DJVU_OVERRIDE;
-   void		gma_move(int dx, int dy) DJVU_OVERRIDE;
-   void		gma_resize(int new_width, int new_height) DJVU_OVERRIDE;
-   void		gma_transform(const GRect & grect) DJVU_OVERRIDE;
-   bool		gma_is_point_inside(const int x, const int y) const DJVU_OVERRIDE;
-   char const * const	gma_check_object(void) const DJVU_OVERRIDE;
-   GUTF8String	gma_print(void) DJVU_OVERRIDE;
+   int		gma_get_xmin(void) const override;
+   int		gma_get_ymin(void) const override;
+   int		gma_get_xmax(void) const override;
+   int		gma_get_ymax(void) const override;
+   void		gma_move(int dx, int dy) override;
+   void		gma_resize(int new_width, int new_height) override;
+   void		gma_transform(const GRect & grect) override;
+   bool		gma_is_point_inside(const int x, const int y) const override;
+   char const * const	gma_check_object(void) const override;
+   GUTF8String	gma_print(void) override;
 private:
    int		rmax, rmin;
    int		a, b;

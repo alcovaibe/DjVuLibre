@@ -162,6 +162,9 @@
     <ClCompile Include="..\..\..\libdjvu\JPEGDecoder.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\libdjvu\LegacyExports.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\libdjvu\miniexp.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

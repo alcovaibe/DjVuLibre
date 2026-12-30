@@ -70,7 +70,6 @@
 
 
 #include "IW44Image.h"
-#include "DjVuOverride.h"
 #include "ZPCodec.h"
 #include "GBitmap.h"
 #include "GPixmap.h"
@@ -153,7 +152,7 @@ class IWBitmap::Encode : public IWBitmap
 {
 public:
   /// Destructor
-  ~Encode(void) DJVU_OVERRIDE;
+  ~Encode(void) override;
   /** Null constructor.  Constructs an empty IWBitmap object. This object does
       not contain anything meaningful. You must call function \Ref{init},
       \Ref{decode_iff} or \Ref{decode_chunk} to populate the wavelet
@@ -170,17 +169,17 @@ public:
       #bs# with no IFF header.  Successive calls to #encode_chunk# encode
       successive chunks.  You must call #close_codec# after encoding the last
       chunk of a file. */
-  int  encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parms) DJVU_OVERRIDE;
+  int  encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parms) override;
   /** Writes a gray level image into DjVu IW44 file.  This function creates a
       composite chunk (identifier #FORM:BM44#) composed of #nchunks# chunks
       (identifier #BM44#).  Data for each chunk is generated with
       #encode_chunk# using the corresponding parameters in array #parms#. */
-  void encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderParms *parms) DJVU_OVERRIDE;
+  void encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderParms *parms) override;
   /** Resets the encoder/decoder state.  The first call to #decode_chunk# or
       #encode_chunk# initializes the coder for encoding or decoding.  Function
       #close_codec# must be called after processing the last chunk in order to
       reset the coder and release the associated memory. */
-  void close_codec(void) DJVU_OVERRIDE;
+  void close_codec(void) override;
 protected:
   Codec::Encode *ycodec_enc;
 };
@@ -204,7 +203,7 @@ public:
     CRCBnormal=IW44Image::CRCBnormal, 
     CRCBfull=IW44Image::CRCBfull };
   /// Destructor
-  ~Encode(void) DJVU_OVERRIDE;
+  ~Encode(void) override;
   /** Null constructor.  Constructs an empty IWPixmap object. This object does
       not contain anything meaningful. You must call function \Ref{init},
       \Ref{decode_iff} or \Ref{decode_chunk} to populate the wavelet
@@ -223,17 +222,17 @@ public:
       #bs# with no IFF header.  Successive calls to #encode_chunk# encode
       successive chunks.  You must call #close_codec# after encoding the last
       chunk of a file. */
-  int  encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parms) DJVU_OVERRIDE;
+  int  encode_chunk(GP<ByteStream> gbs, const IWEncoderParms &parms) override;
   /** Writes a color image into a DjVu IW44 file.  This function creates a
       composite chunk (identifier #FORM:PM44#) composed of #nchunks# chunks
       (identifier #PM44#).  Data for each chunk is generated with
       #encode_chunk# using the corresponding parameters in array #parms#. */
-  void encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderParms *parms) DJVU_OVERRIDE;
+  void encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderParms *parms) override;
   /** Resets the encoder/decoder state.  The first call to #decode_chunk# or
       #encode_chunk# initializes the coder for encoding or decoding.  Function
       #close_codec# must be called after processing the last chunk in order to
       reset the coder and release the associated memory. */
-  void close_codec(void) DJVU_OVERRIDE;
+  void close_codec(void) override;
 protected:
   Codec::Encode *ycodec_enc, *cbcodec_enc, *crcodec_enc;
 };
@@ -254,7 +253,7 @@ class IW44Image::Codec::Encode : public IW44Image::Codec
 public:
   Encode(IW44Image::Map &map);
   // Coding
-  int code_slice(ZPCodec &zp) DJVU_OVERRIDE;
+  int code_slice(ZPCodec &zp) override;
   float estimate_decibel(float frac);
   // Data
   void encode_buckets(ZPCodec &zp, int bit, int band,

@@ -55,7 +55,7 @@ class XMLRoundTrip(unittest.TestCase):
             link = shlex.split(flags)
         client = self.work / "xml-session"
         compiler = shlex.split(os.environ.get("CXX", "c++"))
-        subprocess.run([*compiler, "-std=c++98", "-Wall", "-pthread", "-DHAVE_CONFIG_H",
+        subprocess.run([*compiler, "-std=c++11", "-Wall", "-pthread", "-DHAVE_CONFIG_H",
                         f"-I{build}", f"-I{source / 'libdjvu'}", source / "tests/master2/xml-session.cpp",
                         *link, "-o", client], cwd=self.work, env=self.env, check=True, timeout=90)
         self.blank("blank.djvu")

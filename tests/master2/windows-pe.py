@@ -31,8 +31,13 @@ def main():
     parser.add_argument("arch", choices=MACHINES)
     parser.add_argument("bin", type=Path, help="directory containing the DLL and 17 tools")
     parser.add_argument("client", type=Path, help="read.exe built using the installed C headers")
+    parser.add_argument("--baseline", type=Path, help="earlier DLL built for the same target")
     args = parser.parse_args()
     exports = inspect(args.bin / "libdjvulibre-21.dll", args.arch, dll=True)
+    if args.baseline:
+        previous = inspect(args.baseline, args.arch, dll=True)
+        require(not previous - exports, f"Lost exports: {sorted(previous - exports)}")
+        print(f"PASS {len(previous)} previous exports, {len(exports - previous)} additions")
     tools = sorted(path for path in args.bin.glob("*.exe") if path.resolve() != args.client.resolve())
     require(len(tools) == 17, f"Expected 17 tools, found {len(tools)}")
     used = set()

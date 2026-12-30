@@ -63,7 +63,6 @@
 #endif
 
 
-#include "DjVuOverride.h"
 #include "DjVuDocument.h"
 #include "DjVmDoc.h"
 
@@ -132,7 +131,7 @@ public:
 
 
       /// Destructor
-   ~DjVuDocEditor(void) DJVU_OVERRIDE;
+   ~DjVuDocEditor(void) override;
 
       /** Returns type of open document. #DjVuDocEditor# silently
 	  converts any open DjVu document to #BUNDLED# format (see
@@ -172,7 +171,7 @@ public:
    void		save(void);
 
       /** Saves the document. */
-   void	save_as(const GURL &where, bool bundled) DJVU_OVERRIDE;
+   void	save_as(const GURL &where, bool bundled) override;
 
       /** Saves the document in the {\em new bundled} format. All the data
 	  is "bundled" into one file and this file is written into the
@@ -184,11 +183,11 @@ public:
 	  {\bf Plugin Warning}. This function will read contents of the whole
 	  document. Thus, if you call it from the main thread (the thread,
 	  which transfers data from Netscape), the plugin will block. */
-   void	write(const GP<ByteStream> &str, bool force_djvm=false) DJVU_OVERRIDE;
+   void	write(const GP<ByteStream> &str, bool force_djvm=false) override;
      /** Always save as bundled, renaming any files conflicting with the
          the names in the supplied GMap. */
    void	write(const GP<ByteStream> &str,
-     const GMap<GUTF8String,void *> &reserved) DJVU_OVERRIDE;
+     const GMap<GUTF8String,void *> &reserved) override;
 
       /** Saves the specified pages in DjVu #BUNDLED# multipage document. */
    void		save_pages_as(
@@ -388,11 +387,11 @@ public:
                                                                               
       /** Returns TRUE if #class_name# is #"DjVuDocEditor"#,
 	  #"DjVuDocument"# or #"DjVuPort"# */
-   bool		inherits(const GUTF8String &class_name) const DJVU_OVERRIDE;
-   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) DJVU_OVERRIDE;
+   bool		inherits(const GUTF8String &class_name) const override;
+   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) override;
 protected:
-   GP<DjVuFile>	url_to_file(const GURL & url, bool dont_create) const DJVU_OVERRIDE;
-   GP<DataPool> get_thumbnail(int page_num, bool dont_decode) DJVU_OVERRIDE;
+   GP<DjVuFile>	url_to_file(const GURL & url, bool dont_create) const override;
+   GP<DataPool> get_thumbnail(int page_num, bool dont_decode) override;
    friend class CThumbNails;
 public:
    class File;

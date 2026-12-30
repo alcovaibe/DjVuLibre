@@ -81,7 +81,6 @@
 //@{
 
 
-#include "DjVuOverride.h"
 #include "GSmartPointer.h"
 
 #ifdef HAVE_NAMESPACES
@@ -157,7 +156,7 @@ protected:
 
 public:
   /// Virtual destructor.
-  ~GPixmap() DJVU_OVERRIDE;
+  ~GPixmap() override;
 
   void destroy(void);
   /** @name Construction. */

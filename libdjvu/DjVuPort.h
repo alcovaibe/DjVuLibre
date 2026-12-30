@@ -63,7 +63,6 @@
 #endif
 
 
-#include "DjVuOverride.h"
 #include "GThreads.h"
 #include "GURL.h"
 #include "stddef.h"
@@ -143,7 +142,7 @@ class DJVUAPI DjVuPort : public GPEnabled
 {
 public:
    DjVuPort();
-   ~DjVuPort() DJVU_OVERRIDE;
+   ~DjVuPort() override;
    static void *operator new (size_t sz);
    static void operator delete(void *addr);
 
@@ -279,17 +278,17 @@ class DJVUAPI DjVuSimplePort : public DjVuPort
 {
 public:
       /// Returns 1 if #class_name# is #"DjVuPort"# or #"DjVuSimplePort"#.
-   bool		inherits(const GUTF8String &class_name) const DJVU_OVERRIDE;
+   bool		inherits(const GUTF8String &class_name) const override;
 
       /** If #url# is local, it created a \Ref{DataPool}, connects it to the
 	  file with the given name and returns.  Otherwise returns #0#. */
-   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) DJVU_OVERRIDE;
+   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) override;
 
       /// Displays error on #stderr#. Always returns 1.
-   bool		notify_error(const DjVuPort * source, const GUTF8String &msg) DJVU_OVERRIDE;
+   bool		notify_error(const DjVuPort * source, const GUTF8String &msg) override;
    
       /// Displays status on #stderr#. Always returns 1.
-   bool		notify_status(const DjVuPort * source, const GUTF8String &msg) DJVU_OVERRIDE;
+   bool		notify_status(const DjVuPort * source, const GUTF8String &msg) override;
 };
 
 
@@ -304,12 +303,12 @@ class DJVUAPI DjVuMemoryPort : public DjVuPort
 {
 public:
       /// Returns 1 if #class_name# is #"DjVuPort"# or #"DjVuMemoryPort"#
-   bool		inherits(const GUTF8String &class_name) const DJVU_OVERRIDE;
+   bool		inherits(const GUTF8String &class_name) const override;
 
       /** If #url# is one of those, that have been added before by means
 	  of \Ref{add_data}() function, it will return the associated
 	  \Ref{DataPool}. #ZERO# otherwize. */
-   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) DJVU_OVERRIDE;
+   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) override;
 
       /** Adds #<url, pool># pair to the internal map. From now on, if
 	  somebody asks for data corresponding to the #url#, it will
@@ -501,12 +500,14 @@ DjVuSimplePort::inherits(const GUTF8String &class_name) const
       (class_name == "DjVuSimplePort") || DjVuPort::inherits(class_name);
 }
 
+#ifndef _WIN32
 inline bool
 DjVuMemoryPort::inherits(const GUTF8String &class_name) const
 {
    return
       (class_name == "DjVuMemoryPort") || DjVuPort::inherits(class_name);
 }
+#endif
 
 //@}
 

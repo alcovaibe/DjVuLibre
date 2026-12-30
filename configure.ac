@@ -135,6 +135,24 @@ AC_OPTIMIZE
 
 # C++
 AC_LANG(C++)
+# Keep newer user-selected dialects. AC_PROG_CXX on recent Autoconf
+# already chooses a suitable option when the compiler needs one.
+AC_MSG_CHECKING([for C++11 or later])
+AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#if defined(_MSVC_LANG)
+# if _MSVC_LANG < 201103L
+#  error C++11 required
+# endif
+#elif __cplusplus < 201103L
+# error C++11 required
+#endif
+struct Base { virtual void f() = 0; };
+struct Derived : Base { void f() override {} };
+static_assert(sizeof(nullptr) == sizeof(void *), "nullptr_t");
+]])], [AC_MSG_RESULT([yes])], [
+  AC_MSG_RESULT([no])
+  AC_MSG_ERROR([DjVuLibre requires C++11 or later. Check CXX and CXXFLAGS (for example -std=c++11).])
+])
 AC_CXX_BOOL
 AC_CXX_EXCEPTIONS
 AC_CXX_TYPENAME

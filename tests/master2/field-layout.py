@@ -96,7 +96,7 @@ def check_subclasses(source, build, current):
             if name == owner:
                 lines.append(f"    (void)sizeof(this->{new if current else old});")
         lines.extend(["  }", "};"])
-    cmd = [*shlex.split(os.environ.get("CXX", "g++")), "-std=c++98", "-DHAVE_CONFIG_H",
+    cmd = [*shlex.split(os.environ.get("CXX", "g++")), "-std=c++11", "-DHAVE_CONFIG_H",
            "-I", build, "-I", source / "libdjvu", *shlex.split(os.environ.get("CPPFLAGS", "")),
            "-fsyntax-only", "-x", "c++", "-"]
     subprocess.run(cmd, input="\n".join(lines), text=True, check=True)
@@ -143,7 +143,7 @@ if __name__ == "__main__":
     source = Path(__file__).resolve().parents[2]
     check_subclasses(args.baseline, args.build, False)
     check_subclasses(source, args.build, True)
-    print(f"PASS {sum(1 for _ in protected_paths())} protected paths in C++98 subclasses")
+    print(f"PASS {sum(1 for _ in protected_paths())} protected paths in C++11 subclasses")
     before = measure(args.baseline, args.build, False)
     after = measure(source, args.build, True)
     if before != after:

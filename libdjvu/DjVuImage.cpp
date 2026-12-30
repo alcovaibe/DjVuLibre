@@ -61,7 +61,6 @@
 #endif
 
 #include "DjVuImage.h"
-#include "DjVuOverride.h"
 #include "GScaler.h"
 #include "DjVuDocument.h"
 #include "DjVuPalette.h"
@@ -436,10 +435,10 @@ public:
       stream_url = url;
       stream_pool = pool;
     }
-  GP<DataPool> request_data(const DjVuPort *src, const GURL & url) DJVU_OVERRIDE;
-  void notify_chunk_done(const DjVuPort *, const GUTF8String &name) DJVU_OVERRIDE;
-  void notify_redisplay(const class DjVuImage * source) DJVU_OVERRIDE;
-  void notify_relayout(const class DjVuImage * source) DJVU_OVERRIDE;
+  GP<DataPool> request_data(const DjVuPort *src, const GURL & url) override;
+  void notify_chunk_done(const DjVuPort *, const GUTF8String &name) override;
+  void notify_redisplay(const class DjVuImage * source) override;
+  void notify_relayout(const class DjVuImage * source) override;
 };
 
 DjVuImageNotifier::DjVuImageNotifier(DjVuInterface *notifier)

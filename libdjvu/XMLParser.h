@@ -65,7 +65,6 @@
 // From: Leon Bottou, 1/31/2002
 // This is purely Lizardtech stuff.
 
-#include "DjVuOverride.h"
 #include "GContainer.h"
 #include "GURL.h"
 
@@ -94,7 +93,7 @@ public:
     void *,const GUTF8String &value,const GP<DjVuImage> &);
 protected:
   lt_XMLParser(void);
-  ~lt_XMLParser() DJVU_OVERRIDE;
+  ~lt_XMLParser() override;
 public:
   static GP<lt_XMLParser> create(void);
   /// Parse the specified bytestream.

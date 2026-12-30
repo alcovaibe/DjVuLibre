@@ -61,7 +61,6 @@
 #endif
 
 #include "DataPool.h"
-#include "DjVuOverride.h"
 #include "IFFByteStream.h"
 #include "GString.h"
 #include "GOS.h"
@@ -122,7 +121,7 @@ public:
   int	del_pool(GP<DataPool> &pool);
   
   OpenFiles_File(const GURL &url, GP<DataPool> &pool);
-  ~OpenFiles_File(void) DJVU_OVERRIDE;
+  ~OpenFiles_File(void) override;
   void clear_stream(void);
 };
 
@@ -682,7 +681,7 @@ public:
    Reader() : reenter_flag(false), offset(0), size(-1){};
    Reader(int offset_in, int size_in=-1) :
    reenter_flag(false), offset(offset_in), size(size_in) {};
-   ~Reader() DJVU_OVERRIDE {};
+   ~Reader() override {};
 };
 
 class DataPool::Trigger : public GPEnabled
@@ -700,7 +699,7 @@ public:
 //   void (* xcallback)(GP<GPEnabled> &), GP<GPEnabled> xcl_data) :
    void (* xcallback)(void *), void *xcl_data) :
       start(xstart), length(xlength), callback(xcallback), cl_data(xcl_data) {};
-   ~Trigger() DJVU_OVERRIDE {};
+   ~Trigger() override {};
 };
 
 class DataPool::Counter
@@ -1651,12 +1650,12 @@ class PoolByteStream : public ByteStream
 {
 public:
    PoolByteStream(GP<DataPool> data_pool);
-   ~PoolByteStream() DJVU_OVERRIDE {};
+   ~PoolByteStream() override {};
 
-   size_t read(void *buffer, size_t size) DJVU_OVERRIDE;
-   size_t write(const void *buffer, size_t size) DJVU_OVERRIDE;
-   long tell(void) const DJVU_OVERRIDE;
-   int seek(long offset, int whence = SEEK_SET, bool nothrow=false) DJVU_OVERRIDE;
+   size_t read(void *buffer, size_t size) override;
+   size_t write(const void *buffer, size_t size) override;
+   long tell(void) const override;
+   int seek(long offset, int whence = SEEK_SET, bool nothrow=false) override;
 private:
       // Don't make data_pool GP<>. The problem is that DataPool creates
       // and soon destroys this ByteStream from the constructor. Since
@@ -1685,6 +1684,22 @@ PoolByteStream::PoolByteStream(GP<DataPool> xdata_pool) :
       // constructor (get_count()==0) there is no need to secure at all.
    if (data_pool->get_count()) data_pool_lock=data_pool;
 }
+
+#if defined(__MINGW32__) && defined(__clang__)
+// These two implementation types are local to this translation unit.
+// Keep their C++98 out-of-line entry points in LLVM-MinGW DLLs.
+__attribute__((used, optnone)) static void
+retain_pool_destructor(DataPool::BlockList *blocks)
+{
+  blocks->~BlockList();
+}
+
+__attribute__((used, optnone)) static PoolByteStream *
+retain_pool_constructor(GP<DataPool> pool)
+{
+  return new PoolByteStream(pool);
+}
+#endif
 
 size_t
 PoolByteStream::read(void *data, size_t size)

@@ -162,7 +162,6 @@
 //@{
 
 
-#include "DjVuOverride.h"
 #include "GSmartPointer.h"
 #include "ZPCodec.h"
 
@@ -273,7 +272,7 @@ public:
       and \Ref{encode_chunk}. */
   static GP<IW44Image> create_encode(const ImageType itype=COLOR);
   // virtual destructor
-  ~IW44Image() DJVU_OVERRIDE;
+  ~IW44Image() override;
   /** Initializes an IWBitmap with image #bm#.  This constructor
       performs the wavelet decomposition of image #bm# and records the
       corresponding wavelet coefficient.  Argument #mask# is an optional
@@ -405,56 +404,56 @@ protected:
   IWBitmap(void);
 public:
   //x virtual destructor
-  ~IWBitmap() DJVU_OVERRIDE;
+  ~IWBitmap() override;
   //x ACCESS
   /*x Reconstructs the complete image.  The reconstructed image
       is then returned as a GBitmap object. */
-  GP<GBitmap> get_bitmap(void) DJVU_OVERRIDE;
+  GP<GBitmap> get_bitmap(void) override;
   /*x Reconstructs a segment of the image at a given scale.  The subsampling
       ratio #subsample# must be a power of two between #1# and #32#.  Argument
       #rect# specifies which segment of the subsampled image should be
       reconstructed.  The reconstructed image is returned as a GBitmap object
       whose size is equal to the size of the rectangle #rect#. */
-  GP<GBitmap> get_bitmap(int subsample, const GRect &rect) DJVU_OVERRIDE;
+  GP<GBitmap> get_bitmap(int subsample, const GRect &rect) override;
   /*x Returns the amount of memory used by the wavelet coefficients.  This
       amount of memory is expressed in bytes. */
-  unsigned int get_memory_usage(void) const DJVU_OVERRIDE;
+  unsigned int get_memory_usage(void) const override;
   /*x Returns the filling ratio of the internal data structure.  Wavelet
       coefficients are stored in a sparse array.  This function tells what
       percentage of bins have been effectively allocated. */
-  int get_percent_memory(void) const DJVU_OVERRIDE;
+  int get_percent_memory(void) const override;
   // DECODER
   /*x Decodes one data chunk from ByteStream #bs#.  Successive calls to
       #decode_chunk# decode successive chunks.  You must call #close_codec#
       after decoding the last chunk of a file.  Note that function
       #get_bitmap# and #decode_chunk# may be called simultaneously from two
       execution threads. */
-  int  decode_chunk(GP<ByteStream> gbs) DJVU_OVERRIDE;
+  int  decode_chunk(GP<ByteStream> gbs) override;
   /*x Reads a DjVu IW44 file as a gray level image.  This function enters a
       composite chunk (identifier #FORM:BM44#), and decodes a maximum of
       #maxchunks# data chunks (identifier #BM44#).  Data for each chunk is
       processed using the function #decode_chunk#. */
-  void decode_iff(IFFByteStream &iff, int maxchunks=999) DJVU_OVERRIDE;
+  void decode_iff(IFFByteStream &iff, int maxchunks=999) override;
   // MISCELLANEOUS
   /*x Resets the encoder/decoder state.  The first call to #decode_chunk# or
       #encode_chunk# initializes the coder for encoding or decoding.  Function
       #close_codec# must be called after processing the last chunk in order to
       reset the coder and release the associated memory. */
-  void close_codec(void) DJVU_OVERRIDE;
+  void close_codec(void) override;
   /*x Returns the chunk serial number.  This function returns the serial
       number of the last chunk encoded with #encode_chunk# or decoded with
       #decode_chunk#. The first chunk always has serial number #1#. Successive
       chunks have increasing serial numbers.  Value #0# is returned if this
       function is called before calling #encode_chunk# or #decode_chunk# or
       after calling #close_codec#. */
-  int get_serial(void) DJVU_OVERRIDE;
+  int get_serial(void) override;
   /*x Sets the #dbfrac# parameter.  This function can be called before
       encoding the first IW44 data chunk.  Parameter #frac# modifies the
       decibel estimation algorithm in such a way that the decibel target only
       pertains to the average error of the fraction #frac# of the most
       misrepresented 32x32 pixel blocks.  Setting arguments #frac# to #1.0#
       restores the normal behavior.  */
-  void parm_dbfrac(float frac) DJVU_OVERRIDE;
+  void parm_dbfrac(float frac) override;
 private:
   Codec *ycodec;
 };
@@ -483,61 +482,61 @@ protected:
   IWPixmap(void);
 public:
   // virtual destructor
-  ~IWPixmap() DJVU_OVERRIDE;
+  ~IWPixmap() override;
   // ACCESS
   /*x Reconstructs the complete image.  The reconstructed image
       is then returned as a GPixmap object. */
-  GP<GPixmap> get_pixmap(void) DJVU_OVERRIDE;
+  GP<GPixmap> get_pixmap(void) override;
   /*x Reconstructs a segment of the image at a given scale.  The subsampling
       ratio #subsample# must be a power of two between #1# and #32#.  Argument
       #rect# specifies which segment of the subsampled image should be
       reconstructed.  The reconstructed image is returned as a GPixmap object
       whose size is equal to the size of the rectangle #rect#. */
-  GP<GPixmap> get_pixmap(int subsample, const GRect &rect) DJVU_OVERRIDE;
+  GP<GPixmap> get_pixmap(int subsample, const GRect &rect) override;
   /*x Returns the amount of memory used by the wavelet coefficients.  This
       amount of memory is expressed in bytes. */
-  unsigned int get_memory_usage(void) const DJVU_OVERRIDE;
+  unsigned int get_memory_usage(void) const override;
   /*x Returns the filling ratio of the internal data structure.  Wavelet
       coefficients are stored in a sparse array.  This function tells what
       percentage of bins have been effectively allocated. */
-  int get_percent_memory(void) const DJVU_OVERRIDE;
+  int get_percent_memory(void) const override;
   // DECODER
   /*x Decodes one data chunk from ByteStream #bs#.  Successive calls to
       #decode_chunk# decode successive chunks.  You must call #close_codec#
       after decoding the last chunk of a file.  Note that function
       #get_bitmap# and #decode_chunk# may be called simultaneously from two
       execution threads. */
-  int  decode_chunk(GP<ByteStream> gbs) DJVU_OVERRIDE;
+  int  decode_chunk(GP<ByteStream> gbs) override;
   /*x Reads a DjVu IW44 file as a color image.  This function enters a
       composite chunk (identifier #FORM:PM44# or #FORM:BM44#), and decodes a
       maximum of #maxchunks# data chunks (identifier #PM44# or #BM44#).  Data
       for each chunk is processed using the function #decode_chunk#. */
-  void decode_iff(IFFByteStream &iff, int maxchunks=999) DJVU_OVERRIDE;
+  void decode_iff(IFFByteStream &iff, int maxchunks=999) override;
   // MISCELLANEOUS
   /*x Resets the encoder/decoder state.  The first call to #decode_chunk# or
       #encode_chunk# initializes the coder for encoding or decoding.  Function
       #close_codec# must be called after processing the last chunk in order to
       reset the coder and release the associated memory. */
-  void close_codec(void) DJVU_OVERRIDE;
+  void close_codec(void) override;
   /*x Returns the chunk serial number.  This function returns the serial
       number of the last chunk encoded with #encode_chunk# or decoded with
       #decode_chunk#. The first chunk always has serial number #1#. Successive
       chunks have increasing serial numbers.  Value #0# is returned if this
       function is called before calling #encode_chunk# or #decode_chunk# or
       after calling #close_codec#. */
-  int  get_serial(void) DJVU_OVERRIDE;
+  int  get_serial(void) override;
   /*x Sets the chrominance delay parameter.  This function can be called
       before encoding the first IW44 data chunk.  Parameter #parm# is an
       encoding delay which reduces the bitrate associated with the
       chrominance information. The default chrominance encoding delay is 10. */
-  int  parm_crcbdelay(const int parm) DJVU_OVERRIDE;
+  int  parm_crcbdelay(const int parm) override;
   /*x Sets the #dbfrac# parameter.  This function can be called before
       encoding the first IW44 data chunk.  Parameter #frac# modifies the
       decibel estimation algorithm in such a way that the decibel target only
       pertains to the average error of the fraction #frac# of the most
       misrepresented 32x32 pixel blocks.  Setting arguments #frac# to #1.0#
       restores the normal behavior.  */
-  void parm_dbfrac(float frac) DJVU_OVERRIDE;
+  void parm_dbfrac(float frac) override;
 protected:
   // Parameter
   int   crcb_delay;

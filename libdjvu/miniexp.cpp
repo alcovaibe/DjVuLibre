@@ -35,7 +35,6 @@
 #define MINIEXP_IMPLEMENTATION
 
 #include "miniexp.h"
-#include "DjVuOverride.h"
 
 #ifdef HAVE_NAMESPACES
 # define BEGIN_ANONYMOUS_NAMESPACE namespace {
@@ -966,11 +965,11 @@ class ministring_t : public miniobj_t
 {
   MINIOBJ_DECLARE(ministring_t,miniobj_t,"string");
 public:
-  ~ministring_t() DJVU_OVERRIDE;
+  ~ministring_t() override;
   ministring_t(size_t len, const char *s);
   ministring_t(size_t len, char *s, bool steal);
   operator const char*() const { return s; }
-  bool stringp(const char* &s, size_t &l) const DJVU_OVERRIDE;
+  bool stringp(const char* &s, size_t &l) const override;
 private:
   char *s;
   size_t l;
@@ -1209,8 +1208,8 @@ class minifloat_t : public miniobj_t
 public:
   minifloat_t(double x) : val(x) {}
   operator double() const { return val; }
-  char *pname() const DJVU_OVERRIDE;
-  bool doublep(double &d) const DJVU_OVERRIDE { d=val; return true; }
+  char *pname() const override;
+  bool doublep(double &d) const override { d=val; return true; }
 private:
   double val;
 };
@@ -1583,9 +1582,9 @@ struct pprinter_t : public printer_t
   int width;
   minivar_t l;
   pprinter_t(miniexp_io_t *io) : printer_t(io) {}
-  miniexp_t begin() DJVU_OVERRIDE;
-  bool newline() DJVU_OVERRIDE;
-  void end(miniexp_t) DJVU_OVERRIDE;
+  miniexp_t begin() override;
+  bool newline() override;
+  void end(miniexp_t) override;
 };
 
 miniexp_t 

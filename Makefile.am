@@ -80,9 +80,15 @@ EXTRA_DIST += docs/master2/dependencies.md
 EXTRA_DIST += tests/master2/save-job.c
 EXTRA_DIST += tests/master2/xml-session.cpp
 
-check_PROGRAMS = tests/master2/decoder-limits tests/master2/field-groups \
+EXTRA_DIST += docs/master2/cxx11.md tests/master2/abi-check.py
+
+check_PROGRAMS = tests/master2/cxx11 tests/master2/decoder-limits tests/master2/field-groups \
  tests/master2/page-operations tests/master2/override-dispatch \
  tests/master2/header-dispatch
+
+tests_master2_cxx11_SOURCES = tests/master2/cxx11.cpp
+tests_master2_cxx11_CPPFLAGS = -I$(top_srcdir)
+tests_master2_cxx11_LDADD = libdjvu/libdjvulibre.la
 
 tests_master2_header_dispatch_SOURCES = tests/master2/header-dispatch.cpp
 tests_master2_header_dispatch_CPPFLAGS = -I$(top_srcdir)/libdjvu
@@ -104,8 +110,11 @@ tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)
 tests_master2_decoder_limits_LDADD = libdjvu/libdjvulibre.la $(JPEG_LIBS)
 
+EXTRA_DIST += docs/master2/analysis-tools.md tests/master2/analysis-requirements.txt
+
 check-local: $(check_PROGRAMS)
 	if test "x$(build)" = "x$(host)"; then \
+	  ./tests/master2/cxx11$(EXEEXT) || exit 1; \
 	  ./tests/master2/decoder-limits$(EXEEXT) || exit 1; \
 	  ./tests/master2/field-groups$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  ./tests/master2/page-operations$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \

@@ -10,7 +10,7 @@ minilisp: minilisp.o miniexp.o
 minilisp.o: minilisp.cpp ${MINIEXPH}
 	${CXX} ${CXXFLAGS} -I${MINIEXPDIR} -o minilisp.o -c minilisp.cpp
 
-miniexp.o: ${MINIEXPC} ${MINIEXPH} ${MINIEXPDIR}/DjVuOverride.h
+miniexp.o: ${MINIEXPC} ${MINIEXPH}
 	${CXX} ${CXXFLAGS} -I${MINIEXPDIR} -o miniexp.o -c ${MINIEXPC}
 
 distclean clean: 

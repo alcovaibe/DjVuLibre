@@ -63,7 +63,6 @@
 #endif
 
 
-#include "DjVuOverride.h"
 #include "GSmartPointer.h"
 #ifndef NDEBUG
 #include "GException.h"
@@ -133,7 +132,7 @@ protected:
   GBitmap(const GBitmap &ref, const GRect &rect, int border=0);
   GBitmap(ByteStream &ref, int border=0);
 public:
-  ~GBitmap() DJVU_OVERRIDE;
+  ~GBitmap() override;
   void destroy(void);
   /** @name Construction. */
   //@{

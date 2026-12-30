@@ -103,7 +103,6 @@
 
 
 
-#include "DjVuOverride.h"
 #include "DjVuFile.h"
 #include "DjVuAnno.h"
 #include "GRect.h"
@@ -413,7 +412,7 @@ public:
   //@}
 
   // Inherited from DjVuPort.
-  void notify_chunk_done(const DjVuPort *, const GUTF8String &name) DJVU_OVERRIDE;
+  void notify_chunk_done(const DjVuPort *, const GUTF8String &name) override;
 
   // SUPERSEDED
   GP<GPixmap>  get_pixmap(const GRect &r, int s=1, double g=0) const;

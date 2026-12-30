@@ -63,7 +63,6 @@
 #endif
 
 
-#include "DjVuOverride.h"
 #include "DjVuInfo.h"
 #include "DjVuPalette.h"
 #include "DjVuPort.h"
@@ -242,7 +241,7 @@ protected:
       /** Default constructor.  Must follow with an init() */
    DjVuFile(void);
 public:
-   ~DjVuFile(void) DJVU_OVERRIDE;
+   ~DjVuFile(void) override;
 
       /** Initializes a #DjVuFile# object. This is a simplified initializer,
 	  which is not supposed to be used for decoding or creating
@@ -606,10 +605,10 @@ public:
    void			rebuild_data_pool(void);
 
       // Functions inherited from DjVuPort
-   bool		inherits(const GUTF8String &class_name) const DJVU_OVERRIDE;
-   void		notify_chunk_done(const DjVuPort * source, const GUTF8String &name) DJVU_OVERRIDE;
+   bool		inherits(const GUTF8String &class_name) const override;
+   void		notify_chunk_done(const DjVuPort * source, const GUTF8String &name) override;
    void		notify_file_flags_changed(const DjVuFile * source,
-						  long set_mask, long clr_mask) DJVU_OVERRIDE;
+						  long set_mask, long clr_mask) override;
    virtual void		set_recover_errors(const ErrorRecoveryAction=ABORT);
    virtual void		set_verbose_eof(const bool verbose_eof=true);
    virtual void		report_error(const GException &ex,const bool=true);

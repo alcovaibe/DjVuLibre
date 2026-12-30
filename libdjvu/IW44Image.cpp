@@ -70,7 +70,6 @@
 // -------------------^  not my spelling mistake (Leon Bottou)
 
 #include "IW44Image.h"
-#include "DjVuOverride.h"
 #include "DecodeLimits.h"
 #include "ZPCodec.h"
 #include "GBitmap.h"
@@ -138,7 +137,7 @@ public:
   // Construction
   Decode(IW44Image::Map &map) : Codec(map) {}
   // Coding
-  int code_slice(ZPCodec &zp) DJVU_OVERRIDE;
+  int code_slice(ZPCodec &zp) override;
 };
 
 //////////////////////////////////////////////////////

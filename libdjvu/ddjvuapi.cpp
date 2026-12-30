@@ -88,7 +88,6 @@ using namespace DJVU;
 #endif
 
 #include "GException.h"
-#include "DjVuOverride.h"
 #include "GSmartPointer.h"
 #include "GThreads.h"
 #include "GContainer.h"
@@ -169,9 +168,9 @@ struct DJVUNS ddjvu_job_s : public DjVuPort
   bool released;
   ddjvu_job_s();
   // virtual port functions:
-  bool inherits(const GUTF8String&) const DJVU_OVERRIDE;
-  bool notify_error(const DjVuPort*, const GUTF8String&) DJVU_OVERRIDE;
-  bool notify_status(const DjVuPort*, const GUTF8String&) DJVU_OVERRIDE;
+  bool inherits(const GUTF8String&) const override;
+  bool notify_error(const DjVuPort*, const GUTF8String&) override;
+  bool notify_status(const DjVuPort*, const GUTF8String&) override;
   // default implementation of virtual job functions:
   virtual ddjvu_status_t status() {return DDJVU_JOB_NOTSTARTED;}
   virtual void release() {}
@@ -191,14 +190,14 @@ struct DJVUNS ddjvu_document_s : public ddjvu_job_s
   bool pageinfoflag;
   minivar_t protect;
   // virtual job functions:
-  ddjvu_status_t status() DJVU_OVERRIDE;
-  void release() DJVU_OVERRIDE;
+  ddjvu_status_t status() override;
+  void release() override;
   // virtual port functions:
-  bool inherits(const GUTF8String&) const DJVU_OVERRIDE;
-  bool notify_error(const DjVuPort*, const GUTF8String&) DJVU_OVERRIDE;
-  bool notify_status(const DjVuPort*, const GUTF8String&) DJVU_OVERRIDE;
-  void notify_doc_flags_changed(const DjVuDocument*, long, long) DJVU_OVERRIDE;
-  GP<DataPool> request_data(const DjVuPort*, const GURL&) DJVU_OVERRIDE;
+  bool inherits(const GUTF8String&) const override;
+  bool notify_error(const DjVuPort*, const GUTF8String&) override;
+  bool notify_status(const DjVuPort*, const GUTF8String&) override;
+  void notify_doc_flags_changed(const DjVuDocument*, long, long) override;
+  GP<DataPool> request_data(const DjVuPort*, const GURL&) override;
   static void callback(void *);
   bool want_pageinfo(void);
 };
@@ -210,16 +209,16 @@ struct DJVUNS ddjvu_page_s : public ddjvu_job_s
   bool pageinfoflag;            // was the first m_pageinfo sent?
   bool pagedoneflag;            // was the final m_pageinfo sent?
   // virtual job functions:
-  ddjvu_status_t status() DJVU_OVERRIDE;
-  void release() DJVU_OVERRIDE;
+  ddjvu_status_t status() override;
+  void release() override;
   // virtual port functions:
-  bool inherits(const GUTF8String&) const DJVU_OVERRIDE;
-  bool notify_error(const DjVuPort*, const GUTF8String&) DJVU_OVERRIDE;
-  bool notify_status(const DjVuPort*, const GUTF8String&) DJVU_OVERRIDE;
-  void notify_file_flags_changed(const DjVuFile*, long, long) DJVU_OVERRIDE;
-  void notify_relayout(const class DjVuImage*) DJVU_OVERRIDE;
-  void notify_redisplay(const class DjVuImage*) DJVU_OVERRIDE;
-  void notify_chunk_done(const DjVuPort*, const GUTF8String &) DJVU_OVERRIDE;
+  bool inherits(const GUTF8String&) const override;
+  bool notify_error(const DjVuPort*, const GUTF8String&) override;
+  bool notify_status(const DjVuPort*, const GUTF8String&) override;
+  void notify_file_flags_changed(const DjVuFile*, long, long) override;
+  void notify_relayout(const class DjVuImage*) override;
+  void notify_redisplay(const class DjVuImage*) override;
+  void notify_chunk_done(const DjVuPort*, const GUTF8String &) override;
   void sendmessages();
 };
 
@@ -2742,9 +2741,9 @@ struct DJVUNS ddjvu_runnablejob_s : public ddjvu_job_s
   // thread function
   virtual ddjvu_status_t run() = 0;
   // virtual port functions:
-  bool inherits(const GUTF8String&) const DJVU_OVERRIDE;
-  ddjvu_status_t status() DJVU_OVERRIDE;
-  void stop() DJVU_OVERRIDE;
+  bool inherits(const GUTF8String&) const override;
+  ddjvu_status_t status() override;
+  void stop() override;
 private:
   static void cbstart(void*);
 };
@@ -2850,9 +2849,9 @@ struct DJVUNS ddjvu_printjob_s : public ddjvu_runnablejob_s
   DjVuToPS printer;
   GUTF8String pages;
   GP<ByteStream> obs;
-  ddjvu_status_t run() DJVU_OVERRIDE;
+  ddjvu_status_t run() override;
   // virtual port functions:
-  bool inherits(const GUTF8String&) const DJVU_OVERRIDE;
+  bool inherits(const GUTF8String&) const override;
   // progress
   static void cbrefresh(void*);
   static void cbprogress(double, void*);
@@ -3204,10 +3203,10 @@ struct DJVUNS ddjvu_savejob_s : public ddjvu_runnablejob_s
   SaveComponents components;
   GMonitor monitor;
   // thread routine
-  ddjvu_status_t run() DJVU_OVERRIDE;
+  ddjvu_status_t run() override;
   // virtual port functions:
-  bool inherits(const GUTF8String&) const DJVU_OVERRIDE;
-  void notify_file_flags_changed(const DjVuFile*, long, long) DJVU_OVERRIDE;
+  bool inherits(const GUTF8String&) const override;
+  void notify_file_flags_changed(const DjVuFile*, long, long) override;
   // helpers
   bool parse_pagespec(const char *s, int npages, bool *flags);
   void mark_included_files(DjVuFile *file);

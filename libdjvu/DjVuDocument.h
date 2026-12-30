@@ -63,7 +63,6 @@
 #endif
 
 
-#include "DjVuOverride.h"
 #include "DjVuPort.h"
 
 #ifdef HAVE_NAMESPACES
@@ -258,7 +257,7 @@ protected:
 public:
 
      /// Virtual Destructor
-   ~DjVuDocument(void) DJVU_OVERRIDE;
+   ~DjVuDocument(void) override;
 
       /** Initializes the #DjVuDocument# object using an existing document.
           This function should be called once after creating the object.
@@ -792,14 +791,14 @@ public:
                      int flags, int page = -1) const;
 
       /// Returns TRUE if #class_name# is #"DjVuDocument"# or #"DjVuPort"#
-   bool		inherits(const GUTF8String &class_name) const DJVU_OVERRIDE;
+   bool		inherits(const GUTF8String &class_name) const override;
 
       /// Converts the specified id to a URL.
-   GURL		id_to_url(const DjVuPort * source, const GUTF8String &id) DJVU_OVERRIDE;
-   GP<DjVuFile>	id_to_file(const DjVuPort * source, const GUTF8String &id) DJVU_OVERRIDE;
-   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) DJVU_OVERRIDE;
+   GURL		id_to_url(const DjVuPort * source, const GUTF8String &id) override;
+   GP<DjVuFile>	id_to_file(const DjVuPort * source, const GUTF8String &id) override;
+   GP<DataPool>	request_data(const DjVuPort * source, const GURL & url) override;
    void		notify_file_flags_changed(const DjVuFile * source,
-			long set_mask, long clr_mask) DJVU_OVERRIDE;
+			long set_mask, long clr_mask) override;
 
    virtual GList<GURL>	get_url_names(void);
    virtual void 	set_recover_errors(ErrorRecoveryAction=ABORT);

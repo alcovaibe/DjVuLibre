@@ -87,7 +87,6 @@
 //@{
 
 
-#include "DjVuOverride.h"
 #include "GString.h"
 
 #ifdef HAVE_NAMESPACES
@@ -124,7 +123,7 @@ public:
 
       /// Creates an empty annotation object.
    static GP<DjVuANT> create(void) { return new DjVuANT; }
-   ~DjVuANT() DJVU_OVERRIDE;
+   ~DjVuANT() override;
 
       /** Background color. Is in #0x00RRBBGG# format. #0xffffffff# if
 	  there were no background color records in the annotation chunk. */

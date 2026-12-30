@@ -68,7 +68,6 @@
 // and added support for non I18N messages. 
 
 
-#include "DjVuOverride.h"
 #include "GString.h"
 
 #ifdef HAVE_NAMESPACES
@@ -170,7 +169,7 @@ public:
 
   /** Destructor: Does any necessary cleanup. Actions depend on how the message
       file is implemented. */
-  ~DjVuMessageLite() DJVU_OVERRIDE;
+  ~DjVuMessageLite() override;
 
   /// Lookup the relavent string and parse the message.
   GUTF8String LookUp( const GUTF8String & MessageList ) const;

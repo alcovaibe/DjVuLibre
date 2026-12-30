@@ -63,7 +63,6 @@
 #endif
 
 
-#include "DjVuOverride.h"
 #include "GString.h"
 #include "GThreads.h"
 #include "GURL.h"
@@ -142,7 +141,7 @@ public:
    static GP<DjVuNavDir> create(ByteStream & str, const GURL &dir_url)
    { return new DjVuNavDir(str,dir_url); }
 
-   ~DjVuNavDir(void) DJVU_OVERRIDE {};
+   ~DjVuNavDir(void) override {};
 
       /// Decodes the directory contents from the given \Ref{ByteStream}
    void		decode(ByteStream & str);

@@ -63,7 +63,6 @@
 #endif
 
 
-#include "DjVuOverride.h"
 #include "DjVuPort.h"
 
 #ifdef HAVE_NAMESPACES
@@ -101,10 +100,10 @@ public:
   GURL set_stream(GP<ByteStream>);
 
      /// Append all error messages to the list
-  bool notify_error(const DjVuPort * source, const GUTF8String & msg) DJVU_OVERRIDE;
+  bool notify_error(const DjVuPort * source, const GUTF8String & msg) override;
 
      /// Append all status messages to the list
-  bool notify_status(const DjVuPort * source, const GUTF8String & msg) DJVU_OVERRIDE;
+  bool notify_status(const DjVuPort * source, const GUTF8String & msg) override;
 
      /// Add a new class to have its messages redirected here.
   inline void connect( const DjVuPort &port);
@@ -136,7 +135,7 @@ public:
      /** This gets the data.  We can't use the simple port's request
        data since we want to allow the user to specify the ByteStream. */
   GP<DataPool> request_data (
-    const DjVuPort * source, const GURL & url ) DJVU_OVERRIDE;
+    const DjVuPort * source, const GURL & url ) override;
 
 private:
   GURL pool_url;

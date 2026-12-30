@@ -108,7 +108,7 @@ For example, the expression `this->inc_files_list` becomes
 | `DjVuDocument` | 18 | `properties.type`, `services.cache`, `legacy.directory`, `pending.thumbnails`, `worker.thread` |
 | `DjVuFile` | 10 | `state.source.url`, `state.includes.files`, `state.anno_lock`, `state.chunks_number` |
 
-The layout command below first compiles C++98 subclasses against both
+The layout command below first compiles C++11 subclasses against both
 sets of headers with access control enabled. Each subclass must reach
 every listed member. The separate offset check also covers private
 members. The installed C headers require no migration.
