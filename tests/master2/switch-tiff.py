@@ -56,6 +56,19 @@ def colors():
     print("PASS TIFF photometric selection, both alpha modes, CMYK, palette and gray")
 
 
+def jpeg_strips():
+    for mode in ("RGB", "L"):
+        image = Image.frombytes(mode, (32, 24), bytes(range(256)) * (3 * len(mode)))
+        image.save("strips.tif")
+        for options in ([], ["-q", "88"]):
+            obj, = convert("strips.tif", "-n", "-j", *options)
+            assert obj["/Filter"] == "/DCTDecode"
+            with Image.open(io.BytesIO(obj.get_data())) as decoded:
+                decoded.load()
+                assert decoded.mode == mode and decoded.size == image.size
+    print("PASS JPEG strip encoding, RGB and gray, default and explicit quality")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path, help="directory containing config.h")
@@ -68,3 +81,4 @@ if __name__ == "__main__":
             compile_converter(args.baseline.resolve(), build, Path(work) / "reference")
         os.chdir(work)
         colors()
+        jpeg_strips()

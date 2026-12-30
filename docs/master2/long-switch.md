@@ -115,3 +115,12 @@ four-channel indexed TIFF path lacks a representative sample.
 ```sh
 python3 tests/master2/switch-tiff.py "$BUILD" --baseline "$BASE"
 ```
+
+## Split JPEG strip configuration around codec selection
+
+[tiff2pdf.c, line 2844](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/tiff2pdf.c#L2844)
+had a 45-line JPEG strip case. Copy YCbCr sampling and reference
+levels first, enable JPEG, then set the table mode, color conversion and
+quality. The caller retains its original buffer cleanup on codec failure.
+The converter check above now decodes RGB and gray JPEG streams with
+default quality and quality 88 and compares the PDFs with 46a91b3.
