@@ -90,50 +90,68 @@ DjVmDir::File::create(const GUTF8String &load_name,
   return file;
 }
 
+// Keep the historic byte escaping for names that cannot make a round
+// trip through the native character set.
+static GUTF8String
+escaped_component_name(const GUTF8String &value)
+{
+  static const char hex[] = "0123456789ABCDEF";
+  char *buf;
+  GPBuffer<char> storage(buf, 2 * value.length() + 1);
+  char *out = buf;
+  int i = 0;
+  char c = value[i++];
+  while (c)
+    {
+      int len = value.nextChar(i) - i;
+      if (len > 1 || (len == 1 && (c & 0x80)))
+        {
+          do
+            {
+              *out++ = hex[(c >> 4) & 0xf];
+              *out++ = hex[c & 0xf];
+              c = value[i++];
+            }
+          while (c && --len > 0);
+        }
+      else
+        {
+          *out++ = c;
+          c = value[i++];
+        }
+    }
+  *out = 0;
+  return GUTF8String(buf);
+}
+
+static bool
+native_component_name(const GUTF8String &value)
+{
+  return GUTF8String(GNativeString(value)) == value;
+}
+
 const GUTF8String &
 DjVmDir::File::check_save_name(const bool xis_bundled)
 {
-  if(!xis_bundled && !valid_name)
-  {
-    GUTF8String retval=name.length()?name:id;
-    if(GUTF8String(GNativeString(retval)) != retval)
+  if (!xis_bundled && !valid_name)
     {
-      const_cast<bool &>(valid_name)=true;
-      char *buf;
-      GPBuffer<char> gbuf(buf,2*retval.length()+1);
-      char *s=buf;
-      int i=0;
-      for(char c=retval[i++];c;)
-      {
-        static const char hex[]="0123456789ABCDEF";
-        int len=retval.nextChar(i)-i;
-        if(len>1 || ((len == 1)&&(c&0x80)))
+      const GUTF8String &current = get_save_name();
+      const bool native = native_component_name(current);
+      valid_name = true;
+      if (!native)
         {
-          do
-          {
-            s++[0]=hex[(c>>4)&0xf];
-            s++[0]=hex[(c&0xf)];
-            c=retval[i++];
-          } while(c && ((--len) > 0));
-        }else
-        {
-          s++[0]=c;
-          c=retval[i++];
+          const GUTF8String escaped = escaped_component_name(current);
+          oldname = current;
+          name = escaped;
         }
-      }
-      s++[0]=0;
-      oldname=retval;
-      name=buf;
     }
-    const_cast<bool &>(valid_name)=true;
-  }
-  return *(name.length()?&name:&id);
+  return get_save_name();
 }
 
 const GUTF8String &
 DjVmDir::File::get_save_name(void) const
 {
-  return *(name.length()?&name:&id);
+  return name.length() ? name : id;
 }
 
 GUTF8String
@@ -160,31 +178,26 @@ DjVmDir::File::set_load_name(const GUTF8String &xid)
   id=safe_component(xid);
 }
 
+static GUTF8String
+component_save_name(const GUTF8String &id, const GUTF8String &requested)
+{
+  if (!requested.length())
+    {
+      const GURL url = GURL::UTF8(id);
+      return url.is_valid() ? url.fname() : id;
+    }
+  GURL url = GURL::UTF8(requested);
+  if (!url.is_valid())
+    url = GURL::Filename::UTF8(requested);
+  return url.fname();
+}
+
 void
 DjVmDir::File::set_save_name(const GUTF8String &xname)
 {
-  GURL url;
-  valid_name=false;
-  if(!xname.length())
-  {
-    GURL url=GURL::UTF8(id);
-    if(!url.is_valid())
-    {
-      name=id;
-    }else
-    {
-      name=url.fname();
-    }
-  }else
-  {
-    GURL url=GURL::UTF8(xname);
-    if(!url.is_valid())
-    {
-      url=GURL::Filename::UTF8(xname);
-    }
-    name=url.fname();
-  }
-  oldname="";
+  valid_name = false;
+  name = component_save_name(id, xname);
+  oldname = "";
 }
 
 /* DjVmDir::File */

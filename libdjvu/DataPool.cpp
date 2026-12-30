@@ -307,6 +307,84 @@ DataPool::OpenFiles::close_all(void)
 //******************************** FCPools ***********************************
 //****************************************************************************
 
+// Keep each URL's pools and their recursive lock together. Only FCPools
+// controls the lock scope and inspects a DataPool's private byte range.
+struct FilePoolRegistry
+{
+  GMap<GURL, GPList<DataPool> > files;
+  GCriticalSection lock;
+};
+
+namespace {
+// Releasing a reference can reenter the registry. Never carry a position
+// across a deletion, even when removing just one pool from a list.
+bool discard_unused_pool(FilePoolRegistry &registry)
+{
+  for (GPosition file = registry.files; file; ++file)
+    {
+      GPList<DataPool> &pools = registry.files[file];
+      if (pools.isempty())
+        {
+          registry.files.del(file);
+          return true;
+        }
+      for (GPosition pos = pools; pos; ++pos)
+        if (pools[pos]->get_count() < 2)
+          {
+            pools.del(pos);
+            return true;
+          }
+    }
+  return false;
+}
+
+void register_pool(FilePoolRegistry &registry, const GURL &url, const GP<DataPool> &pool)
+{
+  GPList<DataPool> &pools = registry.files[url];
+  if (!pools.contains(pool))
+    pools.append(pool);
+}
+
+void unregister_pool(FilePoolRegistry &registry, const GURL &url, const GP<DataPool> &pool)
+{
+  GPosition file = registry.files.contains(url);
+  if (!file)
+    return;
+  GPList<DataPool> &pools = registry.files[file];
+  GPosition pos;
+  while (pools.search(pool, pos))
+    pools.del(pos);
+  if (pools.isempty())
+    registry.files.del(file);
+}
+
+template<class Matches>
+GP<DataPool> find_pool(const FilePoolRegistry &registry, const GURL &url, Matches matches)
+{
+  const GPosition file = registry.files.contains(url);
+  if (file)
+    {
+      const GPList<DataPool> &pools = registry.files[file];
+      for (GPosition pos = pools; pos; ++pos)
+        if (matches(*pools[pos]))
+          return pools[pos];
+    }
+  return GP<DataPool>();
+}
+
+void load_registered_pools(const FilePoolRegistry &registry, const GURL &url)
+{
+  const GPosition file = registry.files.contains(url);
+  if (file)
+    {
+      // load_file unregisters each pool, so iterate a snapshot.
+      const GPList<DataPool> pools = registry.files[file];
+      for (GPosition pos = pools; pos; ++pos)
+        pools[pos]->load_file();
+    }
+}
+} // namespace
+
 /** This class is used to maintain a list of DataPools connected to a file.
     It's important to have this list if we want to do something with this file
     like to modify it or just erase. Since any modifications of the file
@@ -316,8 +394,7 @@ DataPool::OpenFiles::close_all(void)
 class FCPools
 {
 private:
-   GMap<GURL, GPList<DataPool> >	map;	// GMap<GUTF8String, GPList<DataPool>> in fact
-   GCriticalSection		map_lock;
+   FilePoolRegistry registry;
 
    static FCPools	* global_ptr;
 public:
@@ -337,37 +414,14 @@ public:
 void
 FCPools::clean(void)
 {
-  GCriticalSectionLock lock(&map_lock);
-  static int count=0;
-  if(! count++)
-  {
-    bool restart = true;
-    while (restart)
-      {
-        restart = false;
-        for (GPosition posmap = map; posmap; ++posmap)
-          {
-            GPList<DataPool> *lst;
-            lst = & map[posmap];
-            if (lst->isempty())
-              {
-                map.del(posmap);
-                restart = true;
-                break;
-              }
-            for (GPosition poslst = *lst; poslst; ++poslst)
-              if ((*lst)[poslst]->get_count() < 2) 
-                {
-                  lst->del(poslst);
-                  restart = true;
-                  break;
-                }
-            if (restart)
-              break;
-          }
-      }
-  }
-  --count;
+  GCriticalSectionLock lock(&registry.lock);
+  static bool cleaning = false;
+  if (cleaning)
+    return;
+  cleaning = true;
+  while (discard_unused_pool(registry))
+    continue;
+  cleaning = false;
 }
 
 void
@@ -375,21 +429,9 @@ FCPools::add_pool(const GURL &url, GP<DataPool> pool)
 {
   DEBUG_MSG("FCPools::add_pool: url='" << url << "' pool=" << (void *)pool << "\n");
   DEBUG_MAKE_INDENT(3);
-  GCriticalSectionLock lock(&map_lock);
-
-   if (url.is_local_file_url())
-   {
-      GPList<DataPool> list;
-      GPosition pos(map.contains(url));
-      if (! pos)
-      {
-        map[url]=list;
-        pos=map.contains(url);
-      }
-      GPList<DataPool> &plist=map[pos];
-      if (!plist.contains(pool))
-        plist.append(pool);
-   }
+  GCriticalSectionLock lock(&registry.lock);
+  if (url.is_local_file_url())
+    register_pool(registry, url, pool);
   clean();
 }
 
@@ -398,27 +440,15 @@ FCPools::get_pool(const GURL &url, int start, int length)
 {
   DEBUG_MSG("FCPools::get_pool: url='" << url << "\n");
   DEBUG_MAKE_INDENT(3);
-  GP<DataPool> retval;
-  if (url.is_local_file_url())
-  {
-    GCriticalSectionLock lock(&map_lock);
-    GPosition pos(map.contains(url));
-    if (pos)
-    {
-      GPList<DataPool> &plist=map[pos];
-      for(pos=plist;pos;++pos)
-      {
-        DataPool &pool=*plist[pos];
-        if(start == pool.range.start && (length < 0 || (length == pool.range.length)))
-        {
-          retval=plist[pos];
-          break;
-        }
-      }
-    }
-    clean();
-  }
-  return retval;
+  if (!url.is_local_file_url())
+    return GP<DataPool>();
+  GCriticalSectionLock lock(&registry.lock);
+  // Retain the match while cleaning up the other entries.
+  GP<DataPool> result = find_pool(registry, url, [start, length](const DataPool &pool) {
+    return start == pool.range.start && (length < 0 || length == pool.range.length);
+  });
+  clean();
+  return result;
 }
 
 void
@@ -426,24 +456,10 @@ FCPools::del_pool(const GURL &url, GP<DataPool> pool)
 {
   DEBUG_MSG("FCPools::del_pool: url='" << url << "' pool=" << (void *)pool << "\n");
   DEBUG_MAKE_INDENT(3);
-  GCriticalSectionLock lock(&map_lock);
-
+  GCriticalSectionLock lock(&registry.lock);
   clean();
-   if (url.is_local_file_url())
-   {
-      GPosition pos;
-      if (map.contains(url, pos))
-      {
-	 GPList<DataPool> &list=map[pos];
-	 GPosition list_pos;
-	 while(list.search(pool, list_pos))
-	    list.del(list_pos);
-	 if (list.isempty())
-	 {
-	    map.del(pos);
-	 }
-      }
-   }
+  if (url.is_local_file_url())
+    unregister_pool(registry, url, pool);
 }
 
 void
@@ -451,21 +467,10 @@ FCPools::load_file(const GURL &url)
 {
   DEBUG_MSG("FCPools::load_file: url='" << url << "'\n");
   DEBUG_MAKE_INDENT(3);
-  GCriticalSectionLock lock(&map_lock);
-   
+  GCriticalSectionLock lock(&registry.lock);
   clean();
-   if (url.is_local_file_url())
-   {
-      GPosition pos;
-      if (map.contains(url, pos))
-      {
-	    // We make here a copy of the list because DataPool::load_file()
-	    // will call FCPools::del_pool(), which will modify the list
-	 GPList<DataPool> list=map[pos];
-	 for(GPosition list_pos=list;list_pos;++list_pos)
-	    list[list_pos]->load_file();
-      }
-   }
+  if (url.is_local_file_url())
+    load_registered_pools(registry, url);
 }
 
 FCPools	* FCPools::global_ptr;

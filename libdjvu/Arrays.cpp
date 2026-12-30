@@ -272,20 +272,21 @@ namespace DJVU {
 }
 #endif
 #endif
+static TArray<char>
+stream_snapshot(ByteStream &stream)
+{
+  const int size = stream.size();
+  if (size <= 0)
+    return TArray<char>(0, -1);
+  TArray<char> data(0, size - 1);
+  stream.readat((char *)data, size, 0);
+  return data;
+}
+
 TArray<char>
 ByteStream::get_data(void)
 {
-   const int s=size();
-   if(s > 0)
-   {
-     TArray<char> data(0, s-1);
-     readat((char*)data, s, 0);
-     return data;
-   }else
-   {
-     TArray<char> data(0, -1);
-     return data;
-   }
+  return stream_snapshot(*this);
 }
 
 #ifdef HAVE_NAMESPACES

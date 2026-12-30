@@ -308,10 +308,8 @@ class MemoryMapByteStream : public ByteStream::Static
 public:
   MemoryMapByteStream(void);
   ~MemoryMapByteStream() override;
-private:
   GUTF8String init(const int fd, const bool closeme);
   GUTF8String init(FILE *const f,const bool closeme);
-  friend class ByteStream;
 };
 #endif
 
@@ -432,38 +430,38 @@ ByteStream::format(const char *fmt, ... )
   return writestring(message);
 }
 
+static size_t
+write_text_bytes(ByteStream &out, const GBaseString &text)
+{
+  return out.writall((const char *)text, text.length());
+}
+
+// RAW preserves the supplied bytes. AUTO adopts the encoding only after a
+// successful first write. A fixed encoding converts mismatched input.
+template<class String>
+static size_t
+write_encoded(ByteStream &out, const String &text, ByteStream::codepage_type encoding)
+{
+  if (out.cp == ByteStream::UTF8 && encoding == ByteStream::NATIVE)
+    return write_text_bytes(out, text.getNative2UTF8());
+  if (out.cp == ByteStream::NATIVE && encoding == ByteStream::UTF8)
+    return write_text_bytes(out, text.getUTF82Native());
+  const size_t count = write_text_bytes(out, text);
+  if (out.cp == ByteStream::AUTO)
+    out.cp = encoding;
+  return count;
+}
+
 size_t
 ByteStream::writestring(const GNativeString &s)
 {
-  int retval;
-  if(cp != UTF8)
-  {
-    retval=writall((const char *)s,s.length());
-    if(cp == AUTO)
-      cp=NATIVE; // Avoid mixing string types.
-  }else
-  { 
-    const GUTF8String msg(s.getNative2UTF8());
-    retval=writall((const char *)msg,msg.length());
-  }
-  return retval;
+  return write_encoded(*this, s, NATIVE);
 }
 
 size_t
 ByteStream::writestring(const GUTF8String &s)
 {
-  int retval;
-  if(cp != NATIVE)
-  {
-    retval=writall((const char *)s,s.length());
-    if(cp == AUTO)
-      cp=UTF8; // Avoid mixing string types.
-  }else
-  { 
-    const GNativeString msg(s.getUTF82Native());
-    retval=writall((const char *)msg,msg.length());
-  }
-  return retval;
+  return write_encoded(*this, s, UTF8);
 }
 
 size_t 
@@ -482,30 +480,31 @@ ByteStream::writall(const void *buffer, size_t size)
   return total;
 }
 
-size_t 
-ByteStream::copy(ByteStream &bsfrom, size_t size)
+static size_t
+copy_bytes(ByteStream &to, ByteStream &from, size_t limit)
 {
-  size_t total = 0;
-  const size_t max_buffer_size=200*1024;
-  const size_t buffer_size=(size>0 && size<max_buffer_size)?size:max_buffer_size;
+  const size_t block = 200 * 1024;
+  const size_t capacity = limit && limit < block ? limit : block;
   char *buffer;
-  GPBuffer<char> gbuf(buffer,buffer_size);
-  for(;;)
+  GPBuffer<char> storage(buffer, capacity);
+  size_t total = 0;
+  while (!limit || total < limit)
     {
-      size_t bytes = buffer_size;
-      if (size>0 && bytes+total>size)
-        bytes = size - total;
-      if (bytes == 0)
+      const size_t size = limit && limit - total < capacity ? limit - total : capacity;
+      const size_t bytes = from.read(buffer, size);
+      if (!bytes)
         break;
-      bytes = bsfrom.read((void*)buffer, bytes);
-      if (bytes == 0)
-        break;
-      writall((void*)buffer, bytes);
+      to.writall(buffer, bytes);
       total += bytes;
     }
   return total;
 }
 
+size_t
+ByteStream::copy(ByteStream &bsfrom, size_t size)
+{
+  return copy_bytes(*this, bsfrom, size);
+}
 
 void 
 ByteStream::write8 (unsigned int card)
@@ -1041,100 +1040,114 @@ ByteStream::Static::tell(void) const
   return where;
 }
 
-GP<ByteStream>
-ByteStream::create(void)
+namespace {
+GP<ByteStream> memory_stream(const void *buffer, size_t size, bool copy)
 {
-  return new Memory();
+  if (!copy)
+    return new ByteStream::Static(buffer, size);
+  ByteStream::Memory *memory = new ByteStream::Memory();
+  GP<ByteStream> stream = memory;
+  if (size)
+    memory->init(buffer, size);
+  return stream;
 }
 
-GP<ByteStream>
-ByteStream::create(void const * const buffer, const size_t size)
+// Own the backend before initialization, including the exception path.
+template<class... Args>
+GP<ByteStream> open_stdio(const Args &...args)
 {
-  Memory *mbs=new Memory();
-  GP<ByteStream> retval=mbs;
-  mbs->init(buffer,size);
-  return retval;
+  ByteStream::Stdio *stdio_stream = new ByteStream::Stdio();
+  GP<ByteStream> stream = stdio_stream;
+  const GUTF8String error = stdio_stream->init(args...);
+  if (error.length())
+    G_THROW(error);
+  return stream;
 }
 
-GP<ByteStream>
-ByteStream::create(const GURL &url,char const * const xmode)
+GP<ByteStream> attach_stdio(FILE *file, const char *mode, bool owned)
 {
-  GP<ByteStream> retval;
-  const char *mode = ((xmode) ? xmode : "rb");
-#ifdef UNIX
-  if (!strcmp(mode,"rb")) 
-    {
-      int fd = urlopen(url,O_RDONLY,0777);
-      if (fd >= 0)
-        {
-#if HAS_MEMMAP && defined(S_IFREG)
-          struct stat buf;
-          if ( (fstat(fd, &buf) >= 0) && (buf.st_mode & S_IFREG) )
-            {
-              MemoryMapByteStream *rb = new MemoryMapByteStream();
-              retval = rb;
-              /* Keep the fd on failure: the fdopen() fallback below still
-                 needs it, and closing it here lets another thread reuse the
-                 number in between. A successful mmap holds its own reference,
-                 so the fd can go right away. */
-              GUTF8String errmessage = rb->init(fd,false);
-              if(errmessage.length())
-                retval=0;
-              else
-                close(fd);
-            }
-#endif
-          if (! retval)
-            {
-              FILE *f = fdopen(fd, mode);
-              if (f) 
-                {
-                  Stdio *sbs=new Stdio();
-                  retval=sbs;
-                  GUTF8String errmessage=sbs->init(f, mode, true);
-                  if(errmessage.length())
-                    retval=0;
-                }
-            }
-          if (! retval)
-            close(fd);
-        }     
-    }
-#endif
-  if (! retval)
-    {
-      Stdio *sbs=new Stdio();
-      retval=sbs;
-      GUTF8String errmessage=sbs->init(url, mode);
-      if(errmessage.length())
-        G_THROW(errmessage);
-    }
-  return retval;
-}
-
-GP<ByteStream>
-ByteStream::create(char const * const mode)
-{
-  GP<ByteStream> retval;
-  Stdio *sbs=new Stdio();
-  retval=sbs;
-  GUTF8String errmessage=sbs->init(mode?mode:"rb");
-  if(errmessage.length())
-  {
-    G_THROW(errmessage);
-  }
-  return retval;
+  return open_stdio(file, mode ? mode : "rb", owned);
 }
 
 #if HAS_MEMMAP
-static bool
-map_descriptor(int fd, const char *mode)
+bool map_descriptor(int fd, const char *mode)
 {
   if (mode)
     return GUTF8String("rb") == mode;
   return fd != 0 && fd != 1 && fd != 2;
 }
+
+GP<ByteStream> try_mapping(int fd)
+{
+  MemoryMapByteStream *mapped = new MemoryMapByteStream();
+  GP<ByteStream> stream = mapped;
+  // Only the caller knows who owns the descriptor. Keep it open for
+  // the stdio fallback on failure.
+  if (mapped->init(fd, false).length())
+    return 0;
+  return stream;
+}
 #endif
+
+#ifdef UNIX
+GP<ByteStream> open_readonly(const GURL &url)
+{
+  const int fd = urlopen(url, O_RDONLY, 0777);
+  if (fd < 0)
+    return 0;
+#if HAS_MEMMAP && defined(S_IFREG)
+  struct stat buf;
+  if (fstat(fd, &buf) >= 0 && (buf.st_mode & S_IFREG))
+    {
+      GP<ByteStream> mapped = try_mapping(fd);
+      if (mapped)
+        {
+          close(fd);
+          return mapped;
+        }
+    }
+#endif
+  FILE *file = fdopen(fd, "rb");
+  if (file)
+    return attach_stdio(file, "rb", true);
+  close(fd);
+  return 0;
+}
+#endif
+} // namespace
+
+GP<ByteStream>
+ByteStream::create(void)
+{
+  return memory_stream(nullptr, 0, true);
+}
+
+GP<ByteStream>
+ByteStream::create(void const * const buffer, const size_t size)
+{
+  return memory_stream(buffer, size, true);
+}
+
+GP<ByteStream>
+ByteStream::create(const GURL &url, char const * const xmode)
+{
+  const char *mode = xmode ? xmode : "rb";
+#ifdef UNIX
+  if (!strcmp(mode, "rb"))
+    {
+      GP<ByteStream> stream = open_readonly(url);
+      if (stream)
+        return stream;
+    }
+#endif
+  return open_stdio(url, mode);
+}
+
+GP<ByteStream>
+ByteStream::create(char const * const mode)
+{
+  return open_stdio(mode ? mode : "rb");
+}
 
 // Standard streams are borrowed only when the requested access is compatible.
 // All other descriptors are either transferred by the caller or duplicated.
@@ -1180,14 +1193,12 @@ ByteStream::create(const int fd, char const * const mode, const bool closeme)
 #if HAS_MEMMAP
   if (map_descriptor(fd, mode))
     {
-      MemoryMapByteStream *mapped = new MemoryMapByteStream();
-      GP<ByteStream> stream = mapped;
-      // The stdio fallback needs the same descriptor if mapping fails.
-      if (!mapped->init(fd, false).length())
+      GP<ByteStream> mapped = try_mapping(fd);
+      if (mapped)
         {
           if (closeme)
             close(fd);
-          return stream;
+          return mapped;
         }
     }
 #endif
@@ -1195,51 +1206,31 @@ ByteStream::create(const int fd, char const * const mode, const bool closeme)
   bool owned = closeme;
   FILE *file = open_descriptor(fd, access, owned);
   if (!file)
-    G_THROW( ERR_MSG("ByteStream.open_fail2") );
-  Stdio *stdio_stream = new Stdio();
-  GP<ByteStream> result = stdio_stream;
-  const GUTF8String error = stdio_stream->init(file, access, owned);
-  if (error.length())
-    G_THROW(error);
-  return result;
+    G_THROW(ERR_MSG("ByteStream.open_fail2"));
+  return attach_stdio(file, access, owned);
 }
 
 GP<ByteStream>
-ByteStream::create(FILE * const f,char const * const mode,const bool closeme)
+ByteStream::create(FILE * const f, char const * const mode, const bool closeme)
 {
-  GP<ByteStream> retval;
 #if HAS_MEMMAP
-  if (!mode || (GUTF8String("rb") == mode))
-  {
-    MemoryMapByteStream *rb=new MemoryMapByteStream();
-    retval=rb;
-    GUTF8String errmessage=rb->init(fileno(f),false);
-    if(errmessage.length())
+  if (!mode || !strcmp(mode, "rb"))
     {
-      retval=0;
-    }else
-    {
-      fclose(f);
+      GP<ByteStream> mapped = try_mapping(fileno(f));
+      if (mapped)
+        {
+          fclose(f);
+          return mapped;
+        }
     }
-  }
-  if(!retval)
 #endif
-  {
-    Stdio *sbs=new Stdio();
-    retval=sbs;
-    GUTF8String errmessage=sbs->init(f,mode?mode:"rb",closeme);
-    if(errmessage.length())
-    {
-      G_THROW(errmessage);
-    }
-  }
-  return retval;
+  return attach_stdio(f, mode, closeme);
 }
 
 GP<ByteStream>
-ByteStream::create_static(const void * buffer, size_t sz)
+ByteStream::create_static(const void *buffer, size_t sz)
 {
-  return new Static(buffer, sz);
+  return memory_stream(buffer, sz, false);
 }
 
 #if HAS_MEMMAP
@@ -1314,24 +1305,33 @@ ByteStream::get_stderr(char const *mode)
 }
 
 
-/** Looks up the message and writes it to the specified stream. */
-void ByteStream::formatmessage( const char *fmt, ... )
+template<class Message>
+static void
+write_localized(ByteStream &out, const Message &message)
+{
+  const char *text = message;
+  out.writestring(DjVuMessage::LookUpUTF8(text));
+}
+
+void ByteStream::formatmessage(const char *fmt, ...)
 {
   va_list args;
   va_start(args, fmt);
-  const GUTF8String message(fmt,args);
-  writemessage( message );
+  const GUTF8String message(fmt, args);
+  write_localized(*this, message);
 }
 
-/** Looks up the message and writes it to the specified stream. */
-void ByteStream::writemessage( const char *message )
+void ByteStream::writemessage(const char *message)
 {
-  writestring( DjVuMessage::LookUpUTF8( message ) );
+  write_localized(*this, message);
 }
 
-static void 
-read_file(ByteStream &bs,char *&buffer,GPBuffer<char> &gbuffer)
+template<class String>
+static String
+read_string(ByteStream &bs)
 {
+  char *buffer;
+  GPBuffer<char> gbuffer(buffer);
   const int size=bs.size();
   int pos=0;
   if(size>0)
@@ -1349,24 +1349,19 @@ read_file(ByteStream &bs,char *&buffer,GPBuffer<char> &gbuffer)
       EMPTY_LOOP;
   }
   buffer[pos]=0;
+  return String(buffer);
 }
 
 GNativeString
 ByteStream::getAsNative(void)
 {
-  char *buffer;
-  GPBuffer<char> gbuffer(buffer);
-  read_file(*this,buffer,gbuffer);
-  return GNativeString(buffer);
+  return read_string<GNativeString>(*this);
 }
 
 GUTF8String
 ByteStream::getAsUTF8(void)
 {
-  char *buffer;
-  GPBuffer<char> gbuffer(buffer);
-  read_file(*this,buffer,gbuffer);
-  return GUTF8String(buffer);
+  return read_string<GUTF8String>(*this);
 }
 
 
