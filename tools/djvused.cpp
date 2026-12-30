@@ -896,115 +896,134 @@ command_set_dpi(ParsingByteStream &pbs)
 #define EIGHTBIT    4
 
 static bool
-filter_ant(GP<ByteStream> in, 
-           GP<ByteStream> out, 
-           int flags)
+needs_ant_compatibility(ByteStream &stream)
 {
+  char c;
+  int state = 0;
+  while (stream.read(&c,1) > 0)
+    {
+      switch (state)
+        {
+        case 0:
+          if (c == '"')
+            state = '"';
+          break;
+        case '"':
+          if (c == '"')
+            state = 0;
+          else if (c == '\\')
+            state = '\\';
+          else if ((unsigned char)c < 0x20 || c == 0x7f)
+            return true;
+          break;
+        case '\\':
+          if (!strchr("01234567tnrbfva\"\\", c))
+            return true;
+          state = '"';
+          break;
+        }
+    }
+  return false;
+}
+
+
+static bool
+ant_space(int c)
+{
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+
+static int
+peek_ant_token(ParsingByteStream &in)
+{
+  int c;
+  do
+    c = in.get();
+  while (ant_space(c));
+  in.unget(c);
+  return c;
+}
+
+
+static bool
+filter_ant_name(ParsingByteStream &in, ByteStream &out, const char *remove)
+{
+  GUTF8String token = in.get_token();
+  if (token == remove)
+    return false;
+  out.write8('(');
+  out.write((const char*)token, token.length());
+  return true;
+}
+
+
+static bool
+filter_ant_open(ParsingByteStream &in, ByteStream &out, int flags, bool copy)
+{
+  int c = peek_ant_token(in);
+  if (!copy)
+    return false;
+  // Retain the original metadata filter's fall-through for other m-names.
+  if ((flags & DELMETA) && c == 'm')
+    if (!filter_ant_name(in, out, "metadata"))
+      return false;
+  if ((flags & DELXMP) && c == 'x')
+    return filter_ant_name(in, out, "xmp");
+  out.write8('(');
+  return true;
+}
+
+
+static bool
+filter_ant(GP<ByteStream> in, GP<ByteStream> out, int flags)
+{
+  bool compat = false;
+  if (flags & CHKCOMPAT)
+    {
+      GP<ByteStream> mem = ByteStream::create();
+      mem->copy(*in);
+      mem->seek(0);
+      compat = needs_ant_compatibility(*mem);
+      mem->seek(0);
+      in = mem;
+    }
+  GP<ParsingByteStream> inp = ParsingByteStream::create(in);
+  peek_ant_token(*inp);
   int c;
   int plevel = 0;
   bool copy = true;
-  bool unchanged = true;
-  bool compat = false;
-  GP<ByteStream> mem;
-  GP<ParsingByteStream> inp;
-
-  if (flags & CHKCOMPAT)
-    {
-      mem = ByteStream::create();
-      mem->copy(*in);
-      mem->seek(0);
-      char c;
-      int state = 0;
-      while (!compat && mem->read(&c,1)>0)
-          {
-            switch(state)
-              {
-              case 0:
-                if (c == '\"')
-                  state = '\"';
-                break;
-              case '\"':
-                if (c == '\"')
-                  state = 0;
-                else if (c == '\\')
-                  state = '\\';
-                else if ((unsigned char)c<0x20 || c==0x7f)
-                  compat = true;
-                break;
-              case '\\':
-                if (!strchr("01234567tnrbfva\"\\",c))
-                  compat = true;
-                state = '\"';
-                break;
-              }
-          }
-      mem->seek(0);
-      inp = ParsingByteStream::create(mem);
-    }
-  else
-    {
-      inp = ParsingByteStream::create(in);
-    }
-  
-  while ((c = inp->get()) != EOF)
-    if (c!=' ' && c!='\t' && c!='\r' && c!='\n')
-      break;
-  inp->unget(c);
+  bool changed = false;
   while ((c = inp->get()) != EOF)
     {
-      if (plevel == 0)
-        if (c !=' ' && c!='\t' && c!='\r' && c!='\n')
-          copy = true;
-      if (c == '\"')
+      if (plevel == 0 && !ant_space(c))
+        copy = true;
+      if (c == '"')
         {
           inp->unget(c);
           GUTF8String token = inp->get_token(false, compat);
           if (copy)
-	    print_c_string(token, token.length(), *out, !!(flags & EIGHTBIT));
+            print_c_string(token, token.length(), *out, !!(flags & EIGHTBIT));
           if (compat)
-            unchanged = false;
+            changed = true;
         }
       else if (c == '(')
         {
-          while ((c = inp->get()) != EOF)
-            if (c!=' ' && c!='\t' && c!='\r' && c!='\n')
-              break;
-          inp->unget(c);
-          if ((flags & DELMETA) && plevel==0 && c=='m')
-            {
-              GUTF8String token = inp->get_token();
-              if (token == "metadata")
-                copy = unchanged = false;
-              if (copy) {
-                out->write8('(');
-                out->write((const char*)token, token.length());
-              }
-            }
-          if ((flags & DELXMP) && plevel==0 && c=='x')
-            {
-              GUTF8String token = inp->get_token();
-              if (token == "xmp")
-                copy = unchanged = false;
-              if (copy) {
-                out->write8('(');
-                out->write((const char*)token, token.length());
-              }
-            }
-          else if (copy) 
-            out->write8('(');
-          plevel += 1;
+          // A nested list belongs to its parent, even if its name matches.
+          copy = filter_ant_open(*inp, *out, plevel == 0 ? flags : 0, copy);
+          if (!copy)
+            changed = true;
+          ++plevel;
         }
-      else if (c == ')')
+      else
         {
-          if (copy) 
+          if (copy)
             out->write8(c);
-          if ( --plevel < 0)
-            plevel = 0;
+          if (c == ')' && plevel > 0)
+            --plevel;
         }
-      else if (copy)
-        out->write8(c);
     }
-  return !unchanged;
+  return changed;
 }
 
 static bool

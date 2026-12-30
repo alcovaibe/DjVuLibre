@@ -1975,6 +1975,70 @@ read_symbol_or_number(miniexp_io_t *io, int &c)
   return r;
 }
 
+static miniexp_t read_miniexp(miniexp_io_t *io, int &c);
+
+// Keep the list and the current item rooted across recursive reads and
+// cons allocations. Only a dot followed by whitespace starts a dotted tail.
+static miniexp_t
+read_list(miniexp_io_t *io, int &c)
+{
+  minivar_t l = miniexp_cons(miniexp_nil, miniexp_nil);
+  miniexp_t tail = l;
+  minivar_t p;
+  c = io->fgetc(io);
+  for(;;)
+    {
+      skip_blank(io, c);
+      if (c == ')')
+        break;
+      if (c == '.')
+        {
+          int d = io->fgetc(io);
+          io->ungetc(io, d);
+          if (isspace(d))
+            break;
+        }
+      p = read_miniexp(io, c);
+      if ((miniexp_t)p == miniexp_dummy)
+        return read_error(io, c);
+      p = miniexp_cons(p, miniexp_nil);
+      miniexp_rplacd(tail, p);
+      tail = p;
+    }
+  if (c == '.')
+    {
+      c = io->fgetc(io);
+      skip_blank(io, c);
+      if (c != ')')
+        miniexp_rplacd(tail, read_miniexp(io, c));
+    }
+  skip_blank(io, c);
+  if (c != ')')
+    return read_error(io, c);
+  c = io->fgetc(io);
+  return cdr(l);
+}
+
+static miniexp_macrochar_t
+lookup_macro(miniexp_io_t *io, miniexp_macrochar_t *table, int c)
+{
+  if (table && io->p_macroqueue && c >= 0 && c < 128)
+    return table[c];
+  return 0;
+}
+
+static bool
+expand_macro(miniexp_io_t *io, int &c, miniexp_macrochar_t macro)
+{
+  miniexp_t p = macro(io);
+  if (miniexp_length(p) > 0)
+    *io->p_macroqueue = p;
+  else if (p)
+    return false;
+  c = io->fgetc(io);
+  return true;
+}
+
 static miniexp_t
 read_miniexp(miniexp_io_t *io, int &c)
 {
@@ -1988,93 +2052,36 @@ read_miniexp(miniexp_io_t *io, int &c)
         }
       skip_blank(io, c);
       if (c == EOF)
-        {
-          // clean end-of-file.
-          return miniexp_dummy;
-        }
-      else if (c == ')')
+        return miniexp_dummy;
+      if (c == ')')
         {
           c = io->fgetc(io);
           continue;
         }
-      else if (c == '(')
-        {
-          minivar_t l = miniexp_cons(miniexp_nil, miniexp_nil);
-          miniexp_t tail = l;
-          minivar_t p;
-          c = io->fgetc(io);
-          for(;;)
-            {
-              skip_blank(io, c);
-              if (c == ')')
-                break;
-              if (c == '.')
-                {
-                  int d = io->fgetc(io);
-                  io->ungetc(io, d);
-                  if (isspace(d)) 
-                    break;
-                }
-              p = read_miniexp(io, c);
-              if ((miniexp_t)p == miniexp_dummy)
-                return read_error(io, c);
-              p = miniexp_cons(p, miniexp_nil);
-              miniexp_rplacd(tail, p);
-              tail = p;
-            }
-          if (c == '.')
-            {
-              c = io->fgetc(io);
-              skip_blank(io, c);
-              if (c != ')')
-                miniexp_rplacd(tail, read_miniexp(io, c));
-            }
-          skip_blank(io, c);
-          if (c != ')')
-            return read_error(io, c);
-          c = io->fgetc(io);
-          return cdr(l);
-        }
-      else if (c == '"')
-        {
-          return read_c_string(io, c);
-        }
-      else if (c == '|')
-        {
-          return read_quoted_symbol(io, c);
-        }
-      else if (io->p_macrochar && io->p_macroqueue 
-               && c >= 0 && c < 128 && io->p_macrochar[c])
-        {
-          miniexp_t p = io->p_macrochar[c](io);
-          if (miniexp_length(p) > 0)
-            *io->p_macroqueue = p;
-          else if (p)
-            return read_error(io, c);
-          c = io->fgetc(io);
-          continue;
-        }
-      else if (c == '#')
+      if (c == '(')
+        return read_list(io, c);
+      if (c == '"')
+        return read_c_string(io, c);
+      if (c == '|')
+        return read_quoted_symbol(io, c);
+
+      // A regular macro on '#' takes precedence over two-character macros.
+      miniexp_macrochar_t macro = lookup_macro(io, io->p_macrochar, c);
+      if (!macro && c == '#')
         {
           int nc = io->fgetc(io);
-          if (io->p_diezechar && io->p_macroqueue
-              && nc >= 0 && nc < 128 && io->p_diezechar[nc])
+          macro = lookup_macro(io, io->p_diezechar, nc);
+          if (!macro)
             {
-              miniexp_t p = io->p_diezechar[nc](io);
-              if (miniexp_length(p) > 0)
-                *io->p_macroqueue = p;
-              else if (p)
+              if (nc == '#')
                 return read_error(io, c);
-              c = io->fgetc(io);
-              continue;
+              io->ungetc(io, nc);
             }
-          else if (nc == '#')
-            return read_error(io, c);
-          io->ungetc(io, nc);
-          // fall thru
         }
-      // default
-      return read_symbol_or_number(io, c);
+      if (!macro)
+        return read_symbol_or_number(io, c);
+      if (!expand_macro(io, c, macro))
+        return read_error(io, c);
     }
 }
 

@@ -1059,6 +1059,9 @@ protected:
   GP<DjVmNav> nav;
   GUTF8String pagetitle;
 protected:
+  void parse_text_comment(BufferByteStream &bs);
+  void parse_link_comment(BufferByteStream &bs);
+  void parse_bookmark_comment(BufferByteStream &bs);
   bool allspace(const TxtMark *mark);
   void textmark(GP<TxtMark> mark);
   void textflush(void);
@@ -1118,70 +1121,80 @@ Comments::process_comments(BufferByteStream &bs, int verbose)
   bs.unget(c);
 }
 
+void
+Comments::parse_text_comment(BufferByteStream &bs)
+{
+  GP<TxtMark> mark = new TxtMark;
+  if (! (bs.skip(" \t") && bs.read_pair(mark->x,mark->y) &&
+         bs.skip(" \t") && bs.read_pair(mark->dx,mark->dy) &&
+         bs.skip(" \t") && bs.read_geometry(mark->r) &&
+         bs.skip(" \t") && bs.read_ps_string(mark->s) ) )
+    G_THROW("csepdjvu: corrupted file (syntax error in text comment)");
+  if (mark->r.isempty())
+    G_THROW("csepdjvu: corrupted file (empty rectangle in text comment)");
+  textmark(mark);
+}
+
+void
+Comments::parse_link_comment(BufferByteStream &bs)
+{
+  GP<LnkMark> mark = new LnkMark;
+  if (! (bs.skip(" \t") && bs.read_geometry(mark->r) &&
+         bs.skip(" \t") && bs.read_ps_string(mark->s) ) )
+    G_THROW("csepdjvu: corrupted file (syntax error in link comment)");
+  if (mark->r.isempty())
+    G_THROW("csepdjvu: corrupted file (empty rectangle in link comment)");
+  int ymax = h - mark->r.ymin - 1; // reversed in gsdjvu ?
+  int ymin = h - mark->r.ymax - 1; // reversed in gsdjvu ?
+  mark->r.ymax = ymax;
+  mark->r.ymin = ymin;
+  links.append(mark);
+}
+
+void
+Comments::parse_bookmark_comment(BufferByteStream &bs)
+{
+  int count;
+  GUTF8String url;
+  GUTF8String title;
+  if (! (bs.skip(" \t") && bs.read_integer(count) &&
+         bs.skip(" \t") && bs.read_ps_string(title) &&
+         bs.skip(" \t") && bs.read_ps_string(url) ) )
+    G_THROW("csepdjvu: corrupted file (syntax error in outline comment)");
+  GP<DjVmNav::DjVuBookMark> b =
+    DjVmNav::DjVuBookMark::create(count, title, url);
+  if (b && ! nav)
+    nav = DjVmNav::create();
+  if (b)
+    nav->append(b);
+}
+
 bool
 Comments::parse_comment_line(BufferByteStream &bs)
 {
   int c = bs.get();
-  // Text comments
-  if (c == 'T')
+  switch (c)
     {
-      GP<TxtMark> mark = new TxtMark;
-      if (! (bs.skip(" \t") && bs.read_pair(mark->x,mark->y) &&
-             bs.skip(" \t") && bs.read_pair(mark->dx,mark->dy) &&
-             bs.skip(" \t") && bs.read_geometry(mark->r) &&
-             bs.skip(" \t") && bs.read_ps_string(mark->s) ) )
-        G_THROW("csepdjvu: corrupted file (syntax error in text comment)");
-      if (mark->r.isempty())
-        G_THROW("csepdjvu: corrupted file (empty rectangle in text comment)");
-      textmark(mark);
-      return true;
-    }
-  // Link comments
-  if (c == 'L')
-    {
-      GP<LnkMark> mark = new LnkMark;
-      if (! (bs.skip(" \t") && bs.read_geometry(mark->r) &&
-             bs.skip(" \t") && bs.read_ps_string(mark->s) ) )
-        G_THROW("csepdjvu: corrupted file (syntax error in link comment)");
-      if (mark->r.isempty())
-        G_THROW("csepdjvu: corrupted file (empty rectangle in link comment)");
-      int ymax = h - mark->r.ymin - 1; // reversed in gsdjvu ?
-      int ymin = h - mark->r.ymax - 1; // reversed in gsdjvu ?
-      mark->r.ymax = ymax;
-      mark->r.ymin = ymin;
-      links.append(mark);
-      return true;
-    }
-  // Bookmark comments
-  if (c == 'B')
-    {
-      int count; 
-      GUTF8String url;
-      GUTF8String title;
-      if (! (bs.skip(" \t") && bs.read_integer(count) &&
-             bs.skip(" \t") && bs.read_ps_string(title) &&
-             bs.skip(" \t") && bs.read_ps_string(url) ) )
-        G_THROW("csepdjvu: corrupted file (syntax error in outline comment)");
-      GP<DjVmNav::DjVuBookMark> b = 
-        DjVmNav::DjVuBookMark::create(count, title, url);
-      if (b && ! nav)
-        nav = DjVmNav::create();
-      if (b)
-        nav->append(b);
-      return true;
-    }
-  // Page title comment
-  if (c == 'P')
-    {
+    case 'T':
+      parse_text_comment(bs);
+      break;
+    case 'L':
+      parse_link_comment(bs);
+      break;
+    case 'B':
+      parse_bookmark_comment(bs);
+      break;
+    case 'P':
       if (pagetitle.length())
         G_THROW("csepdjvu: corrupted file (multiple page title comments)");
-      if (! (bs.skip(" \t") && bs.read_ps_string(pagetitle) ))
-	G_THROW("csepdjvu: corrupted file (syntax error in title comment)");
-      return true;
+      if (!(bs.skip(" \t") && bs.read_ps_string(pagetitle)))
+        G_THROW("csepdjvu: corrupted file (syntax error in title comment)");
+      break;
+    default:
+      bs.unget(c);
+      return false;
     }
-  // Unrecognized
-  bs.unget(c);
-  return false;
+  return true;
 }
 
 static int 

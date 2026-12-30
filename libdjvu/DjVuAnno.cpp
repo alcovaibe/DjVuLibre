@@ -414,83 +414,75 @@ GLParser::skip_white_space(const char * & start)
        G_THROW( ByteStream::EndOfFile );
 }
 
+// The compatibility syntax only escapes double quotes. In particular,
+// a backslash before a digit must leave the digit for the next span.
+static char
+annotation_escape(const char *&start, bool compat)
+{
+  ++start;
+  if (compat)
+    {
+      if (*start != '"')
+        return '\\';
+      return *start++;
+    }
+  if (!*start)
+    G_THROW(ByteStream::EndOfFile);
+  if (*start >= '0' && *start <= '7')
+    {
+      int value = 0;
+      for (int i=0; i<3 && *start>='0' && *start<='7'; ++i)
+        value = value * 8 + *start++ - '0';
+      return (char)(value & 0xff);
+    }
+  static const char *names = "tnrbfva";
+  static const char *codes = "\t\n\r\b\f\013\007";
+  char c = *start++;
+  for (int i=0; names[i]; ++i)
+    if (c == names[i])
+      return codes[i];
+  return c;
+}
+
+
+static GUTF8String
+annotation_string(const char *&start, bool compat)
+{
+  GUTF8String str;
+  ++start; // opening quote
+  while (*start != '"')
+    {
+      if (!*start)
+        G_THROW(ByteStream::EndOfFile);
+      if (*start == '\\')
+        str += annotation_escape(start, compat);
+      else
+        {
+          int span = 1;
+          while (start[span] && start[span]!='\\' && start[span]!='"')
+            ++span;
+          str = str + GUTF8String(start, span);
+          start += span;
+        }
+    }
+  ++start;
+  return str;
+}
+
+
 GLToken
 GLParser::get_token(const char * & start)
 {
    skip_white_space(start);
    char c = *start;
-   if (c == '(')
+   if (c == '(' || c == ')')
      {
        start++;
-       return GLToken(GLToken::OPEN_PAR, 0);
-     }
-   else if (c == ')')
-     {
-       start++;
-       return GLToken(GLToken::CLOSE_PAR, 0);
+       return GLToken(c == '(' ? GLToken::OPEN_PAR : GLToken::CLOSE_PAR, 0);
      }
    else if (c == '"')
      {
-       GUTF8String str;
-       start++;
-       while(1)
-	 {
-           int span = 0;
-           while (start[span] && start[span]!='\\' && start[span]!='\"')
-             span++;
-           if (span > 0)
-             {
-               str = str + GUTF8String(start,span);
-               start += span;
-             }
-           else if (start[0]=='\"')
-             {
-               start += 1;
-               break;
-             }
-           else if (start[0]=='\\' && compat)
-             {
-               char c = start[1];
-               if (c == '\"')
-                 {
-                   start += 2;
-                   str += '\"';
-                 }
-               else
-                 {
-                   start += 1;
-                   str += '\\';
-                 }
-             }
-           else if (start[0]=='\\' && start[1])
-             {
-               char c = *++start;
-               if (c>='0' && c<='7')
-                 {
-                   int x = 0;
-                   for (int i=0; i<3 && c>='0' && c<='7'; i++) 
-                     {
-                       x = x * 8 + c - '0';
-                       c = *++start;
-                     }
-                   str += (char)(x & 0xff);
-                 }
-               else
-                 {
-                   static const char *tr1 = "tnrbfva";
-                   static const char *tr2 = "\t\n\r\b\f\013\007";
-                   for (int i=0; tr1[i]; i++)
-                     if (c == tr1[i])
-                       c = tr2[i];
-                   start += 1;
-                   str += c;
-                 }
-             }
-           else 
-             {
-               G_THROW( ByteStream::EndOfFile );
-             }
-         }
+       GUTF8String str = annotation_string(start, compat);
        return GLToken(GLToken::OBJECT, new GLObject(GLObject::STRING, str));
      }
    else if (c=='-' || (c>='0' && c<='9'))

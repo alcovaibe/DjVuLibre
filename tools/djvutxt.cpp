@@ -274,61 +274,62 @@ usage()
 }
 
 
-int
-main(int argc, char **argv)
+static int
+parse_text_option(int argc, char **argv, int i)
+{
+  char *s = argv[i];
+  char buf[32];
+  const char *opt = s + 1;
+  const char *arg = strchr(opt, '=');
+  if (*opt == '-')
+    opt += 1;
+  if (arg)
+    {
+      int l = arg - opt;
+      if (l > (int)sizeof(buf) - 1)
+        l = sizeof(buf) - 1;
+      strncpy(buf, opt, l);
+      buf[l] = 0;
+      opt = buf;
+      arg += 1;
+    }
+
+  if (!strcmp(opt,"page") ||
+      !strcmp(opt,"pages") )
+    {
+      if (!arg && i<argc)
+        arg = argv[i++];
+      if (!arg)
+        die(i18n("option %s needs an argument."), s);
+      if (pagespec)
+        fprintf(stderr,i18n("warning: duplicate option --page=...\n"));
+      pagespec = arg;
+    }
+  else if (!strcmp(opt, "detail"))
+    {
+      if (!arg)
+        arg = "char";
+      if (detail)
+        fprintf(stderr,i18n("warning: duplicate option --detail.\n"));
+      detail = arg;
+    }
+  else if (!strcmp(opt, "escape") && !arg)
+    escape = 1;
+  else
+    die(i18n("unrecognized option %s."), s);
+  return i;
+}
+
+
+static void
+parse_arguments(int argc, char **argv)
 {
   int i;
-#if defined(_WIN32) && !defined(__CYGWIN32__)
-  _setmbcp(_MB_CP_OEM);
-#endif
-  /* Parse options */
   for (i=1; i<argc; i++)
     {
       char *s = argv[i];
       if (s[0] == '-' && s[1] != 0)
-        {
-          char buf[32];
-          const char *opt = s;
-          const char *arg = strchr(opt, '=');
-          if (*opt == '-')
-            opt += 1;
-          if (*opt == '-')
-            opt += 1;
-          if (arg)
-            {
-              int l = arg - opt;
-              if (l > (int)sizeof(buf) - 1)
-                l = sizeof(buf) - 1;
-              strncpy(buf, opt, l);
-              buf[l] = 0;
-              opt = buf;
-              arg += 1;
-            }
-          
-          if (!strcmp(opt,"page") || 
-              !strcmp(opt,"pages") )
-            {
-              if (!arg && i<argc)
-                arg = argv[i++];
-              if (!arg)
-                die(i18n("option %s needs an argument."), s);
-              if (pagespec)
-                fprintf(stderr,i18n("warning: duplicate option --page=...\n"));
-              pagespec = arg;
-            }
-          else if (!strcmp(opt, "detail"))
-            {
-              if (!arg)
-                arg = "char";
-              if (detail)
-                fprintf(stderr,i18n("warning: duplicate option --detail.\n"));
-              detail = arg;
-            }
-          else if (!strcmp(opt, "escape") && !arg)
-            escape = 1;
-          else
-            die(i18n("unrecognized option %s."), s);
-        }
+        i = parse_text_option(argc, argv, i);
       else if (!inputfilename)
         inputfilename = s;
       else if (! outputfilename)
@@ -336,7 +337,7 @@ main(int argc, char **argv)
       else
         usage();
     }
-  
+
   /* Defaults */
   if (! inputfilename)
     usage();
@@ -345,7 +346,18 @@ main(int argc, char **argv)
       die(i18n("cannot open output file %s."), outputfilename);
   if (! pagespec)
     pagespec = "1-$";
-  
+}
+
+
+int
+main(int argc, char **argv)
+{
+  int i;
+#if defined(_WIN32) && !defined(__CYGWIN32__)
+  _setmbcp(_MB_CP_OEM);
+#endif
+  parse_arguments(argc, argv);
+
   /* Create context and document */
   if (! (ctx = ddjvu_context_create(argv[0])))
     die(i18n("Cannot create djvu context."));

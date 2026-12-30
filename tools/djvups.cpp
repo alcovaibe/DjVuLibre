@@ -218,23 +218,23 @@ check_option(char *s)
   return 0;
 }
 
-int
-main(int argc, char **argv)
+struct PrintOptions
 {
+  int count;
+  char **values;
+  const char *input;
+  const char *output;
+};
 
-  int i;
-  int optc = 0;
-  char **optv;
-  const char *infile = 0;
-  const char *outfile = 0;
-  FILE *fout;
-#if defined(_WIN32) && !defined(__CYGWIN32__)
-  _setmbcp(_MB_CP_OEM);
-#endif
-  /* Sort options */
-  if (! (optv = (char**)malloc(argc*sizeof(char*))))
+
+static PrintOptions
+parse_arguments(int argc, char **argv)
+{
+  PrintOptions args = {};
+  args.values = (char**)malloc(argc*sizeof(char*));
+  if (!args.values)
     die(i18n("Out of memory"));
-  for (i=1; i<argc; i++)
+  for (int i=1; i<argc; i++)
     {
       char *s = argv[i];
       if (s[0]=='-' && s[1]=='-')
@@ -242,29 +242,29 @@ main(int argc, char **argv)
       if (!strcmp(s,"-verbose"))
         verbose = true;
       else if (check_option(s))
-        optv[optc++] = s;
+        args.values[args.count++] = s;
       else if (s[0]=='-' && s[1])
         usage();
-      else if (s[0] && !infile)
-        infile = s;
-      else if (s[0] && !outfile)
-        outfile = s;
+      else if (s[0] && !args.input)
+        args.input = s;
+      else if (s[0] && !args.output)
+        args.output = s;
       else
         die(i18n("Incorrect arguments. Try option --help."));
     }
-  if (! infile)
-    infile = "-";
-  if (! outfile)
-    outfile = "-";
-  /* Open document */
-  if (! (ctx = ddjvu_context_create(argv[0])))
-    die(i18n("Cannot create djvu context."));
-  if (! (doc = ddjvu_document_create_by_filename(ctx, infile, TRUE)))
-    die(i18n("Cannot open djvu document '%s'."), infile);
-  while (! ddjvu_document_decoding_done(doc))
-    handle(TRUE);
-  /* Open output file */
-  if (! strcmp(outfile,"-")) 
+  if (!args.input)
+    args.input = "-";
+  if (!args.output)
+    args.output = "-";
+  return args;
+}
+
+
+static FILE *
+open_output(const char *outfile)
+{
+  FILE *fout;
+  if (! strcmp(outfile,"-"))
     {
       fout = stdout;
 #if defined(__CYGWIN32__)
@@ -272,11 +272,31 @@ main(int argc, char **argv)
 #elif defined(_WIN32)
       _setmode(_fileno(fout), _O_BINARY);
 #endif
-    } 
+    }
   else if (! (fout = fopen(outfile, "wb")))
     die(i18n("Cannot open output file '%s'."), outfile);
+  return fout;
+}
+
+
+int
+main(int argc, char **argv)
+{
+#if defined(_WIN32) && !defined(__CYGWIN32__)
+  _setmbcp(_MB_CP_OEM);
+#endif
+  PrintOptions args = parse_arguments(argc, argv);
+  const char *infile = args.input;
+  /* Open document */
+  if (! (ctx = ddjvu_context_create(argv[0])))
+    die(i18n("Cannot create djvu context."));
+  if (! (doc = ddjvu_document_create_by_filename(ctx, infile, TRUE)))
+    die(i18n("Cannot open djvu document '%s'."), infile);
+  while (! ddjvu_document_decoding_done(doc))
+    handle(TRUE);
+  FILE *fout = open_output(args.output);
   /* Create printing job */
-  if (! (job = ddjvu_document_print(doc, fout, optc, optv)))
+  if (! (job = ddjvu_document_print(doc, fout, args.count, args.values)))
     die(i18n("Cannot create PostScript conversion job."));
   /* Wait until completion and cleanup */
   while (! ddjvu_job_done(job))
@@ -297,5 +317,6 @@ main(int argc, char **argv)
     ddjvu_document_release(doc);
   if (ctx)
     ddjvu_context_release(ctx);
+  free(args.values);
   return 0;
 }
