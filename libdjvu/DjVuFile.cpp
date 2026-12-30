@@ -564,21 +564,16 @@ DjVuFile::decode_func(void)
   DEBUG_MSG("decoding thread for url='" << state.source.url << "' ended\n");
 }
 
-GP<DjVuFile>
-DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
+// Decode and unlink must interpret the same INCL payload identically.
+static GUTF8String
+read_include_name(ByteStream &str)
 {
-  check();
-  DEBUG_MSG("DjVuFile::process_incl_chunk(): processing INCL chunk...\n");
-  DEBUG_MAKE_INDENT(3);
-  
-  DjVuPortcaster * pcaster=get_portcaster();
-  
   GUTF8String incl_str;
   char buffer[1024];
   int length;
   while((length=str.read(buffer, 1024)))
     incl_str+=GUTF8String(buffer, length);
-  
+
   // Eat '\n' in the beginning and at the end
   while(incl_str.length() && incl_str[0]=='\n')
   {
@@ -588,7 +583,19 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
   {
     incl_str.setat(incl_str.length()-1, 0);
   }
-  
+  return incl_str;
+}
+
+GP<DjVuFile>
+DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
+{
+  check();
+  DEBUG_MSG("DjVuFile::process_incl_chunk(): processing INCL chunk...\n");
+  DEBUG_MAKE_INDENT(3);
+
+  DjVuPortcaster * pcaster=get_portcaster();
+
+  const GUTF8String incl_str = read_include_name(str);
   if (incl_str.length()>0)
   {
     if (strchr(incl_str,'/') || strchr(incl_str,'\\') || strchr(incl_str,':'))
@@ -1460,13 +1467,18 @@ DjVuFile::stop(bool only_blocked)
 
 // Navigation, relocation, annotation merging and serialization all follow
 // INCL edges. Record a URL before descending, once per traversal.
-static bool
-first_visit(GMap<GURL, void *> &visited, const GURL &url)
+namespace {
+enum Visit { AlreadyVisited, RootFile, IncludedFile };
+}
+
+static Visit
+visit_file(GMap<GURL, void *> &visited, const GURL &url)
 {
   if (visited.contains(url))
-    return false;
+    return AlreadyVisited;
+  const Visit visit = visited.size() ? IncludedFile : RootFile;
   visited[url] = 0;
-  return true;
+  return visit;
 }
 
 GP<DjVuNavDir>
@@ -1479,7 +1491,7 @@ DjVuFile::find_ndir(GMap<GURL, void *> & map)
   
   if (dir) return dir;
   
-  if (first_visit(map, state.source.url))
+  if (visit_file(map, state.source.url) != AlreadyVisited)
   {
     GPList<DjVuFile> list=get_included_files(false);
     for(GPosition pos=list;pos;++pos)
@@ -1508,7 +1520,7 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
   
   if (dir) return dir;
   
-  if (first_visit(map, state.source.url))
+  if (visit_file(map, state.source.url) != AlreadyVisited)
   {
     const GP<ByteStream> str(state.source.data_pool->get_stream());
     
@@ -1629,6 +1641,21 @@ merge_annotation_chunks(const GP<DataPool> &pool, const GP<ByteStream> &out,
   pool->clear_stream();
 }
 
+// Filtering a page only suppresses its local annotations. Its includes
+// have already been visited and may have contributed annotations.
+static void
+merge_local_annotations(DjVuFile &file, GCriticalSection &guard,
+                        const GList<GURL> &ignore, const GP<ByteStream> &out,
+                        int level, int &max_level)
+{
+  if (ignore.contains(file.get_url()))
+    return;
+  if (!file.is_data_present() || (file.is_modified() && file.anno))
+    copy_buffered_component(out, file.anno, guard);
+  else if (file.is_data_present())
+    merge_annotation_chunks(file.get_init_data_pool(), out, level, max_level);
+}
+
 void
 DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
   const GP<ByteStream> &gstr_out, const GList<GURL> & ignore_list,
@@ -1636,7 +1663,7 @@ DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
 {
   DEBUG_MSG("DjVuFile::get_merged_anno()\n");
   GURL url=file->get_url();
-  if (first_visit(map, url))
+  if (visit_file(map, url) != AlreadyVisited)
   {
     // Do the included files first (To make sure that they have
     // less precedence)
@@ -1647,13 +1674,8 @@ DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
     for(GPosition pos=list;pos;++pos)
       get_merged_anno(list[pos], gstr_out, ignore_list, level+1, max_level, map);
 
-    if (!ignore_list.contains(file->get_url()))
-      {
-        if (!file->is_data_present() || (file->is_modified() && file->anno))
-          copy_buffered_component(gstr_out, file->anno, file->state.anno_lock);
-        else if (file->is_data_present())
-          merge_annotation_chunks(file->state.source.data_pool, gstr_out, level, max_level);
-      }
+    merge_local_annotations(*file, file->state.anno_lock, ignore_list,
+                            gstr_out, level, max_level);
   }
 }
 
@@ -1868,7 +1890,7 @@ void
 DjVuFile::move(GMap<GURL, void *> & map, const GURL & dir_url)
 // This function may block for data.
 {
-  if (first_visit(map, state.source.url))
+  if (visit_file(map, state.source.url) != AlreadyVisited)
   {
     state.source.url=GURL::UTF8(state.source.url.name(),dir_url);
     
@@ -1904,86 +1926,76 @@ DjVuFile::set_name(const GUTF8String &name)
 //****************************** Data routines ********************************
 //*****************************************************************************
 
+// A failed seek can leave one more chunk header than complete payloads.
+// KEEP_ALL counts the header, SKIP_CHUNKS counts only completed chunks.
+// Early matches must never publish a partial count as the size of the file.
+static GUTF8String
+scan_chunks(DjVuFile &file, const GP<DataPool> &pool, int &known_count,
+            const DjVuPort::ErrorRecoveryAction &recovery,
+            int index, const GUTF8String *wanted)
+{
+  const bool by_index = index >= 0;
+  const GP<ByteStream> stream = pool->get_stream();
+  const GP<IFFByteStream> input = IFFByteStream::create(stream);
+  GUTF8String id, match;
+  if (!input->get_chunk(id))
+    {
+      G_TRY { G_THROW(ByteStream::EndOfFile); }
+      G_CATCH(ex) { file.report_error(ex, !wanted || recovery <= DjVuPort::SKIP_PAGES); }
+      G_ENDCATCH;
+    }
+  int headers = 0, complete = 0;
+  G_TRY
+    {
+      const int limit = recovery > DjVuPort::SKIP_PAGES ? known_count : -1;
+      while ((limit < 0 || headers < limit) && input->get_chunk(id))
+        {
+          ++headers;
+          if (headers-1 == index || (wanted && id == *wanted))
+            {
+              match = id;
+              break;
+            }
+          input->seek_close_chunk();
+          complete = headers;
+        }
+      if (!match.length() && known_count < 0)
+        known_count = complete;
+    }
+  G_CATCH(ex)
+    {
+      if (known_count < 0)
+        known_count = recovery > DjVuPort::SKIP_CHUNKS ? headers : complete;
+      file.report_error(ex, recovery <= DjVuPort::SKIP_PAGES);
+    }
+  G_ENDCATCH;
+  // Preserve the indexed reader's stream for subsequent access.
+  if (!by_index)
+    pool->clear_stream();
+  return match;
+}
+
 int
 DjVuFile::get_chunks_number(void)
 {
-  if(state.chunks_number < 0)
-  {
-    const GP<ByteStream> str(state.source.data_pool->get_stream());
-    GUTF8String chkid;
-    const GP<IFFByteStream> giff(IFFByteStream::create(str));
-    IFFByteStream &iff=*giff;
-    if (!iff.get_chunk(chkid))
-      REPORT_EOF(true)
-      
-      int chunks=0;
-    int last_chunk=0;
-    G_TRY
-    {
-      int chksize;
-      for(;(chksize=iff.get_chunk(chkid));last_chunk=chunks)
-      {
-        chunks++;
-        iff.seek_close_chunk();
-      }
-      state.chunks_number=last_chunk;
-    }
-    G_CATCH(ex)
-    {
-      state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-      report_error(ex,(state.recover_errors<=SKIP_PAGES));
-    }
-    G_ENDCATCH;
-    state.source.data_pool->clear_stream();
-  }
+  if (state.chunks_number < 0)
+    scan_chunks(*this, state.source.data_pool, state.chunks_number,
+                state.recover_errors, -1, 0);
   return state.chunks_number;
 }
 
 GUTF8String
 DjVuFile::get_chunk_name(int chunk_num)
 {
-  if(chunk_num < 0)
-  {
+  if (chunk_num < 0)
     G_THROW( ERR_MSG("DjVuFile.illegal_chunk") );
-  }
-  if((state.chunks_number >= 0)&&(chunk_num > state.chunks_number))
-  {
+  if (state.chunks_number >= 0 && chunk_num > state.chunks_number)
     G_THROW( ERR_MSG("DjVuFile.missing_chunk") );
-  }
   check();
-  
-  GUTF8String name;
-  const GP<ByteStream> str(state.source.data_pool->get_stream());
-  GUTF8String chkid;
-  const GP<IFFByteStream> giff(IFFByteStream::create(str));
-  IFFByteStream &iff=*giff;
-  if (!iff.get_chunk(chkid)) 
-    REPORT_EOF(true)
-    
-    int chunks=0;
-  int last_chunk=0;
-  G_TRY
-  {
-    int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
-    int chksize;
-    for(;(chunks_left--)&&(chksize=iff.get_chunk(chkid));last_chunk=chunks)
-    {
-      if (chunks++==chunk_num) { name=chkid; break; }
-      iff.seek_close_chunk();
-    }
-  }
-  G_CATCH(ex)
-  {
-    if (state.chunks_number < 0)
-      state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-    report_error(ex,(state.recover_errors <= SKIP_PAGES));
-  }
-  G_ENDCATCH;
+  const GUTF8String name = scan_chunks(*this, state.source.data_pool, state.chunks_number,
+                                      state.recover_errors, chunk_num, 0);
   if (!name.length())
-  {
-    if (state.chunks_number < 0) state.chunks_number=chunks;
     G_THROW( ERR_MSG("DjVuFile.missing_chunk") );
-  }
   return name;
 }
 
@@ -1992,40 +2004,10 @@ DjVuFile::contains_chunk(const GUTF8String &chunk_name)
 {
   check();
   DEBUG_MSG("DjVuFile::contains_chunk(): url='" << state.source.url << "', chunk_name='" <<
-    chunk_name << "'\n");
+            chunk_name << "'\n");
   DEBUG_MAKE_INDENT(3);
-  
-  bool contains=0;
-  const GP<ByteStream> str(state.source.data_pool->get_stream());
-  GUTF8String chkid;
-  const GP<IFFByteStream> giff(IFFByteStream::create(str));
-  IFFByteStream &iff=*giff;
-  if (!iff.get_chunk(chkid)) 
-    REPORT_EOF((state.recover_errors<=SKIP_PAGES))
-    
-    int chunks=0;
-  int last_chunk=0;
-  G_TRY
-  {
-    int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
-    int chksize;
-    for(;(chunks_left--)&&(chksize=iff.get_chunk(chkid));last_chunk=chunks)
-    {
-      chunks++;
-      if (chkid==chunk_name) { contains=1; break; }
-      iff.seek_close_chunk();
-    }
-    if (!contains &&(state.chunks_number < 0)) state.chunks_number=last_chunk;
-  }
-  G_CATCH(ex)
-  {
-    if (state.chunks_number < 0)
-      state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-    report_error(ex,(state.recover_errors <= SKIP_PAGES));
-  }
-  G_ENDCATCH;
-  state.source.data_pool->clear_stream();
-  return contains;
+  return scan_chunks(*this, state.source.data_pool, state.chunks_number,
+                     state.recover_errors, -1, &chunk_name).length() != 0;
 }
 
 static bool
@@ -2099,8 +2081,10 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
                         const bool included_too, const bool no_ndir)
 {
   check();
-  const bool top_level = !map.size();
-  if (!first_visit(map, state.source.url)) return;
+  const Visit visit = visit_file(map, state.source.url);
+  if (visit == AlreadyVisited)
+    return;
+  const bool top_level = visit == RootFile;
   bool processed_annotation = false;
   bool processed_text = false;
   bool processed_meta = false;
@@ -2402,21 +2386,7 @@ DjVuFile::unlink_file(const GP<DataPool> & data, const GUTF8String &name)
   {
     if (chkid=="INCL")
     {
-      GUTF8String incl_str;
-      char buffer[1024];
-      int length;
-      while((length=iff_in.read(buffer, 1024)))
-        incl_str+=GUTF8String(buffer, length);
-      
-      // Eat '\n' in the beginning and at the end
-      while(incl_str.length() && incl_str[0]=='\n')
-      {
-        incl_str=incl_str.substr(1,(unsigned int)(-1));
-      }
-      while(incl_str.length()>0 && incl_str[(int)incl_str.length()-1]=='\n')
-      {
-        incl_str.setat(incl_str.length()-1, 0);
-      }
+      const GUTF8String incl_str = read_include_name(*iff_in.get_bytestream());
       if (incl_str!=name)
       {
         iff_out.put_chunk(chkid);
@@ -2545,19 +2515,7 @@ DjVuFile::unlink_file(const GUTF8String &id)
         iff_out.close_chunk();
       } else
       {
-        GUTF8String incl_str;
-        char buffer[1024];
-        int length;
-        while((length=iff_in.read(buffer, 1024)))
-          incl_str+=GUTF8String(buffer, length);
-        
-	       // Eat '\n' in the beginning and at the end
-        while(incl_str.length() && incl_str[0]=='\n')
-        {
-          incl_str=incl_str.substr(1,(unsigned int)(-1));
-        }
-        while(incl_str.length()>0 && incl_str[(int)incl_str.length()-1]=='\n')
-          incl_str.setat(incl_str.length()-1, 0);
+        const GUTF8String incl_str = read_include_name(*iff_in.get_bytestream());
         if (incl_str!=id)
         {
           iff_out.put_chunk("INCL");
