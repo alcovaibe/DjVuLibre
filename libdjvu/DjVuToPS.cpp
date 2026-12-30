@@ -299,6 +299,31 @@ write(ByteStream &str, const char *format, ...)
 
 // ************************* DOCUMENT LEVEL *********************************
 
+static void
+write_creation_info(ByteStream &str)
+{
+  // Date
+  time_t tm=time(0);
+  write(str, "%%%%CreationDate: %s", ctime(&tm));
+  // For
+#ifdef UNIX
+  passwd *pswd = getpwuid(getuid());
+  if (pswd)
+    {
+      char *s = strchr(pswd->pw_gecos, ',');
+      if (s)
+        *s = 0;
+      s = 0;
+      if (pswd->pw_gecos && strlen(pswd->pw_gecos))
+        s = pswd->pw_gecos;
+      else if (pswd->pw_name && strlen(pswd->pw_name))
+        s = pswd->pw_name;
+      if (s)
+        write(str, "%%%%For: %s\n", s);
+    }
+#endif
+}
+
 void
 DjVuToPS::
 store_doc_prolog(ByteStream &str, int pages, int dpi, GRect *grect)
@@ -324,26 +349,7 @@ store_doc_prolog(ByteStream &str, int pages, int dpi, GRect *grect)
         "%%%%Copyright: Copyright (c) 1998-1999 AT&T\n"
         "%%%%Creator: DjVu (code by Andrei Erofeev)\n"
         "%%%%DocumentData: Clean7Bit\n");
-  // Date
-  time_t tm=time(0);
-  write(str, "%%%%CreationDate: %s", ctime(&tm));
-  // For
-#ifdef UNIX
-  passwd *pswd = getpwuid(getuid());
-  if (pswd)
-    {
-      char *s = strchr(pswd->pw_gecos, ',');
-      if (s) 
-        *s = 0;
-      s = 0;
-      if (pswd->pw_gecos && strlen(pswd->pw_gecos))
-        s = pswd->pw_gecos;
-      else if (pswd->pw_name && strlen(pswd->pw_name))
-        s = pswd->pw_name;
-      if (s)
-        write(str, "%%%%For: %s\n", s);
-    }
-#endif
+  write_creation_info(str);
   // Language
   write(str, "%%%%LanguageLevel: %d\n", options.get_level());
   if (options.get_level()<2 && options.get_color())
@@ -893,19 +899,17 @@ get_bg_pixmap(GP<DjVuImage> dimg, const GRect &rect)
   return 0;
 }
 
-void 
-DjVuToPS::
-make_gamma_ramp(GP<DjVuImage> dimg)
+static void
+build_gamma_ramp(unsigned char *ramp, DjVuImage &dimg, double targetgamma, bool srgb)
 {
-  double targetgamma = options.get_gamma();
-  double whitepoint = (options.get_sRGB() ? 255 : 280);
+  double whitepoint = (srgb ? 255 : 280);
   for (int i=0; i<256; i++)
     ramp[i] = i;
-  if (! dimg->get_info()) 
+  if (! dimg.get_info())
     return;
   if (targetgamma < 0.1)
     return;
-  double filegamma = dimg->get_info()->gamma;
+  double filegamma = dimg.get_info()->gamma;
   double correction = filegamma / targetgamma;
   if (correction<0.1 || correction>10)
     return;
@@ -913,8 +917,8 @@ make_gamma_ramp(GP<DjVuImage> dimg)
     for (int i=0; i<256; i++)
     {
       double x = (double)(i)/255.0;
-      if (correction != 1.0) 
-        x = pow(x, correction);        
+      if (correction != 1.0)
+        x = pow(x, correction);
       int j = (int) floor(whitepoint * x + 0.5);
       ramp[i] = (j>255) ? 255 : (j<0) ? 0 : j;
     }
@@ -923,17 +927,21 @@ make_gamma_ramp(GP<DjVuImage> dimg)
 
 void
 DjVuToPS::
-print_fg_2layer(ByteStream &str, 
-                GP<DjVuImage> dimg,
-                const GRect &prn_rect, 
-                unsigned char *blit_list)
+make_gamma_ramp(GP<DjVuImage> dimg)
+{
+  build_gamma_ramp(ramp,*dimg,options.get_gamma(),options.get_sRGB());
+}
+
+static void
+write_palette_blits(ByteStream &str, DjVuImage &dimg, const unsigned char *blit_list,
+                    const DjVuToPS::Options &options, const unsigned char *ramp)
 {
   // Pure-jb2 or color-jb2 case.
   GPixel p;
   int currentx=0;
   int currenty=0;
-  GP<DjVuPalette> pal = dimg->get_fgbc();
-  GP<JB2Image> jb2 = dimg->get_fgjb();
+  GP<DjVuPalette> pal = dimg.get_fgbc();
+  GP<JB2Image> jb2 = dimg.get_fgjb();
   if (! jb2) return;
   int num_blits = jb2->get_blit_count();
   int current_blit;
@@ -942,28 +950,28 @@ print_fg_2layer(ByteStream &str,
       if (blit_list[current_blit])
         {
           JB2Blit *blit = jb2->get_blit(current_blit);
-          if ((pal) && !(options.get_mode()==Options::BW))
+          if ((pal) && !(options.get_mode()==DjVuToPS::Options::BW))
             {
               pal->index_to_color(pal->colordata[current_blit], p);
               if (options.get_color())
                 {
                   write(str,"/%d %d %d %f %f %f c\n",
-                        blit->shapeno, 
+                        blit->shapeno,
                         blit->left-currentx, blit->bottom-currenty,
                         ramp[p.r]/255.0, ramp[p.g]/255.0, ramp[p.b]/255.0);
-                } 
+                }
               else
                 {
                   write(str,"/%d %d %d %f c\n",
-                        blit->shapeno, 
+                        blit->shapeno,
                         blit->left-currentx, blit->bottom-currenty,
                         ramp[GRAY(p.r, p.g, p.b)]/255.0);
                 }
             }
           else
             {
-              write(str,"/%d %d %d s\n", 
-                    blit->shapeno, 
+              write(str,"/%d %d %d s\n",
+                    blit->shapeno,
                     blit->left-currentx, blit->bottom-currenty);
             }
           currentx = blit->left;
@@ -974,29 +982,76 @@ print_fg_2layer(ByteStream &str,
 
 void
 DjVuToPS::
-print_fg_3layer(ByteStream &str, 
+print_fg_2layer(ByteStream &str,
                 GP<DjVuImage> dimg,
-                const GRect &cprn_rect, 
-                unsigned char *blit_list )
+                const GRect &prn_rect,
+                unsigned char *blit_list)
+{
+  write_palette_blits(str,*dimg,blit_list,options,ramp);
+}
+
+static bool
+blit_intersects(JB2Image &jb2, const JB2Blit &blit, const GRect &clip)
+{
+  const JB2Shape &shape=jb2.get_shape(blit.shapeno);
+  GRect bounds(blit.left,blit.bottom,shape.bits->columns(),shape.bits->rows());
+  return bounds.intersect(clip,bounds);
+}
+
+static void
+write_brush_pixels(ByteStream &str, GPixmap &brush, const GRect &region,
+                   int color_nb, const unsigned char *ramp,
+                   unsigned char *s, unsigned char *s_ascii_encoded)
+{
+  const int x=region.xmin, y=region.ymin, w=region.width(), h=region.height();
+  unsigned char *q = s;
+  for(int current_row = y; current_row<y+h; current_row++)
+    {
+      GPixel *row_pix = brush[current_row];
+      for(int current_col = x; current_col<x+w; current_col++)
+        {
+          GPixel &p = row_pix[current_col];
+          if (color_nb>1)
+            {
+              *q++ = ramp[p.r];
+              *q++ = ramp[p.g];
+              *q++ = ramp[p.b];
+            }
+          else
+            {
+              *q++ = ramp[GRAY(p.r,p.g,p.b)];
+            }
+        }
+    }
+  unsigned char *stop_ascii =
+    ASCII85_encode(s_ascii_encoded,s,s+w*h*color_nb);
+  *stop_ascii++='\0';
+  write(str,"%s",s_ascii_encoded);
+  write(str,"~> %d %d P\n", w, h);
+}
+
+static void
+write_pattern_blits(ByteStream &str, DjVuImage &dimg, const GRect &cprn_rect,
+                    const unsigned char *blit_list, bool color, const unsigned char *ramp)
 {
   GRect prn_rect;
-  GP<GPixmap> brush = dimg->get_fgpm();
+  GP<GPixmap> brush = dimg.get_fgpm();
   if (! brush) return;
   int br = brush->rows();
   int bc = brush->columns();
-  int red = compute_red(dimg->get_width(),dimg->get_height(),bc,br);
+  int red = compute_red(dimg.get_width(),dimg.get_height(),bc,br);
   prn_rect.ymin = (cprn_rect.ymin)/red;
   prn_rect.xmin = (cprn_rect.xmin)/red;
   prn_rect.ymax = (cprn_rect.ymax+red-1)/red;
   prn_rect.xmax = (cprn_rect.xmax+red-1)/red;
-  int color_nb = ((options.get_color()) ? 3 : 1);
-  GP<JB2Image> jb2 = dimg->get_fgjb();
+  int color_nb = color ? 3 : 1;
+  GP<JB2Image> jb2 = dimg.get_fgjb();
   if (! jb2) return;
   int pw = bc;
   int ph = 2;
 
   write(str,
-        "/P {\n" 
+        "/P {\n"
         "  11 dict dup begin 4 1 roll\n"
         "    /PatternType 1 def\n"
         "    /PaintType 1 def\n"
@@ -1041,10 +1096,7 @@ print_fg_3layer(ByteStream &str,
               if (blit_list[current_blit])
                 {
                   JB2Blit *blit = jb2->get_blit(current_blit);
-                  GRect rect2(blit->left, blit->bottom,
-                              jb2->get_shape(blit->shapeno).bits->columns(),
-                              jb2->get_shape(blit->shapeno).bits->rows());
-                  if (rect2.intersect(rect1,rect2)) 
+                  if (blit_intersects(*jb2,*blit,rect1))
                     break;
                 }
             if (current_blit >= num_blits)
@@ -1052,42 +1104,16 @@ print_fg_3layer(ByteStream &str,
             // Setup pattern
             write(str,"gsave %d %d translate\n", currentx, currenty);
             write(str,"<~");
-            unsigned char *q = s;
-            for(int current_row = y; current_row<y+h; current_row++)
-              { 
-                GPixel *row_pix = (*brush)[current_row];
-                for(int current_col = x; current_col<x+w; current_col++)
-                  { 
-                    GPixel &p = row_pix[current_col];
-                    if (color_nb>1)
-                      {
-                        *q++ = ramp[p.r];
-                        *q++ = ramp[p.g];
-                        *q++ = ramp[p.b];
-                      }
-                    else
-                      {
-                        *q++ = ramp[GRAY(p.r,p.g,p.b)];
-                      }
-                  }
-              }
-            unsigned char *stop_ascii = 
-              ASCII85_encode(s_ascii_encoded,s,s+w*h*color_nb);
-            *stop_ascii++='\0';
-            write(str,"%s",s_ascii_encoded);
-            write(str,"~> %d %d P\n", w, h);
+            write_brush_pixels(str,*brush,GRect(x,y,w,h),color_nb,ramp,s,s_ascii_encoded);
             // Keep performing blits
             for(; current_blit<num_blits; current_blit++)
               if (blit_list[current_blit])
                 {
                   JB2Blit *blit = jb2->get_blit(current_blit);
-                  GRect rect2(blit->left, blit->bottom,
-                              jb2->get_shape(blit->shapeno).bits->columns(),
-                              jb2->get_shape(blit->shapeno).bits->rows()); 
-                  if (rect2.intersect(rect1,rect2)) 
-                    {   
+                  if (blit_intersects(*jb2,*blit,rect1))
+                    {
                       write(str,"/%d %d %d s\n",
-                            blit->shapeno, 
+                            blit->shapeno,
                             blit->left-currentx, blit->bottom-currenty);
                       currentx = blit->left;
                       currenty = blit->bottom;
@@ -1101,35 +1127,114 @@ print_fg_3layer(ByteStream &str,
 
 void
 DjVuToPS::
-print_fg(ByteStream &str, 
-         GP<DjVuImage> dimg,
-         const GRect &prn_rect )
+print_fg_3layer(ByteStream &str,
+                GP<DjVuImage> dimg,
+                const GRect &cprn_rect,
+                unsigned char *blit_list )
 {
-  GP<JB2Image> jb2=dimg->get_fgjb();
-  if (! jb2) return;
+  write_pattern_blits(str,*dimg,cprn_rect,blit_list,options.get_color(),ramp);
+}
+
+namespace {
+struct BlitMask
+{
+  unsigned char *data;
+  GPBuffer<unsigned char> storage;
+  BlitMask() : data(0), storage(data) {}
+};
+}
+
+static void
+write_glyph(ByteStream &str, GBitmap &bitmap, int current_shape)
+{
+  int rows = bitmap.rows();
+  int columns = bitmap.columns();
+  int nbytes = (columns+7)/8*rows+1;
+  int nrows = rows;
+  int nstrings=0;
+  if (nbytes>(int)ps_string_size)   //max string length
+  {
+    nrows=ps_string_size/((columns+7)/8);
+    nbytes=(columns+7)/8*nrows+1;
+  }
+  unsigned char *s_start;
+  GPBuffer<unsigned char> gs_start(s_start,nbytes);
+  unsigned char *s_ascii;
+  GPBuffer<unsigned char> gs_ascii(s_ascii,nbytes*2);
+  write(str,"/%d {",current_shape);
+
+  unsigned char *s = s_start;
+  for(int current_row=0; current_row<rows; current_row++)
+  {
+    unsigned char * row_bits = bitmap[current_row];
+    unsigned char acc = 0;
+    unsigned char mask = 0;
+    for(int current_col=0; current_col<columns; current_col++)
+    {
+      if (mask == 0)
+        mask = 0x80;
+      if (row_bits[current_col])
+        acc |= mask;
+      mask >>= 1;
+      if (mask == 0)
+      {
+        *s=acc;
+        s++;
+        acc = mask = 0;
+      }
+    }
+    if (mask != 0)
+    {
+      *s=acc;
+      s++;
+    }
+    if (!((current_row+1)%nrows))
+    {
+      unsigned char *stop_ascii = ASCII85_encode(s_ascii,s_start,s);
+      *stop_ascii++='\0';
+      write(str,"<~%s~> ",s_ascii);
+      s=s_start;
+      nstrings++;
+    }
+  }
+  if (s!=s_start)
+  {
+    unsigned char *stop_ascii = ASCII85_encode(s_ascii,s_start,s);
+    *stop_ascii++='\0';
+    write(str,"<~%s~> ",s_ascii);
+      nstrings++;
+  }
+  if (nstrings==1)
+    write(str," %d %d g} def\n", columns, rows);
+  else
+    write(str," %d %d %d gn} def\n", columns, rows,nstrings);
+}
+
+// Emit only glyphs that will be used in the clipped region. Keep the mask
+// alive for the subsequent palette or brush pass.
+static bool
+write_foreground_font(ByteStream &str, DjVuImage &dimg,
+                      const GRect &prn_rect, BlitMask &mask)
+{
+  GP<JB2Image> jb2=dimg.get_fgjb();
+  if (!jb2) return false;
   int num_blits = jb2->get_blit_count();
   int num_shapes = jb2->get_shape_count();
   unsigned char *dict_shapes = 0;
-  unsigned char *blit_list = 0;
   GPBuffer<unsigned char> gdict_shapes(dict_shapes,num_shapes);
-  GPBuffer<unsigned char> gblit_list(blit_list,num_blits);
+  mask.storage.resize(num_blits);
   for(int i=0; i<num_shapes; i++)
   {
     dict_shapes[i]=0;
   }
   for(int current_blit=0; current_blit<num_blits; current_blit++)
   {
-    JB2Blit *blit = jb2->get_blit(current_blit);
-    JB2Shape *shape = & jb2->get_shape(blit->shapeno);
-    blit_list[current_blit] = 0;
-    if (! shape->bits) 
-      continue;
-    GRect rect2(blit->left, blit->bottom, 
-      shape->bits->columns(), shape->bits->rows());
-    if (rect2.intersect(rect2, prn_rect))
+    const JB2Blit *blit=jb2->get_blit(current_blit);
+    mask.data[current_blit]=0;
+    if (jb2->get_shape(blit->shapeno).bits && blit_intersects(*jb2,*blit,prn_rect))
     {
       dict_shapes[blit->shapeno] = 1;
-      blit_list[current_blit] = 1;
+      mask.data[current_blit] = 1;
     }
   }
   write(str,
@@ -1154,70 +1259,10 @@ print_fg(ByteStream &str,
     {
       JB2Shape *shape = & jb2->get_shape(current_shape);
       GP<GBitmap> bitmap = shape->bits;
-      int rows = bitmap->rows();
-      int columns = bitmap->columns();
-      int nbytes = (columns+7)/8*rows+1;
-      int nrows = rows;
-      int nstrings=0;
-      if (nbytes>(int)ps_string_size)   //max string length
-      {
-        nrows=ps_string_size/((columns+7)/8);
-        nbytes=(columns+7)/8*nrows+1;
-      }
-      unsigned char *s_start;
-      GPBuffer<unsigned char> gs_start(s_start,nbytes);
-      unsigned char *s_ascii;
-      GPBuffer<unsigned char> gs_ascii(s_ascii,nbytes*2);
-      write(str,"/%d {",current_shape);
-
-      unsigned char *s = s_start;
-      for(int current_row=0; current_row<rows; current_row++)
-      {  
-        unsigned char * row_bits = (*bitmap)[current_row];
-        unsigned char acc = 0;
-        unsigned char mask = 0;
-        for(int current_col=0; current_col<columns; current_col++)
-        {
-          if (mask == 0)
-            mask = 0x80;
-          if (row_bits[current_col])
-            acc |= mask;
-          mask >>= 1;
-          if (mask == 0)
-          {
-            *s=acc;
-            s++;
-            acc = mask = 0;
-          }
-        }
-        if (mask != 0)
-        {
-          *s=acc;
-          s++;
-        }
-        if (!((current_row+1)%nrows))
-        {
-          unsigned char *stop_ascii = ASCII85_encode(s_ascii,s_start,s); 
-          *stop_ascii++='\0';
-          write(str,"<~%s~> ",s_ascii);
-          s=s_start;
-          nstrings++;
-        }
-      }
-      if (s!=s_start)
-      {
-        unsigned char *stop_ascii = ASCII85_encode(s_ascii,s_start,s);
-        *stop_ascii++='\0';
-        write(str,"<~%s~> ",s_ascii);
-          nstrings++;
-      }
-      if (nstrings==1)
-        write(str," %d %d g} def\n", columns, rows);                  
-      else
-        write(str," %d %d %d gn} def\n", columns, rows,nstrings);
+      write_glyph(str,*bitmap,current_shape);
     }
   }
-  write(str, 
+  write(str,
     "end\n"
     "/BuildGlyph {\n"
     "  exch /CharStrings get exch\n"
@@ -1232,33 +1277,193 @@ print_fg(ByteStream &str,
     "-%d -%d translate\n"
     "0 0 moveto\n",
     prn_rect.xmin, prn_rect.ymin);
+  return true;
+}
+
+static bool
+has_foreground_brush(DjVuImage &dimg)
+{
+  return !!dimg.get_fgpm();
+}
+
+void
+DjVuToPS::
+print_fg(ByteStream &str,
+         GP<DjVuImage> dimg,
+         const GRect &prn_rect )
+{
+  BlitMask mask;
+  if (!write_foreground_font(str,*dimg,prn_rect,mask))
+    return;
   // Print the foreground layer
-  if (dimg->get_fgpm() && !(options.get_mode()==Options::BW)) 
-    print_fg_3layer(str, dimg, prn_rect, blit_list);
+  if (has_foreground_brush(*dimg) && !(options.get_mode()==Options::BW))
+    print_fg_3layer(str, dimg, prn_rect, mask.data);
   else
-    print_fg_2layer(str, dimg, prn_rect, blit_list);        
+    print_fg_2layer(str, dimg, prn_rect, mask.data);
   write(str, "/LocalDjVuFont undefinefont grestore\n");
 }
 
+namespace {
+// Keep references to the registered callbacks so a refresh can change them.
+struct PrintHooks
+{
+  void (*const &refresh)(void *);
+  void *const &refresh_data;
+  void (*const &progress)(double, void *);
+  void *const &progress_data;
+};
 
-void 
+struct PixelChunk
+{
+  unsigned char *samples;
+  unsigned char *runs;
+  unsigned char *end;
+  const unsigned char *ramp;
+  int width;
+};
+}
+
+static void
+report_band(const PrintHooks &hooks, double &previous, const GRect &rect, int end)
+{
+  if (hooks.progress)
+  {
+    const double done=(double)(end-rect.ymin)/rect.height();
+    if ((int)(20*previous)!=(int)(20*done))
+    {
+      previous=done;
+      hooks.progress(done,hooks.progress_data);
+    }
+  }
+}
+
+static GP<GPixmap>
+page_pixmap(DjVuImage &image, const GRect &band, DjVuToPS::Options::Mode mode)
+{
+  GRect all(0,0,image.get_width(),image.get_height());
+  if (mode == DjVuToPS::Options::FORE)
+    return image.get_fg_pixmap(band,all);
+  if (mode == DjVuToPS::Options::BACK)
+    return image.get_bg_pixmap(band,all);
+  return image.get_pixmap(band,all);
+}
+
+static unsigned char *
+finish_runs(unsigned char *dst, PixelChunk &chunk)
+{
+  *chunk.end++=0x80;
+  dst=ASCII85_encode(dst,chunk.runs,chunk.end);
+  *dst++='~';
+  *dst++='>';
+  *dst++='\n';
+  return dst;
+}
+
+// Each color plane is a separate RLE and ASCII85 stream.
+static unsigned char *
+encode_plane(unsigned char *dst, PixelChunk &chunk, GPixmap &pm,
+             int begin, int end, unsigned char GPixel::*component)
+{
+  unsigned char *ptr=chunk.samples;
+  for (int row=begin; row<end; ++row)
+  {
+    GPixel *pix=pm[row];
+    for (int x=chunk.width; x>0; --x,++pix)
+      *ptr++=chunk.ramp[pix->*component];
+  }
+  chunk.end=RLE_encode(chunk.runs,chunk.samples,ptr);
+  return finish_runs(dst,chunk);
+}
+
+// Gray bands share one stream. Carry incomplete ASCII85 groups between chunks.
+static unsigned char *
+encode_gray(unsigned char *dst, PixelChunk &chunk, GPixmap &pm, int begin, int end)
+{
+  unsigned char *ptr=chunk.samples;
+  for (int row=begin; row<end; ++row)
+  {
+    GPixel *pix=pm[row];
+    for (int x=chunk.width; x>0; --x,++pix)
+      *ptr++=chunk.ramp[GRAY(pix->r,pix->g,pix->b)];
+  }
+  chunk.end=RLE_encode(chunk.end,chunk.samples,ptr);
+  unsigned char *complete=chunk.runs+(chunk.end-chunk.runs)/4*4;
+  const int remaining=chunk.end-complete;
+  dst=ASCII85_encode(dst,chunk.runs,complete);
+  *dst++='\n';
+  memmove(chunk.runs,complete,remaining);
+  chunk.end=chunk.runs+remaining;
+  return dst;
+}
+
+static void
+write_raster_bands(ByteStream &str, const GP<DjVuImage> &dimg, const GRect &rect,
+                   const DjVuToPS::Options *page, bool color, int buffer_size,
+                   int chunk_height, const unsigned char *ramp, const PrintHooks &hooks)
+{
+  unsigned char *buffer, *samples, *runs;
+  GPBuffer<unsigned char> data(buffer,buffer_size);
+  GPBuffer<unsigned char> input(samples,chunk_height*rect.width());
+  GPBuffer<unsigned char> output(runs,2*chunk_height*rect.width());
+  PixelChunk chunk={samples,runs,runs,ramp,(int)rect.width()};
+  double previous=0;
+  GRect band=rect;
+  band.ymax=band.ymin;
+  while (band.ymax < rect.ymax)
+  {
+    band.ymin=band.ymax;
+    band.ymax=band.ymin+125000/band.width();
+    if (band.ymax>rect.ymax)
+      band.ymax=rect.ymax;
+    GP<GPixmap> pm=page ? page_pixmap(*dimg,band,page->get_mode())
+                        : get_bg_pixmap(dimg,band);
+    unsigned char *dst=buffer;
+    if (pm)
+    {
+      for (int y=0; y<band.height(); y+=chunk_height)
+      {
+        const int stop=y+chunk_height<band.height() ? y+chunk_height : band.height();
+        if (color)
+        {
+          dst=encode_plane(dst,chunk,*pm,y,stop,&GPixel::r);
+          dst=encode_plane(dst,chunk,*pm,y,stop,&GPixel::g);
+          dst=encode_plane(dst,chunk,*pm,y,stop,&GPixel::b);
+        }
+        else
+          dst=encode_gray(dst,chunk,*pm,y,stop);
+        if (hooks.refresh)
+          hooks.refresh(hooks.refresh_data);
+      }
+      if (!color && page && band.ymax==rect.ymax)
+        dst=finish_runs(dst,chunk);
+    }
+    str.writall(buffer,dst-buffer);
+    report_band(hooks,previous,rect,band.ymax);
+  }
+  // The unscaled background closes its own stream after the last callback.
+  if (!color && !page)
+  {
+    unsigned char *end=finish_runs(buffer,chunk);
+    str.writall(buffer,end-buffer);
+  }
+}
+
+void
 DjVuToPS::
-print_bg(ByteStream &str, 
+print_bg(ByteStream &str,
          GP<DjVuImage> dimg,
          const GRect &cprn_rect)
 {
-  GP<GPixmap> pm;
   GRect prn_rect;
-  double print_done = 0;
   int red = 0;
   write(str, "%% --- now doing the background\n");
   if (! (red = get_bg_red(dimg)))
     return;
-  write(str, 
+  write(str,
         "gsave -%d -%d translate\n"
         "/bgred %d def bgred bgred scale\n",
-        cprn_rect.xmin % red, 
-        cprn_rect.ymin % red, 
+        cprn_rect.xmin % red,
+        cprn_rect.ymin % red,
         red);
   prn_rect.ymin = (cprn_rect.ymin)/red;
   prn_rect.ymax = (cprn_rect.ymax+red-1)/red;
@@ -1275,10 +1480,10 @@ print_bg(ByteStream &str,
       // !dimg->is_legal_compound()) ||
       options.get_mode()==Options::BW)
     do_color = false;
-  if (do_color) 
+  if (do_color)
     buffer_size *= 3;
   if (do_color)
-    write(str, 
+    write(str,
           "/bufferR %d string def\n"
           "/bufferG %d string def\n"
           "/bufferB %d string def\n"
@@ -1297,7 +1502,7 @@ print_bg(ByteStream &str,
           ps_chunk_height*prn_rect.width(),
           prn_rect.width(), prn_rect.height());
   else
-    write(str, 
+    write(str,
           "DjVuColorSpace setcolorspace\n"
           "<< /ImageType 1\n"
           "   /Width %d\n"
@@ -1309,159 +1514,111 @@ print_bg(ByteStream &str,
           "      filter /RunLengthDecode filter\n"
           "   /Interpolate false >> image\n",
           prn_rect.width(), prn_rect.height());
-  
-  unsigned char *buffer;
-  GPBuffer<unsigned char> gbuffer(buffer,buffer_size);
-  unsigned char *rle_in;
-  GPBuffer<unsigned char> grle_in(rle_in,ps_chunk_height*prn_rect.width());
-  unsigned char *rle_out;
-  GPBuffer<unsigned char> grle_out(rle_out,2*ps_chunk_height*prn_rect.width());
-  {
-    // Start storing image in bands
-    unsigned char * rle_out_end = rle_out;
-    GRect grectBand = prn_rect;
-    grectBand.ymax = grectBand.ymin;
-    while(grectBand.ymax < prn_rect.ymax)
-      {
-        GP<GPixmap> pm = 0;
-        // Compute next band
-        grectBand.ymin=grectBand.ymax;
-        grectBand.ymax=grectBand.ymin+band_bytes/grectBand.width();
-        if (grectBand.ymax>prn_rect.ymax)
-          grectBand.ymax=prn_rect.ymax;
-        pm = get_bg_pixmap(dimg, grectBand);
-        unsigned char *buf_ptr = buffer;
-        if (pm)
-          {
-            if (do_color)
-              {
-                int y=0;
-                while(y<grectBand.height())
-                  {
-                    int row, y1;
-                    unsigned char *ptr, *ptr1;
-                    // Doing R component of current chunk
-                    for (row=0,ptr=rle_in,y1=y; 
-                         row<ps_chunk_height && y1<grectBand.height(); 
-                         row++,y1++)
-                      {
-                        GPixel *pix = (*pm)[y1];
-                        for (int x=grectBand.width(); x>0; x--,pix++)
-                          *ptr++ = ramp[pix->r];
-                      }
-                    ptr1 = RLE_encode(rle_out, rle_in, ptr); 
-                    *ptr1++ = 0x80;
-                    buf_ptr = ASCII85_encode(buf_ptr, rle_out, ptr1);
-                    *buf_ptr++ = '~'; *buf_ptr++ = '>'; *buf_ptr++ = '\n';
-                    // Doing G component of current chunk
-                    for (row=0,ptr=rle_in,y1=y; 
-                         row<ps_chunk_height && y1<grectBand.height(); 
-                         row++,y1++)
-                      {
-                        GPixel *pix = (*pm)[y1];
-                        for (int x=grectBand.width(); x>0; x--,pix++)
-                          *ptr++ = ramp[pix->g];
-                      }
-                    ptr1 = RLE_encode(rle_out, rle_in, ptr); 
-                    *ptr1++ = 0x80;
-                    buf_ptr = ASCII85_encode(buf_ptr, rle_out, ptr1);
-                    *buf_ptr++ = '~'; 
-                    *buf_ptr++ = '>'; 
-                    *buf_ptr++ = '\n';
-                    // Doing B component of current chunk
-                    for (row=0, ptr=rle_in, y1=y;
-                         row<ps_chunk_height && y1<grectBand.height(); 
-                         row++,y1++)
-                      {
-                        GPixel *pix = (*pm)[y1];
-                        for (int x=grectBand.width(); x>0; x--,pix++)
-                          *ptr++ = ramp[pix->b];
-                      }
-                    ptr1 = RLE_encode(rle_out, rle_in, ptr);
-                    *ptr1++ = 0x80;
-                    buf_ptr = ASCII85_encode(buf_ptr, rle_out, ptr1);
-                    *buf_ptr++ = '~'; 
-                    *buf_ptr++ = '>'; 
-                    *buf_ptr++ = '\n';
-                    y=y1;
-                    if (refresh_cb) 
-                      refresh_cb(refresh_cl_data);
-                  } //while (y>=0)
-              } 
-            else
-              {
-                // Don't use color
-                int y=0;
-                while(y<grectBand.height())
-                  {
-                    unsigned char *ptr = rle_in;
-                    for(int row=0; 
-                        row<ps_chunk_height && y<grectBand.height(); 
-                        row++,y++)
-                      {
-                        GPixel *pix = (*pm)[y];
-                        for (int x=grectBand.width(); x>0; x--,pix++)
-                          *ptr++ = ramp[GRAY(pix->r,pix->g,pix->b)];
-                      }
-                    rle_out_end = RLE_encode(rle_out_end, rle_in, ptr);
-                    unsigned char *encode_to 
-                      = rle_out+(rle_out_end-rle_out)/4*4;
-                    int bytes_left = rle_out_end-encode_to;
-                    buf_ptr = ASCII85_encode(buf_ptr, rle_out, encode_to);
-                    *buf_ptr++ = '\n';
-                    memcpy(rle_out, encode_to, bytes_left);
-                    rle_out_end = rle_out+bytes_left;
-                    if (refresh_cb) 
-                      refresh_cb(refresh_cl_data);
-                  }
-              }
-          } // if (pm)
-        str.writall(buffer, buf_ptr-buffer);
-        if (prn_progress_cb)
-          {
-            double done=(double)(grectBand.ymax 
-                                 - prn_rect.ymin)/prn_rect.height();
-            if ((int) (20*print_done)!=(int) (20*done))
-              {
-                print_done=done;
-                prn_progress_cb(done, prn_progress_cl_data);
-              }
-          }
-      } // while(grectBand.yax<grect.ymax)
-    if (! do_color)
-      {
-        unsigned char * buf_ptr = buffer;
-        *rle_out_end++ = 0x80;
-        buf_ptr = ASCII85_encode(buf_ptr, rle_out, rle_out_end);
-        *buf_ptr++='~'; 
-        *buf_ptr++='>'; 
-        *buf_ptr++='\n';
-        str.writall(buffer, buf_ptr-buffer);
-      }
-  } 
-  //restore the scaling
+
+  const PrintHooks hooks={refresh_cb,refresh_cl_data,prn_progress_cb,prn_progress_cl_data};
+  write_raster_bands(str,dimg,prn_rect,0,do_color,buffer_size,ps_chunk_height,ramp,hooks);
   write(str, "grestore\n");
 }
 
-void
-DjVuToPS::
-print_image_lev1(ByteStream &str, 
-                 GP<DjVuImage> dimg,
-                 const GRect &prn_rect)
-{         
+static void
+write_hex_band(ByteStream &str, unsigned char *buffer, const GP<GPixmap> &pm,
+               const GP<GBitmap> &bm, const GRect &grectBand, bool do_color,
+               const unsigned char *ramp, const PrintHooks &hooks)
+{
+  // Store next band
+  unsigned char *buf_ptr = buffer;
+  int symbols=0;
+  for (int y=0; y<grectBand.height(); y++)
+    {
+      if (pm)
+        {
+          GPixel *pix = (*pm)[y];
+          for (int x=grectBand.width(); x>0; x--, pix++)
+            {
+              if (do_color)
+                {
+                  char *data;
+                  data = bin2hex[ramp[pix->r]];
+                  *buf_ptr++ = data[0];
+                  *buf_ptr++ = data[1];
+                  data = bin2hex[ramp[pix->g]];
+                  *buf_ptr++ = data[0];
+                  *buf_ptr++ = data[1];
+                  data = bin2hex[ramp[pix->b]];
+                  *buf_ptr++ = data[0];
+                  *buf_ptr++ = data[1];
+                  symbols += 6;
+                }
+              else
+                {
+                  char *data;
+                  data = bin2hex[ramp[GRAY(pix->r,pix->g,pix->b)]];
+                  *buf_ptr++ = data[0];
+                  *buf_ptr++ = data[1];
+                  symbols += 2;
+                }
+              if (symbols>70)
+                {
+                  *buf_ptr++ = '\n';
+                  symbols=0;
+                }
+            }
+        }
+      else if (bm)
+        {
+          unsigned char *pix = (*bm)[y];
+          unsigned char acc = 0;
+          unsigned char mask = 0;
+          char *data;
+          for (int x=grectBand.width(); x>0; x--, pix++)
+            {
+              if (mask == 0)
+                mask = 0x80;
+              if (! *pix)
+                acc |= mask;
+              mask >>= 1;
+              if (mask == 0)
+                {
+                  data = bin2hex[acc];
+                  acc = 0;
+                  *buf_ptr++ = data[0];
+                  *buf_ptr++ = data[1];
+                  symbols += 2;
+                  if (symbols>70)
+                    {
+                      *buf_ptr++ = '\n';
+                      symbols = 0;
+                    }
+                }
+            }
+          if (mask != 0)
+            {
+              data = bin2hex[acc];
+              *buf_ptr++ = data[0];
+              *buf_ptr++ = data[1];
+              symbols += 2;
+            }
+        }
+      if (hooks.refresh)
+        hooks.refresh(hooks.refresh_data);
+    }
+  str.writall(buffer, buf_ptr-buffer);
+}
+
+static void
+write_level_one(ByteStream &str, DjVuImage &dimg, const GRect &prn_rect,
+                const DjVuToPS::Options &options, const unsigned char *ramp,
+                const PrintHooks &hooks)
+{
   double print_done=0;
-  GRect all(0,0, dimg->get_width(),dimg->get_height());
+  GRect all(0,0, dimg.get_width(),dimg.get_height());
   GP<GPixmap> pm;
   GP<GBitmap> bm;
   GRect test(0,0,1,1);
-  if (options.get_mode() == Options::FORE)
-    pm = dimg->get_fg_pixmap(test, all);
-  else if (options.get_mode() == Options::BACK)
-    pm = dimg->get_bg_pixmap(test, all);
-  else if (options.get_mode() != Options::BW)
-    pm = dimg->get_pixmap(test, all);
+  if (options.get_mode()!=DjVuToPS::Options::BW)
+    pm=page_pixmap(dimg,test,options.get_mode());
   if (! pm)
-    bm = dimg->get_bitmap(test,all);
+    bm = dimg.get_bitmap(test,all);
   if (! pm && ! bm)
     return;
   write(str,
@@ -1474,11 +1631,11 @@ print_image_lev1(ByteStream &str,
   buffer_size = buffer_size*21/10;
   bool do_color = false;
   bool do_color_or_gray = false;
-  if (pm && (options.get_mode() != Options::BW))
+  if (pm && (options.get_mode() != DjVuToPS::Options::BW))
     do_color_or_gray = true;
   if (do_color_or_gray && options.get_color())
     do_color = true;
-  if (do_color) 
+  if (do_color)
     buffer_size *= 3;
   if (do_color)
     write(str, "/buffer24 %d string def\n", 3*prn_rect.width());
@@ -1492,14 +1649,14 @@ print_image_lev1(ByteStream &str,
             "%d %d 8 [ 1 0 0 1 0 0 ]\n"
             "{ ColorProc } false 3 ColorImage\n",
             prn_rect.width(), prn_rect.height());
-    } 
+    }
   else if (do_color_or_gray)
     {
       write(str,
             "%d %d 8 [ 1 0 0 1 0 0 ]\n"
             "{ currentfile buffer8 readhexstring pop } image\n",
             prn_rect.width(), prn_rect.height());
-    } 
+    }
   else
     {
       write(str,
@@ -1520,133 +1677,44 @@ print_image_lev1(ByteStream &str,
           grectBand.ymax = grectBand.ymin+band_bytes/grectBand.width();
           if (grectBand.ymax > prn_rect.ymax)
             grectBand.ymax = prn_rect.ymax;
-          GRect all(0,0, dimg->get_width(),dimg->get_height());
+          GRect all(0,0, dimg.get_width(),dimg.get_height());
           pm = 0;
           bm = 0;
           if (do_color_or_gray)
-            {
-              if (options.get_mode() == Options::FORE)
-                pm = dimg->get_fg_pixmap(grectBand, all);
-              else if (options.get_mode() == Options::BACK)
-                pm = dimg->get_bg_pixmap(grectBand, all);
-              else
-                pm = dimg->get_pixmap(grectBand, all);
-            }
-          else 
-            {
-              bm = dimg->get_bitmap(grectBand, all);
-            }
-          // Store next band
-          unsigned char *buf_ptr = buffer;
-          int symbols=0;
-          for (int y=0; y<grectBand.height(); y++)
-            {
-              if (pm && do_color_or_gray)
-                {
-                  GPixel *pix = (*pm)[y];
-                  for (int x=grectBand.width(); x>0; x--, pix++)
-                    {
-                      if (do_color)
-                        {
-                          char *data;
-                          data = bin2hex[ramp[pix->r]];
-                          *buf_ptr++ = data[0];
-                          *buf_ptr++ = data[1];
-                          data = bin2hex[ramp[pix->g]];
-                          *buf_ptr++ = data[0];
-                          *buf_ptr++ = data[1];
-                          data = bin2hex[ramp[pix->b]];
-                          *buf_ptr++ = data[0];
-                          *buf_ptr++ = data[1];
-                          symbols += 6;
-                        }
-                      else
-                        {
-                          char *data;
-                          data = bin2hex[ramp[GRAY(pix->r,pix->g,pix->b)]];
-                          *buf_ptr++ = data[0];
-                          *buf_ptr++ = data[1];
-                          symbols += 2;
-                        }
-                      if (symbols>70) 
-                        { 
-                          *buf_ptr++ = '\n'; 
-                          symbols=0; 
-                        }
-                    }
-                }
-              else if (bm)
-                {
-                  unsigned char *pix = (*bm)[y];
-                  unsigned char acc = 0;
-                  unsigned char mask = 0;
-                  char *data;
-                  for (int x=grectBand.width(); x>0; x--, pix++)
-                    {
-                      if (mask == 0)
-                        mask = 0x80;
-                      if (! *pix)
-                        acc |= mask;
-                      mask >>= 1;
-                      if (mask == 0)
-                        {
-                          data = bin2hex[acc];
-                          acc = 0;
-                          *buf_ptr++ = data[0];
-                          *buf_ptr++ = data[1];
-                          symbols += 2;
-                          if (symbols>70) 
-                            { 
-                              *buf_ptr++ = '\n'; 
-                              symbols = 0; 
-                            }
-                        }
-                    }
-                  if (mask != 0) 
-                    {
-                      data = bin2hex[acc];
-                      *buf_ptr++ = data[0];
-                      *buf_ptr++ = data[1];
-                      symbols += 2;
-                    }
-                }
-              if (refresh_cb) 
-                refresh_cb(refresh_cl_data);
-            }
-          str.writall(buffer, buf_ptr-buffer);
-          if (prn_progress_cb)
-            {
-              double done=(double) (grectBand.ymax 
-                                    - prn_rect.ymin)/prn_rect.height();
-              if ((int) (20*print_done)!=(int) (20*done))
-                {
-                  print_done=done;
-                  prn_progress_cb(done, prn_progress_cl_data);
-                }
-            }
+            pm=page_pixmap(dimg,grectBand,options.get_mode());
+          else
+            bm=dimg.get_bitmap(grectBand,all);
+          write_hex_band(str,buffer,pm,bm,grectBand,do_color,ramp,hooks);
+          report_band(hooks,print_done,prn_rect,grectBand.ymax);
         }
       write(str, "\n");
-    } 
+    }
   write(str, "grestore\n");
 }
 
 void
 DjVuToPS::
-print_image_lev2(ByteStream &str, 
+print_image_lev1(ByteStream &str,
                  GP<DjVuImage> dimg,
                  const GRect &prn_rect)
-{         
-  double print_done=0;
-  GRect all(0,0, dimg->get_width(),dimg->get_height());
-  GP<GPixmap> pm;
-  GRect test(0,0,1,1);
-  if (options.get_mode() == Options::FORE)
-    pm = dimg->get_fg_pixmap(test, all);
-  else if (options.get_mode() == Options::BACK)
-    pm = dimg->get_bg_pixmap(test, all);
-  else if (options.get_mode() != Options::BW)
-    pm = dimg->get_pixmap(test, all);
-  if (! pm)
+{
+  const PrintHooks hooks={refresh_cb,refresh_cl_data,prn_progress_cb,prn_progress_cl_data};
+  write_level_one(str,*dimg,prn_rect,options,ramp,hooks);
+}
+
+static bool
+has_page_pixmap(DjVuImage &image, DjVuToPS::Options::Mode mode)
+{
+  return mode!=DjVuToPS::Options::BW && page_pixmap(image,GRect(0,0,1,1),mode);
+}
+
+void
+DjVuToPS::
+print_image_lev2(ByteStream &str,
+                 GP<DjVuImage> dimg,
+                 const GRect &prn_rect)
+{
+  if (!has_page_pixmap(*dimg,options.get_mode()))
     return;
   write(str,
         "%% --- now doing a level 2 image\n"
@@ -1661,7 +1729,7 @@ print_image_lev2(ByteStream &str,
   if (do_color)
     {
       buffer_size *= 3;
-      write(str, 
+      write(str,
             "/bufferR %d string def\n"
             "/bufferG %d string def\n"
             "/bufferB %d string def\n"
@@ -1679,10 +1747,10 @@ print_image_lev2(ByteStream &str,
             ps_chunk_height*prn_rect.width(),
             ps_chunk_height*prn_rect.width(),
             prn_rect.width(), prn_rect.height());
-    } 
+    }
   else
     {
-      write(str, 
+      write(str,
             "DjVuColorSpace setcolorspace\n"
             "<< /ImageType 1\n"
             "   /Width %d\n"
@@ -1694,139 +1762,10 @@ print_image_lev2(ByteStream &str,
             "       filter /RunLengthDecode filter\n"
             "   /Interpolate false >> image\n",
             prn_rect.width(), prn_rect.height());
-    } 
-  unsigned char *buffer;
-  GPBuffer<unsigned char> gbuffer(buffer,buffer_size);
-  unsigned char *rle_in;
-  GPBuffer<unsigned char> grle_in(rle_in,ps_chunk_height*prn_rect.width());
-  unsigned char *rle_out;
-  GPBuffer<unsigned char> grle_out(rle_out,2*ps_chunk_height*prn_rect.width());
-    {
-      // Start storing image in bands
-      unsigned char * rle_out_end = rle_out;
-      GRect grectBand = prn_rect;
-      grectBand.ymax = grectBand.ymin;
-      while(grectBand.ymax < prn_rect.ymax)
-        {
-          // Compute next band
-          grectBand.ymin = grectBand.ymax;
-          grectBand.ymax = grectBand.ymin+band_bytes/grectBand.width();
-          if (grectBand.ymax > prn_rect.ymax)
-            grectBand.ymax = prn_rect.ymax;
-          GRect all(0,0, dimg->get_width(),dimg->get_height());
-          pm = 0;
-          if (options.get_mode() == Options::FORE)
-            pm = dimg->get_fg_pixmap(grectBand, all);
-          else if (options.get_mode() == Options::BACK)
-            pm = dimg->get_bg_pixmap(grectBand, all);
-          else
-            pm = dimg->get_pixmap(grectBand, all);
-          // Store next band
-          unsigned char *buf_ptr = buffer;
-          if (do_color && pm)
-            {
-              int y=0;
-              while(y<grectBand.height())
-                {
-                  int row, y1;
-                  unsigned char *ptr, *ptr1;
-                  // Doing R component of current chunk
-                  for (row=0,ptr=rle_in,y1=y; 
-                       row<ps_chunk_height && y1<grectBand.height(); 
-                       row++,y1++)
-                    {
-                      GPixel *pix = (*pm)[y1];
-                      for (int x=grectBand.width(); x>0; x--,pix++)
-                        *ptr++ = ramp[pix->r];
-                    }
-                  ptr1 = RLE_encode(rle_out, rle_in, ptr); 
-                  *ptr1++ = 0x80;
-                  buf_ptr = ASCII85_encode(buf_ptr, rle_out, ptr1);
-                  *buf_ptr++ = '~'; *buf_ptr++ = '>'; *buf_ptr++ = '\n';
-                  // Doing G component of current chunk
-                  for (row=0,ptr=rle_in,y1=y; 
-                       row<ps_chunk_height && y1<grectBand.height(); 
-                       row++,y1++)
-                    {
-                      GPixel *pix = (*pm)[y1];
-                      for (int x=grectBand.width(); x>0; x--,pix++)
-                        *ptr++ = ramp[pix->g];
-                    }
-                  ptr1 = RLE_encode(rle_out, rle_in, ptr); 
-                  *ptr1++ = 0x80;
-                  buf_ptr = ASCII85_encode(buf_ptr, rle_out, ptr1);
-                  *buf_ptr++ = '~'; 
-                  *buf_ptr++ = '>'; 
-                  *buf_ptr++ = '\n';
-                  // Doing B component of current chunk
-                  for (row=0, ptr=rle_in, y1=y;
-                       row<ps_chunk_height && y1<grectBand.height(); 
-                       row++,y1++)
-                    {
-                      GPixel *pix = (*pm)[y1];
-                      for (int x=grectBand.width(); x>0; x--,pix++)
-                        *ptr++ = ramp[pix->b];
-                    }
-                  ptr1 = RLE_encode(rle_out, rle_in, ptr);
-                  *ptr1++ = 0x80;
-                  buf_ptr = ASCII85_encode(buf_ptr, rle_out, ptr1);
-                  *buf_ptr++ = '~'; 
-                  *buf_ptr++ = '>'; 
-                  *buf_ptr++ = '\n';
-                  y=y1;
-                  if (refresh_cb) 
-                    refresh_cb(refresh_cl_data);
-                } //while (y>=0)
-            } 
-          else if (pm)
-            {
-              // Don't use color
-              int y=0;
-              while(y<grectBand.height())
-                {
-                  unsigned char *ptr = rle_in;
-                  for(int row=0;
-                      row<ps_chunk_height && y<grectBand.height(); 
-                      row++,y++)
-                    {
-                      GPixel *pix = (*pm)[y];
-                      for (int x=grectBand.width(); x>0; x--,pix++)
-                        *ptr++ = ramp[GRAY(pix->r,pix->g,pix->b)];
-                    }
-                  rle_out_end = RLE_encode(rle_out_end, rle_in, ptr);
-                  unsigned char *encode_to = rle_out 
-                    + (rle_out_end-rle_out)/4*4;
-                  int bytes_left = rle_out_end-encode_to;
-                  buf_ptr = ASCII85_encode(buf_ptr, rle_out, encode_to);
-                  *buf_ptr++ = '\n';
-                  memcpy(rle_out, encode_to, bytes_left);
-                  rle_out_end = rle_out+bytes_left;
-                  if (refresh_cb) 
-                    refresh_cb(refresh_cl_data);
-                }
-              if (grectBand.ymax >= prn_rect.ymax)
-                {
-                  *rle_out_end++ = 0x80; // Add EOF marker
-                  buf_ptr = ASCII85_encode(buf_ptr, rle_out, rle_out_end);
-                  *buf_ptr++ = '~'; 
-                  *buf_ptr++ = '>'; 
-                  *buf_ptr++ = '\n';
-                }
-            }
-          str.writall(buffer, buf_ptr-buffer);
-          if (prn_progress_cb)
-            {
-              double done=(double) (grectBand.ymax
-                                    - prn_rect.ymin)/prn_rect.height();
-              if ((int) (20*print_done)!=(int) (20*done))
-                {
-                  print_done=done;
-                  prn_progress_cb(done, prn_progress_cl_data);
-                }
-            }
-        }
-      write(str, "\n");
-    } 
+    }
+  const PrintHooks hooks={refresh_cb,refresh_cl_data,prn_progress_cb,prn_progress_cl_data};
+  write_raster_bands(str,dimg,prn_rect,&options,do_color,buffer_size,ps_chunk_height,ramp,hooks);
+  write(str, "\n");
   write(str, "grestore\n");
 }
 
@@ -2019,7 +1958,7 @@ print_image(ByteStream &str,
     {
       print_image_lev1(str, dimg, prn_rect);
     }
-  else if (options.get_level() < 3 && dimg->get_fgpm())
+  else if (options.get_level() < 3 && has_foreground_brush(*dimg))
     {
       switch(options.get_mode())
         {
@@ -2066,11 +2005,21 @@ print_image(ByteStream &str,
 
 
 
+static void
+map_print_rect(GRect &prn_rect, const GRect &img_rect, DjVuImage &dimg)
+{
+  GRectMapper mapper;
+  mapper.set_input(img_rect);
+  GRect full_rect(0, 0, dimg.get_width(), dimg.get_height());
+  mapper.set_output(full_rect);
+  mapper.map(prn_rect);
+}
+
 void
 DjVuToPS::
-print(ByteStream &str, 
+print(ByteStream &str,
       GP<DjVuImage> dimg,
-      const GRect &prn_rect_in, 
+      const GRect &prn_rect_in,
       const GRect &img_rect,
       int override_dpi)
 {
@@ -2088,11 +2037,7 @@ print(ByteStream &str,
     G_THROW(ERR_MSG("DjVuToPS.empty_rect"));
   if (img_rect.isempty())
     G_THROW(ERR_MSG("DjVuToPS.bad_scale"));
-  GRectMapper mapper;
-  mapper.set_input(img_rect);
-  GRect full_rect(0, 0, dimg->get_width(), dimg->get_height());
-  mapper.set_output(full_rect);
-  mapper.map(prn_rect);
+  map_print_rect(prn_rect,img_rect,*dimg);
   int image_dpi =  dimg->get_dpi();
   if (override_dpi>0) 
     image_dpi = override_dpi;
@@ -2297,19 +2242,59 @@ set_info_cb(void (*_info_cb)(int, int, int, Stage, void*),
   info_cl_data=_info_cl_data;
 }
 
-GP<DjVuImage>
-DjVuToPS::
-decode_page(GP<DjVuDocument> doc, 
-            int page_num, int cnt, int todo)
+static void
+prepare_decode_port(GP<DjVuToPS::DecodePort> &port, const GP<DjVuDocument> &doc)
 {
-  DEBUG_MSG("processing page #" << page_num << "\n");
   if (! port)
     {
-      port = DecodePort::create();
+      port = DjVuToPS::DecodePort::create();
       DjVuPort::get_portcaster()->add_route((DjVuDocument*)doc, port);
     }
   port->decode_event_received = false;
   port->decode_done = 0;
+}
+
+// The page is decoded asynchronously. A refresh callback may change the
+// progress callback while this loop waits for the next port event.
+static void
+wait_for_print_page(const GP<DjVuToPS::DecodePort> &port, const GP<DjVuFile> &djvu_file,
+                    int page_num, const PrintHooks &hooks)
+{
+  port->decode_page_url = djvu_file->get_url();
+  if (djvu_file->is_decode_ok())
+    return;
+  DEBUG_MSG("decoding\n");
+  if (hooks.progress)
+    hooks.progress(0, hooks.progress_data);
+  while(! djvu_file->is_decode_ok())
+    {
+      while(!port->decode_event_received &&
+            !djvu_file->is_decode_ok())
+        {
+          port->decode_event.wait(250);
+          if (hooks.refresh)
+            hooks.refresh(hooks.refresh_data);
+        }
+      port->decode_event_received = false;
+      if (djvu_file->is_decode_failed() ||
+          djvu_file->is_decode_stopped())
+        G_THROW(ERR_MSG("DjVuToPS.no_image")
+                + GUTF8String("\t")
+                + GUTF8String(page_num));
+      if (hooks.progress)
+        hooks.progress(port->decode_done, hooks.progress_data);
+    }
+  if (hooks.progress)
+    hooks.progress(1, hooks.progress_data);
+}
+
+GP<DjVuImage>
+DjVuToPS::
+decode_page(GP<DjVuDocument> doc,
+            int page_num, int cnt, int todo)
+{
+  DEBUG_MSG("processing page #" << page_num << "\n");
+  prepare_decode_port(port,doc);
   GP<DjVuFile> djvu_file;
   GP<DjVuImage> dimg;
   if (page_num >= 0 && page_num < doc->get_pages_num())
@@ -2328,32 +2313,8 @@ decode_page(GP<DjVuDocument> doc,
   // The plugin will deadlock otherwise.
   dimg = doc->get_page(page_num, false);
   djvu_file = dimg->get_djvu_file();
-  port->decode_page_url = djvu_file->get_url();
-  if (djvu_file->is_decode_ok())
-    return dimg;
-  DEBUG_MSG("decoding\n");
-  if (dec_progress_cb)
-    dec_progress_cb(0, dec_progress_cl_data);
-  while(! djvu_file->is_decode_ok())
-    {
-      while(!port->decode_event_received && 
-            !djvu_file->is_decode_ok())
-        {
-          port->decode_event.wait(250);
-          if (refresh_cb) 
-            refresh_cb(refresh_cl_data);
-        }
-      port->decode_event_received = false;
-      if (djvu_file->is_decode_failed() || 
-          djvu_file->is_decode_stopped())
-        G_THROW(ERR_MSG("DjVuToPS.no_image") 
-                + GUTF8String("\t") 
-                + GUTF8String(page_num));
-      if (dec_progress_cb)
-        dec_progress_cb(port->decode_done, dec_progress_cl_data);
-    }
-  if (dec_progress_cb)
-    dec_progress_cb(1, dec_progress_cl_data);
+  const PrintHooks hooks={refresh_cb,refresh_cl_data,dec_progress_cb,dec_progress_cl_data};
+  wait_for_print_page(port, djvu_file, page_num, hooks);
   return dimg;
 }
 

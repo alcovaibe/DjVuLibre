@@ -88,3 +88,16 @@ the order of page information, annotations, metadata, text and OCR.
 Use `xml-regression.py` with the full prefix and source root. Include
 rectangles, circles, ovals, polygons and default regions at different
 scales when comparing the serialized annotations.
+
+## DjVuToPS
+
+Band output shares run-length and ASCII85 encoding across color and
+gray channels. Glyph selection, palette output and brush sampling
+are independent operations. The page wait loop keeps asynchronous
+decoding and checks for refresh and progress callbacks on each pass.
+It holds references to the registered callback slots so a callback
+can replace itself.
+
+Compare PS levels 1–3, color and gray output, foreground, background,
+black-and-white, EPS and booklet output. Normalize only the generated
+`%%CreationDate` line.
