@@ -495,27 +495,30 @@ struct CC
 };
 
 
-// -- An image composed of runs
-class CRLEImage 
+// The run array and its component index are always rebuilt together.
+struct ColorComponents
+{
+  GTArray<Run> runs;
+  GTArray<CC> ccs;
+  int nregularccs = 0;
+
+  void insert_runs(int y, const short *x1x2color, int count);
+  void make_ccs_from_ccids();
+  void sort_in_reading_order(int width);
+};
+
+// R4 and R6 have the same geometry but different palette and run encodings.
+class CRLEImage
 {
 public:
-  int height;            // Height of the image in pixels
-  int width;             // Width of the image in pixels
-  GP<DjVuPalette> pal;   // Color palette
-  GTArray<Run>    runs;  // Array of runs
-  GTArray<CC>     ccs;   // Array of component descriptors
-  int  nregularccs;      // Number of regular ccs (set by merge_and_split_ccs)
-  char bg_flags;         // Comment flags about background.
-  char fg_flags;         // Comment flags about foreground.
-  CRLEImage(BufferByteStream &bs);
-  GP<GBitmap> get_bitmap_for_cc(int ccid) const;
-  void make_ccids_by_analysis();
-  void make_ccs_from_ccids();
-  void merge_and_split_ccs(int smallsize, int largesize);
-  void sort_in_reading_order(); 
-private:
+  int height = 0;
+  int width = 0;
+  GP<DjVuPalette> pal;
+  ColorComponents components;
+  char bg_flags = 0;
+  char fg_flags = 0;
+
   unsigned int read_integer(BufferByteStream &bs);
-  void insert_runs(int y, const short *x1x2color, int nruns);
   void read_bitonal_runs(BufferByteStream &bs, short *row);
   void read_color_runs(BufferByteStream &bs, short *row, int ncolors);
 };
@@ -541,7 +544,6 @@ read_layer_flags(const char *comment, char &bg, char &fg)
     }
 }
 
-// -- Helper for CRLEImage::CRLEImage(ByteStream &bs)
 unsigned int 
 CRLEImage::read_integer(BufferByteStream &bs)
 {
@@ -565,9 +567,8 @@ CRLEImage::read_integer(BufferByteStream &bs)
 }
 
 
-// -- Helper for CRLEImage::CRLEImage(ByteStream &bs)
 void
-CRLEImage::insert_runs(int y, const short *x1x2color, int count)
+ColorComponents::insert_runs(int y, const short *x1x2color, int count)
 {
   if (count > 0)
     {
@@ -616,7 +617,7 @@ CRLEImage::read_bitonal_runs(BufferByteStream &bs, short *row)
       p = 1 - p;
       if (c >= width)
         {
-          insert_runs(n, row, (px-row)/3);
+          components.insert_runs(n, row, (px-row)/3);
           c = 0;
           p = 0;
           n -= 1;
@@ -655,7 +656,7 @@ CRLEImage::read_color_runs(BufferByteStream &bs, short *row, int ncolors)
       c += x;
       if (c >= width)
         {
-          insert_runs(n, row, (px-row)/3);
+          components.insert_runs(n, row, (px-row)/3);
           c = 0;
           p = 0;
           n -= 1;
@@ -666,39 +667,39 @@ CRLEImage::read_color_runs(BufferByteStream &bs, short *row, int ncolors)
 
 // -- Constructs CRLEImage from a run length encoded file,
 //    making sure that runs are properly sorted.
-CRLEImage::CRLEImage(BufferByteStream &bs)
-  : height(0), width(0), nregularccs(0), bg_flags(0), fg_flags(0)
+static void
+read_foreground(BufferByteStream &bs, CRLEImage &image)
 {
   unsigned int magic = bs.read16();
-  width = read_integer(bs);
-  height = read_integer(bs);
-  if (width<1 || height<1)
+  image.width = image.read_integer(bs);
+  image.height = image.read_integer(bs);
+  if (image.width<1 || image.height<1)
     G_THROW("csepdjvu: corrupted input file (bad image size)");
   // An array for the runs and the buffered data
-  GTArray<short> ax(3*width+3);
+  GTArray<short> ax(3*image.width+3);
   // File format switch
   if (magic == 0x5234) // Black&White RLE data
     {
       // Skip one character
       bs.get(); 
       // Setup palette with one color
-      pal = DjVuPalette::create();
+      image.pal = DjVuPalette::create();
       static char zeroes[4];
       GP<ByteStream> gzbs=ByteStream::create_static(zeroes,4);
       ByteStream &zbs=*gzbs;
-      pal->decode_rgb_entries(zbs, 1);
-      read_bitonal_runs(bs, ax);
+      image.pal->decode_rgb_entries(zbs, 1);
+      image.read_bitonal_runs(bs, ax);
     } else if (magic == 0x5236) { // Color-RLE data 
       // Read ncolors and skip one character.
-      int ncolors = read_integer(bs);
+      int ncolors = image.read_integer(bs);
       bs.get();
       // Setup palette 
       if (ncolors<1 || ncolors>4095) 
         G_THROW("csepdjvu: corrupted input file (bad number of colors)");
 
-      pal = DjVuPalette::create();
-      pal->decode_rgb_entries(bs, ncolors);
-      read_color_runs(bs, ax, ncolors);
+      image.pal = DjVuPalette::create();
+      image.pal->decode_rgb_entries(bs, ncolors);
+      image.read_color_runs(bs, ax, ncolors);
     } else { // Unrecognized file
       G_THROW("csepdjvu: corrupted input file (bad file header)");
     }
@@ -707,10 +708,9 @@ CRLEImage::CRLEImage(BufferByteStream &bs)
 
 // -- Performs color connected component analysis
 //    assuming that runs are already y-x sorted.
-void
-CRLEImage::make_ccids_by_analysis()
+static void
+make_ccids_by_analysis(GTArray<Run> &runs)
 {
-  // runs.sort(); (we know that runs are 
   // Single Pass Connected Component Analysis (with unodes)
   int n;
   int p=0;
@@ -774,7 +774,7 @@ CRLEImage::make_ccids_by_analysis()
 
 // -- Constructs the ``ccs'' array from run's ccids.
 void
-CRLEImage::make_ccs_from_ccids()
+ColorComponents::make_ccs_from_ccids()
 {
   jb2::group_runs_by_ccid(runs, ccs, nregularccs);
   for (int n=0; n<ccs.size(); ++n)
@@ -822,16 +822,18 @@ makeccid(const Grid_x_Color &x, GMap<Grid_x_Color,int> &map, int &ncc)
 
 
 // -- Merges small ccs of similar color and splits large ccs
-void
-CRLEImage::merge_and_split_ccs(int smallsize, int largesize)
+static void
+merge_and_split_ccs(ColorComponents &components, int smallsize, int largesize)
 {
+  GTArray<Run> &runs = components.runs;
+  GTArray<CC> &ccs = components.ccs;
   int ncc = ccs.size();
   int nruns = runs.size();
   int splitsize = largesize;
   if (ncc <= 0) return;
   // Associative map for storing merged ccids
   GMap<Grid_x_Color,int> map;
-  nregularccs = ncc;
+  components.nregularccs = ncc;
   // Set the correct ccids for the runs
   for (int ccid=0; ccid<ccs.size(); ccid++)
     {
@@ -890,39 +892,16 @@ CRLEImage::merge_and_split_ccs(int smallsize, int largesize)
         }
     }
   // Recompute cc descriptors
-  make_ccs_from_ccids();
+  components.make_ccs_from_ccids();
 }
 
 
 // -- Sort regular components in approximate reading order
 void
-CRLEImage::sort_in_reading_order()
+ColorComponents::sort_in_reading_order(int width)
 {
   jb2::sort_reading_order(ccs, runs, nregularccs, width);
 }
-
-
-// -- Creates a bitmap for a particular component
-GP<GBitmap>   
-CRLEImage::get_bitmap_for_cc(const int ccid) const
-{
-  const CC &cc = ccs[ccid];
-  const GRect &bb = cc.bb;
-  GP<GBitmap> bits = GBitmap::create(bb.height(), bb.width());
-  const Run *prun = & runs[(int)cc.frun];
-  for (int i=0; i<cc.nrun; i++,prun++)
-    {
-      if (prun->y<bb.ymin || prun->y>=bb.ymax)
-        G_THROW("Internal error (y bounds)");
-      if (prun->x1<bb.xmin || prun->x2>=bb.xmax)
-        G_THROW("Internal error (x bounds)");
-      unsigned char *row = (*bits)[prun->y - bb.ymin];
-      for (int x=prun->x1; x<=prun->x2; x++)
-        row[x - bb.xmin] = 1;
-    }
-  return bits;
-}
-
 
 
 // --------------------------------------------------
@@ -961,179 +940,58 @@ read_background(BufferByteStream &bs, int w, int h, int &bgred)
 // HANDLE COMMENTS IN SEP FILES
 // --------------------------------------------------
 
-class Comments
+struct TxtMark : public GPEnabled
 {
-public:
-  Comments(int w, int h, const csepdjvuopts &opts);
-  void process_comments(BufferByteStream &bs, int verbose=0);
-  bool parse_comment_line(BufferByteStream &bs);
-  void make_chunks(IFFByteStream &iff);
-  GP<DjVmNav> get_djvm_nav();
-  GUTF8String get_pagetitle();
-protected:
-  int w;
-  int h;
-  GRectMapper mapper;
-  DjVuTXT::ZoneType detail;
+  int x,y,dx,dy;
+  int inter;
+  GRect r;
+  GUTF8String s;
+};
+
+struct LnkMark : public GPEnabled
+{
+  GRect r;
+  GUTF8String s;
+};
+
+// Direction and spacing are relative to the preceding mark on this line.
+struct TextLine
+{
   int lastx, lasty;
   int lastdirx, lastdiry;
   int lastsize[3];
-  struct TxtMark : public GPEnabled {
-    int x,y,dx,dy;
-    int inter;
-    GRect r;
-    GUTF8String s;
-  };
-  GPList<TxtMark> lastline;
+  GPList<TxtMark> marks;
+};
+
+struct PageText
+{
+  PageText(int w, int h, DjVuTXT::ZoneType detail)
+    : bounds(0,0,w,h), detail(detail)
+  {
+    mapper.set_input(bounds);
+    mapper.set_output(bounds);
+    mapper.mirrory();
+  }
+  GRect bounds;
+  GRectMapper mapper;
+  DjVuTXT::ZoneType detail;
+  TextLine line;
   GP<DjVuTXT> txt;
-  struct LnkMark : public GPEnabled {
-    GRect r;
-    GUTF8String s;
-  };
+};
+
+class Comments
+{
+public:
+  Comments(int w, int h, DjVuTXT::ZoneType detail) : text(w,h,detail) {}
+  GP<DjVmNav> get_djvm_nav() const;
+
+  PageText text;
   GPList<LnkMark> links;
   GP<DjVmNav> nav;
   GUTF8String pagetitle;
-protected:
-  void parse_text_comment(BufferByteStream &bs);
-  void parse_link_comment(BufferByteStream &bs);
-  void parse_bookmark_comment(BufferByteStream &bs);
-  bool allspace(const TxtMark *mark);
-  void textmark(GP<TxtMark> mark);
-  void textflush(void);
-  void append_text_line(const GPList<TxtMark> &words);
 };
 
-Comments::Comments(int w, int h, const csepdjvuopts &opts)
-  : w(w), h(h), detail(opts.text)
-{
-  GRect pagerect(0,0,w,h);
-  mapper.set_input(pagerect);
-  mapper.set_output(pagerect);
-  mapper.mirrory();
-}
-
-void 
-Comments::process_comments(BufferByteStream &bs, int verbose)
-{
-  int c;
-  // Skip null bytes
-  while (! (c = bs.get())) { }
-  // Process comment lines
-  while (c == '#')
-    {
-      const char *message = 0;
-      bs.skip(" \t");
-      G_TRY
-        {
-          if (! parse_comment_line(bs) && verbose > 1)
-            message = "csepdjvu: unrecognized comment '# ";
-          else if (bs.skip(" \t") && bs.expect(c, "\n\r"))
-            bs.unget(c);
-          else if (verbose > 1)
-            message = "csepdjvu: garbage in comments: '";
-        }
-      G_CATCH(ex)
-      {
-        message = 0;
-        GUTF8String str = DjVuMessageLite::LookUpUTF8(ex.get_cause());
-        if (verbose > 1)
-          DjVuPrintErrorUTF8("%s\n",(const char *)str);
-      } 
-      G_ENDCATCH;
-      if (message)
-        DjVuPrintErrorUTF8(message);
-      c = bs.get();
-      while (c != EOF && c != '\r' && c != '\n')
-        {
-          if (message)
-            DjVuPrintErrorUTF8("%c", c);
-          c = bs.get();
-        }
-      if (message)
-        DjVuPrintErrorUTF8("'\n");
-      bs.skip();
-      c = bs.get();
-    }
-  bs.unget(c);
-}
-
-void
-Comments::parse_text_comment(BufferByteStream &bs)
-{
-  GP<TxtMark> mark = new TxtMark;
-  if (! (bs.skip(" \t") && bs.read_pair(mark->x,mark->y) &&
-         bs.skip(" \t") && bs.read_pair(mark->dx,mark->dy) &&
-         bs.skip(" \t") && bs.read_geometry(mark->r) &&
-         bs.skip(" \t") && bs.read_ps_string(mark->s) ) )
-    G_THROW("csepdjvu: corrupted file (syntax error in text comment)");
-  if (mark->r.isempty())
-    G_THROW("csepdjvu: corrupted file (empty rectangle in text comment)");
-  textmark(mark);
-}
-
-void
-Comments::parse_link_comment(BufferByteStream &bs)
-{
-  GP<LnkMark> mark = new LnkMark;
-  if (! (bs.skip(" \t") && bs.read_geometry(mark->r) &&
-         bs.skip(" \t") && bs.read_ps_string(mark->s) ) )
-    G_THROW("csepdjvu: corrupted file (syntax error in link comment)");
-  if (mark->r.isempty())
-    G_THROW("csepdjvu: corrupted file (empty rectangle in link comment)");
-  int ymax = h - mark->r.ymin - 1; // reversed in gsdjvu ?
-  int ymin = h - mark->r.ymax - 1; // reversed in gsdjvu ?
-  mark->r.ymax = ymax;
-  mark->r.ymin = ymin;
-  links.append(mark);
-}
-
-void
-Comments::parse_bookmark_comment(BufferByteStream &bs)
-{
-  int count;
-  GUTF8String url;
-  GUTF8String title;
-  if (! (bs.skip(" \t") && bs.read_integer(count) &&
-         bs.skip(" \t") && bs.read_ps_string(title) &&
-         bs.skip(" \t") && bs.read_ps_string(url) ) )
-    G_THROW("csepdjvu: corrupted file (syntax error in outline comment)");
-  GP<DjVmNav::DjVuBookMark> b =
-    DjVmNav::DjVuBookMark::create(count, title, url);
-  if (b && ! nav)
-    nav = DjVmNav::create();
-  if (b)
-    nav->append(b);
-}
-
-bool
-Comments::parse_comment_line(BufferByteStream &bs)
-{
-  int c = bs.get();
-  switch (c)
-    {
-    case 'T':
-      parse_text_comment(bs);
-      break;
-    case 'L':
-      parse_link_comment(bs);
-      break;
-    case 'B':
-      parse_bookmark_comment(bs);
-      break;
-    case 'P':
-      if (pagetitle.length())
-        G_THROW("csepdjvu: corrupted file (multiple page title comments)");
-      if (!(bs.skip(" \t") && bs.read_ps_string(pagetitle)))
-        G_THROW("csepdjvu: corrupted file (syntax error in title comment)");
-      break;
-    default:
-      bs.unget(c);
-      return false;
-    }
-  return true;
-}
-
-static int 
+static int
 median3(int *p)
 {
   if (p[0] > p[1])
@@ -1142,7 +1000,7 @@ median3(int *p)
     return MIN(p[1],MAX(p[0],p[2]));
 }
 
-static bool 
+static bool
 allspaces(const GUTF8String &s)
 {
   bool ok = true;
@@ -1152,64 +1010,17 @@ allspaces(const GUTF8String &s)
   return ok;
 }
 
-void 
-Comments::textmark(GP<TxtMark> mark)
+static void
+append_text_line(PageText &page, const GPList<TxtMark> &words)
 {
-  // determine direction
-  int dirx = 0;
-  int diry = 0;
-  int size = 0;
-  if (abs(mark->dx) > 8*abs(mark->dy))
-    {
-      dirx = (mark->dx > 0) ? +1 : -1;
-      size = mark->r.height();
-    }
-  else if (abs(mark->dy) > 8*abs(mark->dy))
-    {
-      diry = (mark->dy > 0) ? +1 : -1;
-      size = mark->r.width();
-    }
-  // make mark
-  mark->inter = 0;
-  // flush previous line
-  if (lastline.size())
-    {
-      if (size != lastsize[0])
-        {
-          lastsize[2] = lastsize[1];
-          lastsize[1] = lastsize[0];
-          lastsize[0] = size;
-        }
-      int fontsize = median3(lastsize) + 1;
-      int shx = (mark->x - lastx) * 100 / fontsize;
-      int shy = (mark->y - lasty) * 100 / fontsize;
-      int inter = dirx * shx + diry * shy;
-      if ( (dirx || diry) && (dirx == lastdirx) && (diry == lastdiry) &&
-           (inter > -150) && (inter < 300) && 
-           abs(diry * shx + dirx * shy) < 80 )
-        mark->inter = inter;
-      else
-        textflush();
-    }
-  if (! lastline.size())
-    lastsize[0] = lastsize[1] = lastsize[2] = size;
-  lastline.append(mark);
-  lastdirx = dirx;
-  lastdiry = diry;
-  lastx = mark->x + mark->dx;
-  lasty = mark->y + mark->dy;
-}
-
-void
-Comments::append_text_line(const GPList<TxtMark> &words)
-{
+  GP<DjVuTXT> &txt = page.txt;
   if (!words.size())
     return;
   if (! txt)
     {
       txt = DjVuTXT::create();
       txt->page_zone.ztype = DjVuTXT::PAGE;
-      txt->page_zone.rect = GRect(0,0,w,h);
+      txt->page_zone.rect = page.bounds;
       txt->page_zone.text_start = 0;
       txt->page_zone.text_length = 0;
     }
@@ -1220,8 +1031,8 @@ Comments::append_text_line(const GPList<TxtMark> &words)
   for (GPosition p = words; p; ++p)
     {
       GP<TxtMark> word = words[p];
-      mapper.map(word->r);
-      if (detail >= DjVuTXT::WORD)
+      page.mapper.map(word->r);
+      if (page.detail >= DjVuTXT::WORD)
         {
           DjVuTXT::Zone *wzone = lzone->append_child();
           wzone->ztype = DjVuTXT::WORD;
@@ -1243,9 +1054,10 @@ Comments::append_text_line(const GPList<TxtMark> &words)
     }
 }
 
-void 
-Comments::textflush(void)
+static void
+textflush(PageText &page)
 {
+  GPList<TxtMark> &lastline = page.line.marks;
   int size = lastline.size();
   if (size > 0)
     {
@@ -1263,17 +1075,17 @@ Comments::textflush(void)
         for (GPosition p=lastline; p; ++p)
         {
           TxtMark *mark = lastline[p];
-          if (word && mark->inter > wordsep) 
+          if (word && mark->inter > wordsep)
             {
               if (! allspaces(word->s))
                 words.append(word);
               word = 0;
             }
-          if (! word) 
+          if (! word)
             {
               word = mark;
-            } 
-          else 
+            }
+          else
             {
               word->dx += mark->dx;
               word->dy += mark->dy;
@@ -1288,23 +1100,193 @@ Comments::textflush(void)
             words.append(word);
           word = 0;
         }
-      append_text_line(words);
+      append_text_line(page, words);
     }
   lastline.empty();
 }
 
-static int 
+static void
+textmark(PageText &page, GP<TxtMark> mark)
+{
+  TextLine &line = page.line;
+  // determine direction
+  int dirx = 0;
+  int diry = 0;
+  int size = 0;
+  if (abs(mark->dx) > 8*abs(mark->dy))
+    {
+      dirx = (mark->dx > 0) ? +1 : -1;
+      size = mark->r.height();
+    }
+  else if (abs(mark->dy) > 8*abs(mark->dy))
+    {
+      diry = (mark->dy > 0) ? +1 : -1;
+      size = mark->r.width();
+    }
+  // make mark
+  mark->inter = 0;
+  // flush previous line
+  if (line.marks.size())
+    {
+      if (size != line.lastsize[0])
+        {
+          line.lastsize[2] = line.lastsize[1];
+          line.lastsize[1] = line.lastsize[0];
+          line.lastsize[0] = size;
+        }
+      int fontsize = median3(line.lastsize) + 1;
+      int shx = (mark->x - line.lastx) * 100 / fontsize;
+      int shy = (mark->y - line.lasty) * 100 / fontsize;
+      int inter = dirx * shx + diry * shy;
+      if ( (dirx || diry) && (dirx == line.lastdirx) && (diry == line.lastdiry) &&
+           (inter > -150) && (inter < 300) &&
+           abs(diry * shx + dirx * shy) < 80 )
+        mark->inter = inter;
+      else
+        textflush(page);
+    }
+  if (! line.marks.size())
+    line.lastsize[0] = line.lastsize[1] = line.lastsize[2] = size;
+  line.marks.append(mark);
+  line.lastdirx = dirx;
+  line.lastdiry = diry;
+  line.lastx = mark->x + mark->dx;
+  line.lasty = mark->y + mark->dy;
+}
+
+static void
+parse_text_comment(BufferByteStream &bs, PageText &page)
+{
+  GP<TxtMark> mark = new TxtMark;
+  if (! (bs.skip(" \t") && bs.read_pair(mark->x,mark->y) &&
+         bs.skip(" \t") && bs.read_pair(mark->dx,mark->dy) &&
+         bs.skip(" \t") && bs.read_geometry(mark->r) &&
+         bs.skip(" \t") && bs.read_ps_string(mark->s) ) )
+    G_THROW("csepdjvu: corrupted file (syntax error in text comment)");
+  if (mark->r.isempty())
+    G_THROW("csepdjvu: corrupted file (empty rectangle in text comment)");
+  textmark(page, mark);
+}
+
+static void
+parse_link_comment(BufferByteStream &bs, int h, GPList<LnkMark> &links)
+{
+  GP<LnkMark> mark = new LnkMark;
+  if (! (bs.skip(" \t") && bs.read_geometry(mark->r) &&
+         bs.skip(" \t") && bs.read_ps_string(mark->s) ) )
+    G_THROW("csepdjvu: corrupted file (syntax error in link comment)");
+  if (mark->r.isempty())
+    G_THROW("csepdjvu: corrupted file (empty rectangle in link comment)");
+  int ymax = h - mark->r.ymin - 1; // reversed in gsdjvu ?
+  int ymin = h - mark->r.ymax - 1; // reversed in gsdjvu ?
+  mark->r.ymax = ymax;
+  mark->r.ymin = ymin;
+  links.append(mark);
+}
+
+static void
+parse_bookmark_comment(BufferByteStream &bs, GP<DjVmNav> &nav)
+{
+  int count;
+  GUTF8String url;
+  GUTF8String title;
+  if (! (bs.skip(" \t") && bs.read_integer(count) &&
+         bs.skip(" \t") && bs.read_ps_string(title) &&
+         bs.skip(" \t") && bs.read_ps_string(url) ) )
+    G_THROW("csepdjvu: corrupted file (syntax error in outline comment)");
+  GP<DjVmNav::DjVuBookMark> b =
+    DjVmNav::DjVuBookMark::create(count, title, url);
+  if (b && ! nav)
+    nav = DjVmNav::create();
+  if (b)
+    nav->append(b);
+}
+
+static bool
+parse_comment_line(BufferByteStream &bs, Comments &comments)
+{
+  int c = bs.get();
+  switch (c)
+    {
+    case 'T':
+      parse_text_comment(bs, comments.text);
+      break;
+    case 'L':
+      parse_link_comment(bs, comments.text.bounds.height(), comments.links);
+      break;
+    case 'B':
+      parse_bookmark_comment(bs, comments.nav);
+      break;
+    case 'P':
+      if (comments.pagetitle.length())
+        G_THROW("csepdjvu: corrupted file (multiple page title comments)");
+      if (!(bs.skip(" \t") && bs.read_ps_string(comments.pagetitle)))
+        G_THROW("csepdjvu: corrupted file (syntax error in title comment)");
+      break;
+    default:
+      bs.unget(c);
+      return false;
+    }
+  return true;
+}
+
+static void
+process_comments(BufferByteStream &bs, Comments &comments, int verbose)
+{
+  int c;
+  // Skip null bytes
+  while (! (c = bs.get())) { }
+  // Process comment lines
+  while (c == '#')
+    {
+      const char *message = 0;
+      bs.skip(" \t");
+      G_TRY
+        {
+          if (! parse_comment_line(bs, comments) && verbose > 1)
+            message = "csepdjvu: unrecognized comment '# ";
+          else if (bs.skip(" \t") && bs.expect(c, "\n\r"))
+            bs.unget(c);
+          else if (verbose > 1)
+            message = "csepdjvu: garbage in comments: '";
+        }
+      G_CATCH(ex)
+      {
+        message = 0;
+        GUTF8String str = DjVuMessageLite::LookUpUTF8(ex.get_cause());
+        if (verbose > 1)
+          DjVuPrintErrorUTF8("%s\n",(const char *)str);
+      }
+      G_ENDCATCH;
+      if (message)
+        DjVuPrintErrorUTF8(message);
+      c = bs.get();
+      while (c != EOF && c != '\r' && c != '\n')
+        {
+          if (message)
+            DjVuPrintErrorUTF8("%c", c);
+          c = bs.get();
+        }
+      if (message)
+        DjVuPrintErrorUTF8("'\n");
+      bs.skip();
+      c = bs.get();
+    }
+  bs.unget(c);
+}
+
+static int
 bytestream_fputs(miniexp_io_t *io, const char *s)
 {
   ByteStream *outbs = (ByteStream*)io->data[0];
   return (outbs) ? outbs->write((const void*)s, strlen(s)) : -1;
 }
 
-void 
-Comments::make_chunks(IFFByteStream &iff)
+static void
+write_text_chunk(IFFByteStream &iff, PageText &page)
 {
-  // Write text chunk
-  textflush();
+  textflush(page);
+  GP<DjVuTXT> &txt = page.txt;
   if (txt)
     {
       txt->normalize_text();
@@ -1315,7 +1297,11 @@ Comments::make_chunks(IFFByteStream &iff)
       }
       iff.close_chunk();
     }
-  // Create annotation chunk
+}
+
+static void
+write_link_chunk(IFFByteStream &iff, const GPList<LnkMark> &links)
+{
   if (links.size() > 0)
     {
       iff.put_chunk("ANTz");
@@ -1350,7 +1336,7 @@ Comments::make_chunks(IFFByteStream &iff)
 }
 
 GP<DjVmNav>
-Comments::get_djvm_nav()
+Comments::get_djvm_nav() const
 {
   if (nav && nav->getBookMarkCount() && nav->isValidBookmark())
     return nav;
@@ -1358,13 +1344,6 @@ Comments::get_djvm_nav()
     DjVuPrintErrorUTF8("%s", "csepdjvu: corrupted outline comments.\n");
   return 0;
 }
-
-GUTF8String
-Comments::get_pagetitle()
-{
-  return pagetitle;
-}
-
 
 // --------------------------------------------------
 // MAIN COMPRESSION ROUTINE
@@ -1375,35 +1354,36 @@ static void
 encode_foreground(CRLEImage &rimg, JB2Image &jimg, const csepdjvuopts &opts)
 {
   // Perform Color Connected Component Analysis
-  rimg.make_ccids_by_analysis();                  // Obtain ccids
-  rimg.make_ccs_from_ccids();                     // Compute cc descriptors
+  ColorComponents &components = rimg.components;
+  make_ccids_by_analysis(components.runs);
+  components.make_ccs_from_ccids();
   if (opts.verbose > 1)
     DjVuFormatErrorUTF8("%s\t%d", ERR_MSG("csepdjvu.analyzed"),
-                        rimg.ccs.size());
+                        components.ccs.size());
 
   // Post-process Color Connected Components
   int largesize = MIN(500, MAX(64, opts.dpi));
   int smallsize = MAX(2, opts.dpi/150);
-  rimg.merge_and_split_ccs(smallsize,largesize);  // Eliminates gross ccs
+  merge_and_split_ccs(components, smallsize, largesize);
   if (opts.verbose > 1)
     DjVuFormatErrorUTF8( "%s\t%d",
                      ERR_MSG("csepdjvu.merge_split"),
-                     rimg.ccs.size());
-  rimg.sort_in_reading_order();                   // Sort cc descriptors
+                     components.ccs.size());
+  components.sort_in_reading_order(rimg.width);
 
   jimg.set_dimension(rimg.width, rimg.height);
-  int nccs = rimg.ccs.size();
+  int nccs = components.ccs.size();
   for (int ccid=0; ccid<nccs; ccid++)
     {
       JB2Shape shape;
       JB2Blit  blit;
       shape.parent = -1;
       shape.userdata = 0;
-      if (ccid >= rimg.nregularccs)
+      if (ccid >= components.nregularccs)
         shape.userdata |= JB2SHAPE_SPECIAL;
-      shape.bits = rimg.get_bitmap_for_cc(ccid);
+      const CC &cc = components.ccs[ccid];
+      shape.bits = jb2::component_bitmap(cc, components.runs);
       shape.bits->compress();
-      CC& cc = rimg.ccs[ccid];
       blit.shapeno = jimg.add_shape(shape);
       blit.left = cc.bb.xmin;
       blit.bottom = cc.bb.ymin;
@@ -1464,13 +1444,14 @@ csepdjvu_page(BufferByteStream &bs,
               const csepdjvuopts &opts)
 {
   // Read rle data from separation file
-  CRLEImage rimg(bs);
+  CRLEImage rimg;
+  read_foreground(bs, rimg);
   int w = rimg.width;
   int h = rimg.height;
   if (opts.verbose > 1)
     DjVuFormatErrorUTF8( "%s\t%d\t%d\t%d\t%d",
                      ERR_MSG("csepdjvu.summary"),
-                     w, h, rimg.pal->size(), rimg.runs.size());
+                     w, h, rimg.pal->size(), rimg.components.runs.size());
 
   GP<JB2Image> gjimg = JB2Image::create();
   JB2Image &jimg = *gjimg;
@@ -1483,8 +1464,8 @@ csepdjvu_page(BufferByteStream &bs,
     DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("csepdjvu.reduction"), bgred);
 
   // Process comments
-  Comments coms(w, h, opts);
-  coms.process_comments(bs, opts.verbose);
+  Comments coms(w, h, opts.text);
+  process_comments(bs, coms, opts.verbose);
   
   const bool white_background = !bgpix;
   const bool gray_background = white_background || rimg.bg_flags == 'g' || rimg.bg_flags == 'b';
@@ -1558,10 +1539,11 @@ csepdjvu_page(BufferByteStream &bs,
         }
     }
   // -- terminate main composite chunk
-  coms.make_chunks(iff);
+  write_text_chunk(iff, coms.text);
+  write_link_chunk(iff, coms.links);
   iff.close_chunk();
   // -- returns page title and outline
-  pagetitle = coms.get_pagetitle();
+  pagetitle = coms.pagetitle;
   if (! nav) 
     nav = coms.get_djvm_nav();
 }  
