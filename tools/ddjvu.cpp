@@ -84,6 +84,7 @@
 #endif
 
 #include "libdjvu/ddjvuapi.h"
+#include "libdjvu/miniexp.h"
 #include "tiff2pdf.h"
 
 
@@ -132,6 +133,7 @@ char         flag_format = 0;   /* '4','5','6','p','r','t', 'f' */
 int          flag_quality = -1; /* 1-100 jpg, 900 zip, 901 lzw, 1000 raw */
 int          flag_skipcorrupted = 0;
 int          flag_eachpage = 0;
+int          flag_pdftext = 0;
 const char  *flag_pagespec = 0; 
 ddjvu_rect_t info_size;
 ddjvu_rect_t info_segment;
@@ -202,6 +204,156 @@ die(const char *fmt, ...)
   exit(10);
 }
 
+
+#if HAVE_TIFF2PDF
+/* Keep only the original page numbers and orientations while rendering.
+   The PDF pass consumes one text tree at a time in TIFF directory order. */
+typedef struct pdf_page_s {
+  int number, width, height, rotation;
+  struct pdf_page_s *next;
+} pdf_page_t;
+
+static pdf_page_t *pdf_head = 0, **pdf_tail = &pdf_head;
+
+static void
+pdf_record_page(ddjvu_page_t *page, int number)
+{
+  pdf_page_t *p = (pdf_page_t*)malloc(sizeof(pdf_page_t));
+  if (!p)
+    die(i18n("Out of memory."));
+  p->number = number;
+  p->width = ddjvu_page_get_width(page);
+  p->height = ddjvu_page_get_height(page);
+  p->rotation = ddjvu_page_get_rotation(page);
+  p->next = 0;
+  *pdf_tail = p;
+  pdf_tail = &p->next;
+}
+
+/* Return a Unicode scalar and advance even on invalid legacy data. */
+static unsigned int
+pdf_scalar(const unsigned char **cursor, const unsigned char *end)
+{
+  unsigned int c = *(*cursor)++;
+  if (c < 0x80)
+    return c < 32 ? 32 : c;
+  if (c < 0xc2 || c > 0xf4)
+    return 0xfffd;
+  int count = (c < 0xe0) ? 1 : (c < 0xf0) ? 2 : 3;
+  unsigned int minimum = count == 1 ? 0x80 : count == 2 ? 0x800 : 0x10000;
+  c &= 0x3f >> count;
+  while (count--)
+    {
+      if (*cursor == end || (**cursor & 0xc0) != 0x80)
+        return 0xfffd;
+      c = (c << 6) | (*(*cursor)++ & 0x3f);
+    }
+  if (c < minimum || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff)
+    return 0xfffd;
+  return c;
+}
+
+static size_t
+pdf_zone(FILE *file, miniexp_t zone, t2p_text_map *map)
+{
+  size_t written = 0;
+  miniexp_t children = zone;
+  for (int i = 0; i < 5; i++)
+    children = miniexp_cdr(children);
+  if (!miniexp_stringp(miniexp_car(children)))
+    {
+      for (; miniexp_consp(children); children = miniexp_cdr(children))
+        written += pdf_zone(file, miniexp_car(children), map);
+      return written;
+    }
+
+  const char *data = 0;
+  size_t len = miniexp_to_lstr(miniexp_car(children), &data);
+  if (!len)
+    return 0;
+  double left = miniexp_to_int(miniexp_nth(1, zone));
+  double bottom = miniexp_to_int(miniexp_nth(2, zone));
+  double width = miniexp_to_int(miniexp_nth(3, zone)) - left;
+  double height = miniexp_to_int(miniexp_nth(4, zone)) - bottom;
+  if (width <= 0 || height <= 0)
+    return 0;
+
+  const unsigned char *start = (const unsigned char*)data;
+  const unsigned char *end = start + len;
+  const unsigned char *p = start;
+  size_t count = 0;
+  while (p < end)
+    {
+      pdf_scalar(&p, end);
+      count++;
+    }
+  /* A blank glyph advances half an em. The baseline sits 0.2 em above
+     the bottom of the unrotated DjVu box. Send hex bytes only to PDF. */
+  written += fprintf(file, "%.8f 0 0 %.4f %.4f %.4f Tm ",
+                     2 * width / count, height, left, bottom + height * 0.2);
+  int block = -1;
+  p = start;
+  while (p < end)
+    {
+      int c = t2p_text_code(map, pdf_scalar(&p, end));
+      if (c < 0)
+        die(i18n("Cannot allocate the PDF character map."));
+      if ((c >> 8) != block)
+        {
+          if (block >= 0)
+            written += fprintf(file, "> Tj ");
+          block = c >> 8;
+          written += fprintf(file, "/U%d 1 Tf <", block);
+        }
+      written += fprintf(file, "%02X", (unsigned int)c & 255);
+    }
+  written += fprintf(file, "> Tj\n");
+  return written;
+}
+
+static size_t
+pdf_write_text(FILE *file, double width, double height, t2p_text_map *map)
+{
+  pdf_page_t *page = pdf_head;
+  miniexp_t root;
+  size_t written = 0;
+  if (!page)
+    die(i18n("Missing PDF page metadata."));
+  pdf_head = page->next;
+  if (!pdf_head)
+    pdf_tail = &pdf_head;
+  while ((root = ddjvu_document_get_pagetext(doc, page->number-1, "word"))
+         == miniexp_dummy)
+    handle(TRUE);
+  if (root && !miniexp_consp(root))
+    die(i18n("Cannot read text for page %d."), page->number);
+  if (root)
+    {
+      /* Both coordinate systems start at bottom left. PDF dimensions
+         already reflect the initial counterclockwise DjVu rotation. */
+      written += fprintf(file, "q %.10f 0 0 %.10f 0 0 cm\n",
+                         width / page->width, height / page->height);
+      switch (page->rotation)
+        {
+        case 1:
+          written += fprintf(file, "0 1 -1 0 %d 0 cm\n", page->width);
+          break;
+        case 2:
+          written += fprintf(file, "-1 0 0 -1 %d %d cm\n", page->width, page->height);
+          break;
+        case 3:
+          written += fprintf(file, "0 -1 1 0 0 %d cm\n", page->height);
+          break;
+        }
+      written += fprintf(file, "BT 3 Tr\n");
+      written += pdf_zone(file, root, map);
+      written += fprintf(file, "ET Q\n");
+      ddjvu_miniexp_release(doc, root);
+    }
+  free(page);
+  return written;
+}
+#endif
 
 void
 inform(ddjvu_page_t *page, int pageno)
@@ -702,7 +854,8 @@ closefile(int pageno)
       args[0] = programname;
       args[1] = "-o";
       args[2] = filename;
-      if (tiff2pdf(tiff, fout, 3, args) != EXIT_SUCCESS)
+      if (tiff2pdf(tiff, fout, 3, args, flag_pdftext ? pdf_write_text : 0)
+          != EXIT_SUCCESS || pdf_head)
         die(i18n("Error occurred while creating PDF file."));
       TIFFClose(tiff);
       tiff = 0;
@@ -769,6 +922,10 @@ dopage(int pageno)
   openfile(pageno);
   inform(page, pageno);
   render(page, pageno);
+#if HAVE_TIFF2PDF
+  if (flag_pdftext)
+    pdf_record_page(page, pageno);
+#endif
   ddjvu_page_release(page);
   closefile(pageno);
 }
@@ -910,6 +1067,7 @@ usage()
          "  -page=PAGESPEC    Select page(s) to be decoded.\n"
          "  -skip             Skip corrupted pages instead of aborting.\n"
          "  -eachpage         Produce one file per page (using %d in outputfile).\n"
+         "  -pdftext          Copy existing hidden text into full PDF pages.\n"
          "  -quality=QUALITY  Specify jpeg quality for lossy tiff output.\n"
          "\n"
          "If <outputfile> is a single dash or omitted, the decompressed image\n"
@@ -989,6 +1147,12 @@ parse_option(int argc, char **argv, int i)
       if (arg) 
         die(i18n(errarg), opt);
       flag_verbose = 1;
+    }
+  else if (!strcmp(opt,"pdftext"))
+    {
+      if (arg)
+        die(i18n(errarg), opt);
+      flag_pdftext = 1;
     }
   else if (!strcmp(opt,"skip"))
     {
@@ -1192,6 +1356,10 @@ main(int argc, char **argv)
       else
         usage();
     }
+
+  /* Do not embed text from outside a selected crop. */
+  if (flag_pdftext && (flag_format != 'f' || flag_segment))
+    die(i18n("Option -pdftext requires -format=pdf without -segment."));
 
   /* Defaults */
   if (! inputfilename)

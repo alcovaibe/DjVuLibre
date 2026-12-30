@@ -29,7 +29,7 @@ github,sourceforge,status_at_source,source_updated_utc,area,master2_state,priori
 29,bugs/294,open,2018-11-12,packaging,external,,
 30,feature-requests/96,open,2019-11-08,project,partial,P3,
 31,feature-requests/97,open,2020-01-11,viewer,external,,
-32,feature-requests/98,open,2020-08-25,conversion,partial,P2,
+32,feature-requests/98,open,2020-08-25,conversion,tested,P2,
 33,feature-requests/99,open,2020-08-25,viewer,external,,
 34,feature-requests/100,open,2020-12-03,viewer,external,,
 35,feature-requests/101,open,2020-12-17,packaging,partial,P2,

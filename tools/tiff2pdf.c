@@ -326,6 +326,38 @@ typedef struct {
 	T2P_TILE* tiles_tiles;
 } T2P_TILES;
 
+/* Pack Unicode values in order of appearance. Keeping mixed scripts in
+   the same 8-bit font avoids splitting most words into several PDF text
+   objects. Allocate tables in groups of 256, one group per used range. */
+struct t2p_text_map {
+	unsigned int *codes[0x1100];
+	unsigned int *scalars[0x1100];
+	unsigned int count;
+};
+
+int t2p_text_code(t2p_text_map *map, unsigned int scalar)
+{
+	unsigned int **page, **font, *code;
+	if (scalar > 0x10ffff)
+		return -1;
+	page = &map->codes[scalar >> 8];
+	if (!*page)
+		*page = (unsigned int*)calloc(256, sizeof(unsigned int));
+	if (!*page)
+		return -1;
+	code = *page + (scalar & 255);
+	if (!*code) {
+		font = &map->scalars[map->count >> 8];
+		if (!*font)
+			*font = (unsigned int*)calloc(256, sizeof(unsigned int));
+		if (!*font)
+			return -1;
+		(*font)[map->count & 255] = scalar;
+		*code = ++map->count;
+	}
+	return (int)*code - 1;
+}
+
 /* This struct is the context of a function to generate PDF from a TIFF. */
 typedef struct {
 	t2p_err_t t2p_error;
@@ -366,6 +398,9 @@ typedef struct {
 	uint16 pdf_minorversion;
 	uint32 pdf_catalog;
 	uint32 pdf_pages;
+	t2p_text_writer text;
+	uint32 fonts;
+	t2p_text_map *map;
 	uint32 pdf_info;
 	uint32 pdf_palettecs;
 	uint16 pdf_fitwindow;
@@ -833,7 +868,8 @@ checkMultiply64(uint64 first, uint64 second, T2P* t2p)
   */
 
 int
-tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv)
+tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
+         t2p_text_writer text)
 {
 	char *outfilename = "<null>";
 	T2P *t2p = NULL;
@@ -847,6 +883,13 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv)
 		goto fail;
 	}
 
+	t2p->text = text;
+	if (text) {
+		t2p->pdf_minorversion = 4;
+		t2p->map = (t2p_text_map*)calloc(1, sizeof(t2p_text_map));
+		if (!t2p->map)
+			goto fail;
+	}
 	while (argv &&
 	       (c = getopt(argc, (void*)argv,
 			   "o:q:u:x:y:w:l:r:p:e:c:a:t:s:k:jzndifbhF")) != -1){
@@ -1117,6 +1160,13 @@ void t2p_free(T2P* t2p)
 	int i = 0;
 
 	if (t2p != NULL) {
+		if (t2p->map) {
+			for (i = 0; i < 0x1100; i++) {
+				free(t2p->map->codes[i]);
+				free(t2p->map->scalars[i]);
+			}
+			free(t2p->map);
+		}
 		if(t2p->pdf_xrefoffsets != NULL){
 			_TIFFfree( (tdata_t) t2p->pdf_xrefoffsets);
 		}
@@ -4413,6 +4463,12 @@ tsize_t t2p_write_pdf_page(uint32 object, T2P* t2p, TIFF* output){
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " 0 R \n", 6);
 	written += t2pWriteFile(output, (tdata_t) "/Resources << \n", 15);
+	if (t2p->text) {
+		buflen = snprintf(buffer, sizeof(buffer), "/Font %lu 0 R\n",
+		                  (unsigned long)t2p->fonts);
+		check_snprintf_ret(t2p, buflen, buffer);
+		written += t2pWriteFile(output, (tdata_t)buffer, buflen);
+	}
 	if( t2p->tiff_tiles[t2p->pdf_page].tiles_tilecount != 0 ){
 		written += t2pWriteFile(output, (tdata_t) "/XObject <<\n", 12);
 		for(i=0;i<t2p->tiff_tiles[t2p->pdf_page].tiles_tilecount;i++){
@@ -4460,6 +4516,8 @@ tsize_t t2p_write_pdf_page(uint32 object, T2P* t2p, TIFF* output){
 		written += t2pWriteFile(output, (tdata_t) ">> \n", 4);
 	}
 	written += t2pWriteFile(output, (tdata_t) "/ProcSet [ ", 11);
+	if (t2p->text)
+		written += t2pWriteFile(output, (tdata_t) "/Text ", 6);
 	if(t2p->pdf_colorspace & T2P_CS_BILEVEL 
 		|| t2p->pdf_colorspace & T2P_CS_GRAY
 		){
@@ -4869,6 +4927,14 @@ tsize_t t2p_write_pdf_page_content_stream(T2P* t2p, TIFF* output){
 		written += t2p_write_pdf_stream(buffer, buflen, output);
 	}
 
+	if (t2p->text) {
+		size_t length = t2p->text(t2p->outputfile, t2p->pdf_pagewidth,
+		                          t2p->pdf_pagelength, t2p->map);
+		if (ferror(t2p->outputfile) || length > INT_MAX)
+			t2p->t2p_error = T2P_ERR_ERROR;
+		else
+			written += (tsize_t)length;
+	}
 	return(written);
 }
 
@@ -5470,6 +5536,113 @@ tsize_t t2p_write_pdf_trailer(T2P* t2p, TIFF* output)
 	return(written);
 }
  
+/* ToUnicode bfchar groups are limited to 100 entries. Each entry
+   maps one byte to a UTF-16BE code unit or a surrogate pair. */
+static int
+t2p_text_cmap(char *out, size_t capacity, t2p_text_map *map, unsigned int block)
+{
+	unsigned int i, count = TIFFmin(256U, map->count - block*256);
+	int length = 0;
+#define CMAP_ADD(...) do { \
+	int n = snprintf(out + length, capacity - length, __VA_ARGS__); \
+	if (n < 0 || (size_t)n >= capacity - length) return -1; \
+	length += n; \
+} while (0)
+	CMAP_ADD("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+	         "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+	         "/CMapName /DjVuOCR%u def\n/CMapType 2 def\n"
+	         "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n", block);
+	for (i = 0; i < count; i++) {
+		unsigned int c = map->scalars[block][i];
+		if (i % 100 == 0)
+			CMAP_ADD("%u beginbfchar\n", TIFFmin(100U, count-i));
+		if (c < 0x10000)
+			CMAP_ADD("<%02X> <%04X>\n", i, c);
+		else
+			CMAP_ADD("<%02X> <%04X%04X>\n", i,
+			         0xD800 + ((c - 0x10000) >> 10), 0xDC00 + (c & 1023));
+		if (i % 100 == 99 || i+1 == count)
+			CMAP_ADD("endbfchar\n");
+	}
+	CMAP_ADD("endcmap\nCMapName currentdict /CMap defineresource pop\nend end\n");
+#undef CMAP_ADD
+	return length;
+}
+
+/* Every Type 3 font shares the same widths, encoding and empty glyph.
+   Only the per-font character mapping varies. */
+static tsize_t
+t2p_write_text_fonts(T2P *t2p, TIFF *output, tsize_t written)
+{
+	char buffer[5120];
+	unsigned int fonts = (t2p->map->count + 255) / 256;
+	unsigned int block;
+	unsigned long base = t2p->fonts, cmap = base + 4;
+	int len;
+#define TEXT_OBJECT() do { \
+	t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++] = written; \
+	written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output); \
+} while (0)
+#define TEXT_LITERAL(s) written += t2pWriteFile(output, (tdata_t)(s), sizeof(s)-1)
+	TEXT_OBJECT();
+	TEXT_LITERAL("<<\n");
+	for (block = 0; block < fonts; block++) {
+		len = snprintf(buffer, sizeof(buffer), "/U%u %lu 0 R\n", block, cmap);
+		cmap += 2;
+		check_snprintf_ret(t2p, len, buffer);
+		written += t2pWriteFile(output, (tdata_t)buffer, len);
+	}
+	TEXT_LITERAL(">>\n");
+	written += t2p_write_pdf_obj_end(output);
+	TEXT_OBJECT();
+	TEXT_LITERAL("[");
+	for (block = 0; block < 256; block++)
+		TEXT_LITERAL("500 ");
+	TEXT_LITERAL("]\n");
+	written += t2p_write_pdf_obj_end(output);
+	TEXT_OBJECT();
+	TEXT_LITERAL("<< /Type /Encoding /Differences [0");
+	for (block = 0; block < 256; block++)
+		TEXT_LITERAL(" /blank");
+	TEXT_LITERAL("] >>\n");
+	written += t2p_write_pdf_obj_end(output);
+	TEXT_OBJECT();
+	TEXT_LITERAL("<< /Length 23 >>\nstream\n500 0 0 -200 500 800 d1\nendstream\n");
+	written += t2p_write_pdf_obj_end(output);
+	for (block = 0; block < fonts; block++) {
+		TEXT_OBJECT();
+		len = snprintf(buffer, sizeof(buffer),
+			"<< /Type /Font /Subtype /Type3 /Name /U%u /Resources << >>\n"
+			"/FontBBox [0 -200 500 800] /FontMatrix [.001 0 0 .001 0 0]\n"
+			"/FontDescriptor << /Type /FontDescriptor /FontName /U%u "
+			"/Flags 4 /FontBBox [0 -200 500 800] /Ascent 800 /Descent -200 "
+			"/ItalicAngle 0 /CapHeight 700 /StemV 80 >>\n"
+			"/FirstChar 0 /LastChar 255 /Widths %lu 0 R /Encoding %lu 0 R "
+			"/CharProcs << /blank %lu 0 R >> /ToUnicode %lu 0 R >>\n",
+			block, block, base+1, base+2, base+3,
+			(unsigned long)t2p->pdf_xrefcount + 1);
+		check_snprintf_ret(t2p, len, buffer);
+		written += t2pWriteFile(output, (tdata_t)buffer, len);
+		written += t2p_write_pdf_obj_end(output);
+		len = t2p_text_cmap(buffer, sizeof(buffer), t2p->map, block);
+		if (len < 0) {
+			t2p->t2p_error = T2P_ERR_ERROR;
+			return written;
+		}
+		TEXT_OBJECT();
+		written += t2p_write_pdf_stream_dict_start(output);
+		written += t2p_write_pdf_stream_dict(len, 0, output);
+		written += t2p_write_pdf_stream_dict_end(output);
+		written += t2p_write_pdf_stream_start(output);
+		written += t2p_write_pdf_stream(buffer, len, output);
+		written += t2p_write_pdf_stream_end(output);
+		written += t2p_write_pdf_obj_end(output);
+	}
+#undef TEXT_LITERAL
+#undef TEXT_OBJECT
+	return written;
+}
+
 /*
 
   This function writes a PDF to a file given a pointer to a TIFF.
@@ -5479,7 +5652,8 @@ tsize_t t2p_write_pdf_trailer(T2P* t2p, TIFF* output)
   library, and TIFFWriteEncodedStrip can be used to write compressed data to 
   the output.  The output is not actually a TIFF file, it is a PDF file.  
 
-  This function uses only t2pWriteFile and TIFFWriteEncodedStrip to write to 
+  The optional OCR callback writes text directly to the binary output file.
+  The raster path uses t2pWriteFile and TIFFWriteEncodedStrip to write to
   the output TIFF file.  When libtiff would otherwise be writing data to the 
   output file, the write procedure of the TIFF structure is replaced with an 
   empty implementation.
@@ -5520,6 +5694,12 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 
 	t2p_read_tiff_init(t2p, input);
 	if(t2p->t2p_error!=T2P_ERR_OK){return(0);}
+	if (t2p->text) {
+		/* Reserve space for shared resources plus one font and CMap
+		   per 256 code points. Only used fonts are written. */
+		t2p->fonts = t2p->pdf_xrefcount + 1;
+		t2p->pdf_xrefcount += 4 + 2 * 0x1100;
+	}
 	t2p->pdf_xrefoffsets= (uint32*) _TIFFmalloc(TIFFSafeMultiply(tmsize_t,t2p->pdf_xrefcount,sizeof(uint32)) );
 	if(t2p->pdf_xrefoffsets==NULL){
 		TIFFError(
@@ -5665,6 +5845,13 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 			written += t2p_write_pdf_stream_length(streamlen, output);
 			written += t2p_write_pdf_obj_end(output);
 		}
+	}
+	if (t2p->text) {
+		if (t2p->pdf_xrefcount + 1 != t2p->fonts) {
+			t2p->t2p_error = T2P_ERR_ERROR;
+			return 0;
+		}
+		written = t2p_write_text_fonts(t2p, output, written);
 	}
 	t2p->pdf_startxref = written;
 	written += t2p_write_pdf_xreftable(t2p, output);

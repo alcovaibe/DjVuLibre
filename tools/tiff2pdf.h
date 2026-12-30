@@ -37,7 +37,13 @@
 #  ifdef __cplusplus
 extern "C" {
 #  endif
-int tiff2pdf(TIFF *input, FILE *output, int argc, const char **argv);
+/* The optional writer appends a text stream after each rendered page.
+   Assign the same code to a Unicode scalar throughout one output file. */
+typedef struct t2p_text_map t2p_text_map;
+int t2p_text_code(t2p_text_map *, unsigned int scalar);
+typedef size_t (*t2p_text_writer)(FILE *, double, double, t2p_text_map *);
+int tiff2pdf(TIFF *input, FILE *output, int argc, const char **argv,
+             t2p_text_writer text);
 #  ifdef __cplusplus
 }
 #  endif

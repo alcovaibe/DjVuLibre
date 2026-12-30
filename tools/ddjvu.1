@@ -103,6 +103,9 @@ using lossless compression.
 Enabling lossy JPEG compression (see option 
 .BI "-quality"
 below) often produces much smaller files.
+To include the existing hidden text, specify
+.BR "-pdftext" .
+By default only the page images are exported.
 An alternate way to produce PDF 
 file consists in first using
 .BR djvups (1)
@@ -269,6 +272,19 @@ sub-image is much faster than rendering the complete image.
 The output file will always have size
 .IR w x h 
 when this option is specified.
+.TP
+.B "-pdftext"
+Add a searchable text layer to full pages selected with
+.BR "-format=pdf" .
+For example,
+.B "ddjvu -format=pdf -pdftext -quality=85 book.djvu book.pdf"
+copies existing text in document order and keeps the rendered images.
+Pages without text remain images.
+This command does not perform optical character recognition.
+It copies hidden text even where it differs from the visible page.
+Inspect sensitive documents before sharing them.
+This option cannot be combined with
+.BR "-segment" .
 .TP
 .BI "-quality=" "factor"
 Enables lossy JPEG compression for TIFF and PDF files.

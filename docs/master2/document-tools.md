@@ -116,6 +116,12 @@ scenario unverified.
 
 ## Export a searchable PDF · [#32](https://github.com/alcovaibe/DjVuLibre/issues/32)
 
+For direct conversion with the full build, run
+`ddjvu -format=pdf -pdftext -quality=85 book.djvu book.pdf`.
+This opt-in path preserves existing hidden text, including content that
+may be invisible in the image. See the [native export guide](searchable-pdf.md)
+for rotations, page selection, unsupported crops and extraction checks.
+
 The optional [Python example](../../tests/master2/searchable-pdf.py) uses the
 full Linux build with XML and PDF support. It runs locally on trusted
 documents and requires ReportLab and pypdf (tested with 4.4.10 and 6.21.4
