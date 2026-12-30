@@ -178,6 +178,12 @@ It executes the existing native regression checks without changing the shipped l
 
 ## Local static analysis
 
+The [fifth dependency review](dependencies.md#fifth-pass-after-aeb6b0d)
+tracks all 50 locations. Sixteen reached ten dependencies or fewer and
+23 others improved. The remaining 34 include the installed message
+union. The report lists the mandatory regressions, compatibility limits
+and measurements. Lizard found no function above 15 in 4,164 functions.
+
 The [fourth Lizard pass](complexity.md#fourth-pass-at-6dcaf9e) brought
 all 46 remaining functions within the review threshold. Lizard 1.26.2
 counted 3,998 functions with a maximum CCN of 15. The report lists each

@@ -2,6 +2,220 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Fifth pass after aeb6b0d
+
+The [starting revision](https://github.com/alcovaibe/DjVuLibre/commit/aeb6b0d4dec53f7fe87f6b526de290d7cf6e3df6)
+had **50** findings across the [five maintainability queries](../../tests/master2/quality.qls).
+The same suite now reports **34**, all from
+`cpp/architecture/classes-with-many-dependencies`. Sixteen locations
+left the report (32%). Another 23 improved but still exceed ten.
+Eleven stayed at the same count. No new location appeared. The suite,
+the threshold and the set of production sources checked are unchanged.
+
+### Counting the original 50 locations
+
+Use the [clean database commands](#reproducing-the-third-pass) on both
+trees with pinned JPEG and TIFF, GCC on Linux x86-64, CodeQL CLI 2.27.7,
+`codeql/cpp-queries` 1.10.2 and `CXXFLAGS="-std=c++11 -O2 -Wall -DNDEBUG"`.
+Keep the build and output directories separate. Match each SARIF result
+to its declaration by file and line within the revision, then by file
+and declaration text between revisions.
+
+For the tables, run the [direct metric](#first-pass-measurements) on all
+source classes with the [friend and typedef cases](#remaining-work).
+Keep the file name and start line as well as the class name in the query
+output. A single template location can have several instantiations and
+SARIF may show only one. Take the **largest** total at each location,
+then the smallest declaration count among instantiations with that total.
+For example, `GMapImpl` had a maximum of 16 even though one reported
+instantiation had 12. Counts include dependencies below the reporting
+threshold. Summing the 50 individual totals gives 1,203 before and 945
+after. Two classes using the same type count it separately.
+
+### Sixteen classes now at ten or below
+
+| Class | Before | After | In declarations after |
+| --- | ---: | ---: | ---: |
+| `NormTraits` | 11 | 4 | 2 |
+| `GPList` | 11 | 8 | 4 |
+| `CRLEImage` | 25 | 8 | 6 |
+| `GListImpl` | 11 | 9 | 8 |
+| `DjVmNav` | 20 | 9 | 9 |
+| `Comments` | 38 | 9 | 9 |
+| `GIFFChunk` | 11 | 10 | 10 |
+| `GSetImpl` | 12 | 10 | 7 |
+| `GListTemplate` | 13 | 10 | 8 |
+| `GMapImpl` | 16 | 10 | 8 |
+| `DataPool::OpenFiles_File` | 17 | 10 | 10 |
+| `IWBitmap::Encode` | 17 | 10 | 10 |
+| `DjVmDir0` | 19 | 10 | 9 |
+| `DjVuNavDir` | 26 | 10 | 10 |
+| `GURL` | 27 | 10 | 8 |
+| `ddjvu_document_s` | 35 | 10 | 10 |
+
+### Twenty-three reductions still above ten
+
+| Class | Before | After | In declarations after |
+| --- | ---: | ---: | ---: |
+| `IWPixmap::Encode` | 18 | 11 | 11 |
+| `DataPool::OpenFiles` | 19 | 11 | 11 |
+| `GMapTemplate` | 17 | 12 | 8 |
+| `GIFFManager` | 14 | 13 | 12 |
+| `DjVuTXT` | 18 | 14 | 12 |
+| `DjVuTXT::Zone` | 17 | 15 | 11 |
+| `GMapPoly` | 18 | 15 | 12 |
+| `JB2Image` | 19 | 17 | 14 |
+| `DjVuErrorList` | 21 | 18 | 13 |
+| `JB2Dict` | 21 | 18 | 15 |
+| `GBitmap` | 23 | 18 | 15 |
+| `MMRDecoder` | 26 | 18 | 16 |
+| `DjVuToPS` | 22 | 19 | 17 |
+| `DjVuPort` | 23 | 19 | 17 |
+| `DjVuANT` | 27 | 21 | 13 |
+| `DjVuMessageLite` | 33 | 21 | 16 |
+| `DjVuPalette` | 31 | 23 | 15 |
+| `lt_XMLTags` | 31 | 29 | 19 |
+| `DjVmDir` | 34 | 29 | 17 |
+| `JB2Dict::JB2Codec` | 35 | 34 | 27 |
+| `DjVmDoc` | 38 | 37 | 24 |
+| `DataPool` | 44 | 42 | 25 |
+| `DjVuDocEditor` | 57 | 56 | 31 |
+
+### Eleven unchanged totals
+
+| Class | Before | After | In declarations after |
+| --- | ---: | ---: | ---: |
+| `DjVuDocument::UnnamedFile` | 12 | 12 | 12 |
+| `ddjvu_message_s` | 12 | 12 | 12 |
+| `GUTF8String` | 13 | 13 | 11 |
+| `DjVuMemoryPort` | 13 | 13 | 12 |
+| `lt_XMLParser` | 13 | 13 | 12 |
+| `GStringRep` | 14 | 14 | 12 |
+| `IW44Image` | 20 | 20 | 15 |
+| `DjVuImage` | 30 | 30 | 29 |
+| `DjVuPortcaster` | 34 | 34 | 21 |
+| `DjVuFile` | 61 | 61 | 43 |
+| `DjVuDocument` | 66 | 66 | 47 |
+
+### Responsibilities and mandatory tests
+
+* [Containers](../../libdjvu/GContainer.h) share operations on ranges
+  and typed list, set and map nodes. Position checks stay with the
+  owning container. [Container regressions](../../tests/master2/lizard-codecs.cpp)
+  cover nested copies, colliding keys and smart pointer ownership.
+* The open file registry owns its lock and eviction list. Each stream
+  groups its pool clients with their lock. [Cache and port tests](../../tests/master2/cache-port.cpp)
+  exercise shared streams, reopening after eviction, error and status
+  queues, routing and disconnects. [URL tests](../../tests/master2/stream-structures.cpp)
+  cover arguments, escaping, fragments and local directories. The
+  [IFF tests](../../tests/master2/iff-manager.cpp) check form and list
+  selectors, short IDs and indexed paths as the manager shares root and
+  path resolution.
+* Bookmark storage, page lookup and legacy file indexes now group
+  related fields in place. The directory and editor share component
+  naming and bundle processing. The [editor test](../../tests/master2/field-groups.cpp)
+  inserts a two-page book twice, saves it, then checks four pages,
+  unique IDs and matching text. The [C client](../../tests/master2/print-options.c)
+  responds to `DDJVU_NEWSTREAM` with real document data in 1,024-byte
+  blocks. The opaque handle keeps stream state separate from event
+  dispatch. No installed header changed.
+* [Codec tests](../../tests/master2/codec-roundtrip.cpp) cover binary
+  and text raster output, color order, tile crops, rotation, inherited
+  JB2 shapes and progressive IW44. Bitmap and pixmap encoders share
+  wavelet framing. Dictionary and image operations share bitmap walks
+  and codec setup.
+* XML parsing, catalogue lookup, text substitution and annotation
+  settings have separate helpers. OCR selection shares zone traversal
+  and preserves line padding. [Text tests](../../tests/master2/lizard-text.cpp)
+  cover duplicate names, entities and settings.
+  [Annotation tests](../../tests/master2/annotation-io.cpp) exercise
+  geometry and serialization.
+* `csepdjvu` separates color runs from connected components and reuses
+  the component bitmap routine. OCR, links and outlines have distinct
+  parsers and output routines. The [build check](../../tests/master2/build-check.sh)
+  compares R4 and R6 masks and checks line and word text, title, outline
+  and link coordinates.
+
+### Fifth pass verification
+
+The original `make check` emitted 68 PASS lines in the full build and
+60 in the minimal build. Running the expanded tests against the original
+production sources gave 72 and 64. Both counts were identical on the
+refactored sources. Installed smoke checks passed 20 and 16 groups
+respectively. These are counts of log lines and smoke groups, not counts
+of individual assertions.
+
+Additional comparisons between the two installations covered six
+documents (219 pages), 657 PDF page comparisons, 40 XML serializations
+and 55 PostScript or EPS cases. Pixels and text matched. The PostScript
+comparison removed only `%%CreationDate` and compared stderr too.
+Each profile produced 87 byte-identical DjVu pairs in the JB2 tests
+and passed 30 palette cases. A separate local comparison matched
+1,260 URL and 1,540 IFF results. These differential runs are separate
+from the mandatory build checks.
+
+* On Linux x86-64 the SONAME, installed headers, 2,864 dynamic and
+  2,867 distinct static definitions matched the starting revision
+  with no additions. [LegacyExports.cpp](../../libdjvu/LegacyExports.cpp)
+  retains GCC's `DArray<char>` virtual table and type information, and
+  the LLVM-MinGW checked `GURL` lookup after inlining.
+* [ABI checks](../../tests/master2/abi-check.py) compare all 72 virtual
+  tables and 262 original class layouts against the C++98 reference.
+  Four additional private storage types must be present and agree
+  across C++11 and C++17. [Member probes](field-groups.md#source-and-binary-compatibility)
+  compare 167 offsets and member sizes and check 68 protected paths.
+  Clang record dumps for the three navigation classes, both open file
+  types and `ddjvu_document_s` also matched on Linux and the three PE
+  targets, including the offsets inside the new groups.
+* [Upstream client checks](cxx11.md#moving-an-application-from-upstream)
+  for 3.5.28, 3.5.29 and 3.5.30.1 passed for 16 C layouts, 152 C and
+  25 C++ MiniExp definitions, and C11 and C++98 executables using the
+  new library. The separate comparison still reports 90 other upstream
+  definitions absent or changed. Private C++ users should rebuild.
+* LLVM-MinGW matched all 3,052 x86, 3,053 x64 and 3,055 ARM64 DLL exports
+  with no additions. Imports resolved for 17 tools and a C client on
+  each target. x86 and x64 used minimal builds and ARM64 used JPEG and
+  TIFF. Native Windows execution and MSVC remain unverified.
+* The 38 header probes passed. The configured clang-tidy checks reported
+  no diagnostics in 80 translation units and the C++11 and C++17 header
+  checks. ShellCheck passed five scripts. Lizard 1.26.2 measured 4,164
+  functions, a maximum complexity of 15 and none above 15.
+
+### Boundaries for the next pass
+
+At 33 of the remaining 34 locations, declarations alone account for
+more than ten dependencies in at least one instantiation. Moving method
+bodies alone cannot bring these declarations below the threshold.
+Some are private and can still be redesigned. Consider method signatures
+and layout separately, then repeat symbol, member offset and client
+checks for each change.
+
+* `DataPool::OpenFiles` and `IWPixmap::Encode` each retain eleven
+  dependencies in declarations. Check which clients use the exported
+  stream and codec methods before changing their signatures.
+* `GMapTemplate` is the exception. Its most coupled instantiations
+  have eight dependencies in declarations and twelve in total. Keep
+  compatibility for callers taking pointers to members when reviewing
+  operations inherited through the set and map layers.
+* The installed `ddjvu_message_t` union exposes eleven different message
+  types directly. Removing or nesting those fields would break existing
+  expressions in C and C++. Preserve the current union when designing
+  any future versioned interface. It will continue to be reported.
+* `DjVuDocument`, `DjVuFile` and `DjVuDocEditor` retain 47, 43 and 31
+  dependencies respectively in their declarations. Identify consumers
+  of their protected fields and object layouts before moving storage.
+
+### Separate route copy issue
+
+On both revisions, create four live `GP<DjVuMemoryPort>` objects named
+`upstream`, `relay`, `mirror` and `downstream`. With the shared
+`DjVuPortcaster`, call `add_route(upstream, relay)`, then
+`add_route(relay, downstream)`, then `copy_routes(mirror, relay)`.
+The incoming route walk passes a list position to `route_map.key`,
+which throws `GContainer.bad_pos_cont`. This pass preserves that method.
+A separate fix should check both directions and ensure the original
+connections survive copying.
+
 ## Fourth pass after 75c0d6a
 
 A fresh full build of [75c0d6a](https://github.com/alcovaibe/DjVuLibre/commit/75c0d6ab69fa99f08fe65ebf28b4c1225e4a3e7a)

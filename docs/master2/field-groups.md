@@ -115,9 +115,13 @@ members. The installed C headers require no migration.
 
 Run the following on Linux with GCC for each configured build. The
 probe compiles two small executables with the same configuration. It
-compares 158 member offsets and sizes and checks size and alignment of
-all six types and the derived editor. Private access is enabled only
-for these throwaway probes.
+compares 167 member offsets and sizes and checks the size and alignment
+of nine types and the derived editor. The [fifth dependency review](dependencies.md#fifth-pass-after-aeb6b0d)
+added nine checks to the original 158. They cover the bookmark lock
+and list in `DjVmNav`, five fields in `DjVuNavDir` including both page
+lookups, and both file indexes in `DjVmDir0`. These private storage
+changes leave the 68 protected paths above intact. Private access is
+enabled only for the offset probes.
 
 ```sh
 python3 tests/master2/field-layout.py "$BASE" "$BUILD"
