@@ -820,16 +820,16 @@ protected:
    GP<DataPool>		init_data_pool;
    GP<DjVmDir>		djvm_dir;	// New-style DjVm directory
    GP<DjVmNav>          djvm_nav;
-   int	doc_type;
-   bool needs_compression_flag;
-   bool can_compress_flag;
-   bool needs_rename_flag;
-
-   
-
-   bool			has_url_names;
-   GCriticalSection	url_names_lock;
-   GList<GURL>	url_names;
+   // Format and naming decisions made while opening or saving a document.
+   struct {
+      int type;
+      bool needs_compression;
+      bool can_compress;
+      bool needs_rename;
+      bool has_url_names;
+      GCriticalSection url_names_lock;
+      GList<GURL> url_names;
+   } properties;
    ErrorRecoveryAction	recover_errors;
    bool			verbose_eof;
 public:
@@ -839,32 +839,39 @@ protected:
    bool                 init_started;
    GSafeFlags		flags;
    GSafeFlags		init_thread_flags;
-   DjVuFileCache	* cache;
-   GP<DjVuSimplePort>	simple_port;
+   // The cache is borrowed. The default port is retained by the document.
+   struct {
+      DjVuFileCache *cache;
+      GP<DjVuSimplePort> simple_port;
+   } services;
 
-   GP<DjVmDir0>		djvm_dir0;	// Old-style DjVm directory
-   GP<DjVuNavDir>	ndir;		// Old-style navigation directory
-   GUTF8String		first_page_name;// For OLD_BUNDLED docs only
+   // Old-style DjVm and navigation directories.
+   struct {
+      GP<DjVmDir0> directory;
+      GP<DjVuNavDir> navigation;
+      GUTF8String first_page_name;
+   } legacy;
 
-      // The following is used in init() and destructor to query NDIR
-      // DO NOT USE FOR ANYTHING ELSE. THE FILE IS ZEROED IMMEDIATELY
-      // AFTER IT'S NO LONGER NEEDED. If you don't zero it, ~DjVuDocument()
-      // will kill it, which is a BAD thing if the file's already in cache.
-   GP<DjVuFile>		ndir_file;
-   
-   GPList<UnnamedFile>	ufiles_list;
-   GCriticalSection	ufiles_lock;
+   // Clear this handle as soon as the NDIR query finishes. Otherwise
+   // the destructor will stop a file that may already be in the cache.
+   GP<DjVuFile> ndir_file;
 
-   GPList<ThumbReq>	threqs_list;
-   GCriticalSection	threqs_lock;
+   // Each pending queue retains its own lock.
+   struct {
+      GPList<UnnamedFile> files;
+      GCriticalSection files_lock;
+      GPList<ThumbReq> thumbnails;
+      GCriticalSection thumbnails_lock;
+   } pending;
 
-   GP<DjVuDocument>	init_life_saver;
+   // Keep the document alive while the initialization thread runs.
+   struct {
+      GP<DjVuDocument> life_saver;
+      GThread thread;
+   } worker;
 
-   static const float	thumb_gamma;
+   static const float thumb_gamma;
 
-      // Reads document contents in another thread trying to determine
-      // its type and structure
-   GThread		init_thr;
    static void		static_init_thread(void *);
    void			init_thread(void);
 
@@ -946,25 +953,25 @@ DjVuDocument::is_init_ok(void) const
 inline void
 DjVuDocument::set_needs_compression(void)
 {
-   needs_compression_flag=true;
+   properties.needs_compression=true;
 }
 
 inline bool
 DjVuDocument::needs_compression(void) const
 {
-   return needs_compression_flag;
+   return properties.needs_compression;
 }
 
 inline bool
 DjVuDocument::needs_rename(void) const
 {
-   return needs_rename_flag;
+   return properties.needs_rename;
 }
 
 inline bool
 DjVuDocument::can_compress(void) const
 {
-   return can_compress_flag;
+   return properties.can_compress;
 }
 
 inline bool
@@ -974,7 +981,7 @@ DjVuDocument::is_init_failed(void) const
 }
 
 inline int
-DjVuDocument::get_doc_type(void) const { return doc_type; }
+DjVuDocument::get_doc_type(void) const { return properties.type; }
 
 inline long
 DjVuDocument::get_doc_flags(void) const { return flags; }
@@ -982,7 +989,7 @@ DjVuDocument::get_doc_flags(void) const { return flags; }
 inline bool
 DjVuDocument::is_bundled(void) const
 {
-   return doc_type==BUNDLED || doc_type==OLD_BUNDLED;
+   return properties.type==BUNDLED || properties.type==OLD_BUNDLED;
 }
 
 inline GURL
@@ -1010,15 +1017,15 @@ DjVuDocument::get_thumbnails_gamma(void) const
 inline DjVuFileCache *
 DjVuDocument::get_cache(void) const
 {
-   return cache;
+   return services.cache;
 }
 
 inline GP<DjVmDir>
 DjVuDocument::get_djvm_dir(void) const
 {
-   if (doc_type==SINGLE_PAGE)
+   if (properties.type==SINGLE_PAGE)
       G_THROW( ERR_MSG("DjVuDocument.no_dir") );
-   if (doc_type!=BUNDLED && doc_type!=INDIRECT)
+   if (properties.type!=BUNDLED && properties.type!=INDIRECT)
       G_THROW( ERR_MSG("DjVuDocument.obsolete") );
    return djvm_dir;
 }
@@ -1026,7 +1033,7 @@ DjVuDocument::get_djvm_dir(void) const
 inline GP<DjVmNav>
 DjVuDocument::get_djvm_nav(void) const
 {
-  if (doc_type==BUNDLED || doc_type==INDIRECT)
+  if (properties.type==BUNDLED || properties.type==INDIRECT)
     return djvm_nav;
   return 0;
 }
@@ -1034,15 +1041,15 @@ DjVuDocument::get_djvm_nav(void) const
 inline GP<DjVmDir0>
 DjVuDocument::get_djvm_dir0(void) const
 {
-   if (doc_type!=OLD_BUNDLED)
+   if (properties.type!=OLD_BUNDLED)
       G_THROW( ERR_MSG("DjVuDocument.old_bundle") );
-   return djvm_dir0;
+   return legacy.directory;
 }
 
 inline GP<DjVuNavDir>
 DjVuDocument::get_nav_dir(void) const
 {
-   return ndir;
+   return legacy.navigation;
 }
 
 inline void

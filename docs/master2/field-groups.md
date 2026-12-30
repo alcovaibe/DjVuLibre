@@ -56,3 +56,22 @@ The native test encodes a repeated glyph on two rows and compares each
 rendered row after decoding. Additional comparisons exercised inherited
 dictionaries, two number-coder resets and the two ZP compatibility
 modes. The encoded bytes matched the original implementation.
+
+## DjVuDocument · 28 to 15
+
+`properties` describes document type, conversion flags and cached URL
+names. `services` keeps the borrowed cache and the retained default port
+side by side. `legacy` holds old-style directories and the first page name.
+The temporary NDIR file is released after reading its directory.
+`pending` keeps each queue next to its lock. `worker` retains the
+document throughout initialization. The built-in `DjVuDocEditor` uses
+the updated protected paths.
+
+The optional two-page example checks flags on a new document and
+round trips through URL and ID for both pages. Supply the example
+explicitly so a build with reduced decoder limits can still run the
+in-memory checks.
+
+```sh
+"$BUILD/tests/master2/field-groups" "$PWD/doc/lizard2002.djvu"
+```

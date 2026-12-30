@@ -7,6 +7,8 @@
 #include "ZPCodec.h"
 #include "JB2Image.h"
 #include "GBitmap.h"
+#include "DjVuDocument.h"
+#include "GURL.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -143,14 +145,34 @@ static void jb2_roundtrip()
   puts("PASS JB2 repeated glyph and row transitions");
 }
 
-int main()
+static void document(const char *path)
+{
+  GP<DjVuDocument> empty = DjVuDocument::create_noinit();
+  check(!empty->is_init_complete() && !empty->needs_compression() &&
+        !empty->needs_rename() && !empty->can_compress(), "Initial document flags");
+  empty->set_needs_compression();
+  check(empty->needs_compression(), "Document compression flag");
+  GP<DjVuDocument> doc = DjVuDocument::create(GURL::Filename::UTF8(path));
+  doc->wait_for_complete_init();
+  check(doc->is_init_ok() && doc->is_bundled() && doc->get_pages_num() == 2,
+        "Document initialization");
+  for (int page = 0; page < 2; ++page)
+    check(doc->url_to_page(doc->page_to_url(page)) == page &&
+          doc->id_to_page(doc->page_to_id(page)) == page, "Page address");
+  puts("PASS document initialization and page addresses");
+}
+
+int main(int argc, char **argv)
 {
   G_TRY
     {
+      check(argc <= 2, "Pass only the optional path to lizard2002.djvu");
       booklet();
       pool_ranges();
       zp_roundtrip();
       jb2_roundtrip();
+      if (argc == 2)
+        document(argv[1]);
     }
   G_CATCH(ex)
     {

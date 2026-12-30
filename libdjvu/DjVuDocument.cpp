@@ -111,16 +111,14 @@ DjVuDocument::set_compress_codec(
 }
 
 DjVuDocument::DjVuDocument(void)
-  : doc_type(UNKNOWN_TYPE),
-    needs_compression_flag(false),
-    can_compress_flag(false),
-    needs_rename_flag(false),
-    has_url_names(false),
-    recover_errors(ABORT),
-    verbose_eof(false),
-    init_started(false),
-    cache(0) 
+  : recover_errors(ABORT), verbose_eof(false), init_started(false)
 {
+  services.cache = 0;
+  properties.type = UNKNOWN_TYPE;
+  properties.needs_compression = false;
+  properties.can_compress = false;
+  properties.needs_rename = false;
+  properties.has_url_names = false;
 }
 
 GP<DjVuDocument>
@@ -174,12 +172,12 @@ DjVuDocument::start_init(
    }
    
       // Initialize
-   cache=xcache;
-   doc_type=UNKNOWN_TYPE;
+   services.cache=xcache;
+   properties.type=UNKNOWN_TYPE;
    DataPool::close_all();
    DjVuPortcaster * pcaster=get_portcaster();
    if (!xport)
-     xport=simple_port=new DjVuSimplePort();
+     xport=services.simple_port=new DjVuSimplePort();
    pcaster->add_route(this, xport);
    pcaster->add_route(this, this);
 
@@ -190,10 +188,10 @@ DjVuDocument::start_init(
      {
        if(!init_url.is_empty() && init_url.is_local_file_url() && djvu_import_codec)
        {
-         djvu_import_codec(init_data_pool,init_url,needs_compression_flag,needs_rename_flag);
+         djvu_import_codec(init_data_pool,init_url,properties.needs_compression,properties.needs_rename);
        }
-       if(needs_rename_flag)
-         can_compress_flag=true;
+       if(properties.needs_rename)
+         properties.can_compress=true;
      }
      if (!init_data_pool) 
      {
@@ -204,12 +202,12 @@ DjVuDocument::start_init(
    init_started=true;
 
    init_thread_flags=STARTED;
-   init_life_saver=this;
-   if (init_thr.create(static_init_thread, this) != 0)
+   worker.life_saver=this;
+   if (worker.thread.create(static_init_thread, this) != 0)
      {
        // Otherwise wait_for_complete_init() would hang
        GP<DjVuDocument> life_saver=this;
-       init_life_saver=0;
+       worker.life_saver=0;
        flags |= DOC_INIT_FAILED;
        init_thread_flags |= FINISHED;
        G_THROW("DjVuDocument: cannot create initialization thread");
@@ -226,14 +224,14 @@ DjVuDocument::~DjVuDocument(void)
       // they keep the "life saver" in the decoding thread and won't stop
       // when we clear the last reference to them
    {
-      GCriticalSectionLock lock(&ufiles_lock);
-      for(GPosition pos=ufiles_list;pos;++pos)
+      GCriticalSectionLock lock(&pending.files_lock);
+      for(GPosition pos=pending.files;pos;++pos)
       {
-          GP<DjVuFile> file=ufiles_list[pos]->file;
+          GP<DjVuFile> file=pending.files[pos]->file;
           file->stop_decode(false);
           file->stop(false);	// Disable any access to data
       }
-      ufiles_list.empty();
+      pending.files.empty();
    }
 
    GPList<DjVuPort> ports=get_portcaster()->prefix_to_ports(get_int_prefix());
@@ -265,10 +263,10 @@ DjVuDocument::stop_init(void)
       if (ndir_file) ndir_file->stop(false);
 
       {
-	 GCriticalSectionLock lock(&ufiles_lock);
-	 for(GPosition pos=ufiles_list;pos;++pos)
-	    ufiles_list[pos]->file->stop(false);	// Disable any access to data
-	 ufiles_list.empty();
+	 GCriticalSectionLock lock(&pending.files_lock);
+	 for(GPosition pos=pending.files;pos;++pos)
+	    pending.files[pos]->file->stop(false);	// Disable any access to data
+	 pending.files.empty();
       }
 
       init_thread_flags.wait(50);
@@ -287,7 +285,7 @@ DjVuDocument::static_init_thread(void * cl_data)
 {
   DjVuDocument * th=(DjVuDocument *) cl_data;
   GP<DjVuDocument> life_saver=th;
-  th->init_life_saver=0;
+  th->worker.life_saver=0;
   G_TRY {
     th->init_thread();
   } G_CATCH(exc) {
@@ -348,12 +346,12 @@ DjVuDocument::init_thread(void)
 	 if (djvm_dir->is_bundled())
            {
              DEBUG_MSG("Got BUNDLED file.\n");
-             doc_type=BUNDLED;
+             properties.type=BUNDLED;
            } 
          else
            {
              DEBUG_MSG("Got INDIRECT file.\n");
-             doc_type=INDIRECT;
+             properties.type=INDIRECT;
            }
 	 flags|=DOC_TYPE_KNOWN | DOC_DIR_KNOWN;
 	 pcaster->notify_doc_flags_changed(this, 
@@ -372,7 +370,7 @@ DjVuDocument::init_thread(void)
      else if (chkid=="DIR0")
        {
 	 DEBUG_MSG("Got OLD_BUNDLED file.\n");
-	 doc_type=OLD_BUNDLED;
+	 properties.type=OLD_BUNDLED;
 	 flags|=DOC_TYPE_KNOWN;
 	 pcaster->notify_doc_flags_changed(this, DOC_TYPE_KNOWN, 0);
 	 check_unnamed_files();
@@ -380,15 +378,15 @@ DjVuDocument::init_thread(void)
      else 
        G_THROW( ERR_MSG("DjVuDocument.bad_format") );
      
-     if (doc_type==OLD_BUNDLED)
+     if (properties.type==OLD_BUNDLED)
        {
          // Read the DjVmDir0 directory. We are unable to tell what
          // files are pages and what are included at this point.
          // We only know that the first file with DJVU (BM44 or PM44)
          // form *is* the first page. The rest will become known
          // after we decode DjVuNavDir
-	 djvm_dir0=DjVmDir0::create();
-	 djvm_dir0->decode(*iff.get_bytestream());
+	 legacy.directory=DjVmDir0::create();
+	 legacy.directory->decode(*iff.get_bytestream());
 	 iff.close_chunk();
          // Get offset to the first DJVU, PM44 or BM44 chunk
 	 int first_page_offset=0;
@@ -408,16 +406,16 @@ DjVuDocument::init_thread(void)
          
          // Now get the name of this file
 	 int file_num;
-	 for(file_num=0;file_num<djvm_dir0->get_files_num();file_num++)
+	 for(file_num=0;file_num<legacy.directory->get_files_num();file_num++)
            {
-             DjVmDir0::FileRec & file=*djvm_dir0->get_file(file_num);
+             DjVmDir0::FileRec & file=*legacy.directory->get_file(file_num);
              if (file.offset==first_page_offset)
                {
-                 first_page_name=file.name;
+                 legacy.first_page_name=file.name;
                  break;
                }
            }
-	 if (!first_page_name.length())
+	 if (!legacy.first_page_name.length())
            G_THROW( ERR_MSG("DjVuDocument.no_page") );
 	 flags|=DOC_DIR_KNOWN;
 	 pcaster->notify_doc_flags_changed(this, DOC_DIR_KNOWN, 0);
@@ -428,35 +426,35 @@ DjVuDocument::init_thread(void)
      {
        // DJVU format
        DEBUG_MSG("Got DJVU OLD_INDEXED or SINGLE_PAGE document here.\n");
-       doc_type=SINGLE_PAGE;
+       properties.type=SINGLE_PAGE;
        flags |= DOC_TYPE_KNOWN;
        pcaster->notify_doc_flags_changed(this, DOC_TYPE_KNOWN, 0);
        check_unnamed_files();
      }
-   if (doc_type==OLD_BUNDLED || doc_type==SINGLE_PAGE)
+   if (properties.type==OLD_BUNDLED || properties.type==SINGLE_PAGE)
      {
        DEBUG_MSG("Searching for NDIR chunks...\n");
        ndir_file=get_djvu_file(-1);
-       if (ndir_file) ndir=ndir_file->decode_ndir();
+       if (ndir_file) legacy.navigation=ndir_file->decode_ndir();
        ndir_file=0;	// Otherwise ~DjVuDocument() will stop (=kill) it
-       if (!ndir)
+       if (!legacy.navigation)
          {
            // Seems to be 1-page old-style document. Create dummy NDIR
-           if (doc_type==OLD_BUNDLED)
+           if (properties.type==OLD_BUNDLED)
              {
-               ndir=DjVuNavDir::create(GURL::UTF8("directory",init_url));
-               ndir->insert_page(-1, first_page_name);
+               legacy.navigation=DjVuNavDir::create(GURL::UTF8("directory",init_url));
+               legacy.navigation->insert_page(-1, legacy.first_page_name);
              } 
            else
              {
-               ndir=DjVuNavDir::create(GURL::UTF8("directory",init_url.base()));
-               ndir->insert_page(-1, init_url.fname());
+               legacy.navigation=DjVuNavDir::create(GURL::UTF8("directory",init_url.base()));
+               legacy.navigation->insert_page(-1, init_url.fname());
              }
          } 
        else
          {
-           if (doc_type==SINGLE_PAGE)
-             doc_type=OLD_INDEXED;
+           if (properties.type==SINGLE_PAGE)
+             properties.type=OLD_INDEXED;
          }
        flags|=DOC_NDIR_KNOWN;
        pcaster->notify_doc_flags_changed(this, DOC_NDIR_KNOWN, 0);
@@ -468,11 +466,11 @@ DjVuDocument::init_thread(void)
    check_unnamed_files();
    init_thread_flags|=FINISHED;
    DEBUG_MSG("DOCUMENT IS FULLY INITIALIZED now: doc_type='" <<
-	     (doc_type==BUNDLED ? "BUNDLED" :
-	      doc_type==OLD_BUNDLED ? "OLD_BUNDLED" :
-	      doc_type==INDIRECT ? "INDIRECT" :
-	      doc_type==OLD_INDEXED ? "OLD_INDEXED" :
-	      doc_type==SINGLE_PAGE ? "SINGLE_PAGE" :
+	     (properties.type==BUNDLED ? "BUNDLED" :
+	      properties.type==OLD_BUNDLED ? "OLD_BUNDLED" :
+	      properties.type==INDIRECT ? "INDIRECT" :
+	      properties.type==OLD_INDEXED ? "OLD_INDEXED" :
+	      properties.type==SINGLE_PAGE ? "SINGLE_PAGE" :
 	      "UNKNOWN") << "'\n");
 }
 
@@ -526,7 +524,7 @@ DjVuDocument::set_file_aliases(const DjVuFile * file)
    
    GMonitorLock lock(&((DjVuFile *) file)->get_safe_flags());
    pcaster->clear_aliases(file);
-   if (file->is_decode_ok() && cache)
+   if (file->is_decode_ok() && services.cache)
    {
 	 // If file is successfully decoded and caching is enabled,
 	 // assign a global alias to this file, so that any other
@@ -558,14 +556,14 @@ DjVuDocument::check_unnamed_files(void)
   if (flags & DOC_INIT_FAILED)
   {
     // Init failed. All unnamed files should be terminated
-    GCriticalSectionLock lock(&ufiles_lock);
-    for(GPosition pos=ufiles_list;pos;++pos)
+    GCriticalSectionLock lock(&pending.files_lock);
+    for(GPosition pos=pending.files;pos;++pos)
     {
-      GP<DjVuFile> file=ufiles_list[pos]->file;
+      GP<DjVuFile> file=pending.files[pos]->file;
       file->stop_decode(true);
       file->stop(false);	// Disable any access to data
     }
-    ufiles_list.empty();
+    pending.files.empty();
     return;
   }
   
@@ -582,12 +580,12 @@ DjVuDocument::check_unnamed_files(void)
     GP<UnnamedFile> ufile;
     GURL new_url;
     GPosition pos ;   
-	   GCriticalSectionLock lock(&ufiles_lock);
-     for(pos=ufiles_list;pos;)
+	   GCriticalSectionLock lock(&pending.files_lock);
+     for(pos=pending.files;pos;)
      {
 	G_TRY
         {
-          GP<UnnamedFile> f=ufiles_list[pos];
+          GP<UnnamedFile> f=pending.files[pos];
           if (f->id_type==UnnamedFile::ID) 
             new_url=id_to_url(f->id);
           else 
@@ -598,7 +596,7 @@ DjVuDocument::check_unnamed_files(void)
             // Don't take it off the list. We want to be
             // able to stop the init from ~DjVuDocument();
             //
-            // ufiles_list.del(pos);
+            // pending.files.del(pos);
             break;
           } else if (is_init_complete())
           {
@@ -618,12 +616,12 @@ DjVuDocument::check_unnamed_files(void)
         G_CATCH(exc)
         {
           pcaster->notify_error(this, exc.get_cause());
-          GP<DataPool> pool=ufiles_list[pos]->data_pool;
+          GP<DataPool> pool=pending.files[pos]->data_pool;
           if (pool)
             pool->stop();
           GPosition this_pos=pos;
           ++pos;
-          ufiles_list.del(this_pos);
+          pending.files.del(this_pos);
         }
         G_ENDCATCH;
      }
@@ -659,10 +657,10 @@ DjVuDocument::check_unnamed_files(void)
        break;
      
      // Remove the 'ufile' from the list
-     for(pos=ufiles_list;pos;++pos)
-       if (ufiles_list[pos]==ufile)
+     for(pos=pending.files;pos;++pos)
+       if (pending.files[pos]==ufile)
          {
-           ufiles_list.del(pos);
+           pending.files.del(pos);
            break;
          }
   } // while(1)
@@ -674,10 +672,10 @@ DjVuDocument::get_pages_num(void) const
   check();
   if (flags & DOC_TYPE_KNOWN)
     {
-      if (doc_type==BUNDLED || doc_type==INDIRECT)
+      if (properties.type==BUNDLED || properties.type==INDIRECT)
 	return djvm_dir->get_pages_num();
       else if (flags & DOC_NDIR_KNOWN)
-	return ndir->get_pages_num();
+	return legacy.navigation->get_pages_num();
     }
   return 1;
 }
@@ -691,7 +689,7 @@ DjVuDocument::page_to_url(int page_num) const
    
    GURL url;
    if (flags & DOC_TYPE_KNOWN)
-      switch(doc_type)
+      switch(properties.type)
       {
 	 case SINGLE_PAGE:
          {
@@ -706,7 +704,7 @@ DjVuDocument::page_to_url(int page_num) const
 	    if (page_num<0) 
               url=init_url;
 	    else if (flags & DOC_NDIR_KNOWN) 
-              url=ndir->page_to_url(page_num);
+              url=legacy.navigation->page_to_url(page_num);
 	    break;
 	 }
 	 case OLD_BUNDLED:
@@ -714,9 +712,9 @@ DjVuDocument::page_to_url(int page_num) const
 	    if (page_num<0) 
               page_num=0;
 	    if (page_num==0 && (flags & DOC_DIR_KNOWN))
-              url=GURL::UTF8(first_page_name,init_url);
+              url=GURL::UTF8(legacy.first_page_name,init_url);
 	    else if (flags & DOC_NDIR_KNOWN)
-              url=ndir->page_to_url(page_num);
+              url=legacy.navigation->page_to_url(page_num);
 	    break;
 	 }
 	 case BUNDLED:
@@ -759,13 +757,13 @@ DjVuDocument::url_to_page(const GURL & url) const
 
    int page_num=-1;
    if (flags & DOC_TYPE_KNOWN)
-      switch(doc_type)
+      switch(properties.type)
       {
 	 case SINGLE_PAGE:
 	 case OLD_BUNDLED:
 	 case OLD_INDEXED:
 	 {
-	    if (flags & DOC_NDIR_KNOWN) page_num=ndir->url_to_page(url);
+	    if (flags & DOC_NDIR_KNOWN) page_num=legacy.navigation->url_to_page(url);
 	    break;
 	 }
 	 case BUNDLED:
@@ -806,7 +804,7 @@ DjVuDocument::id_to_url(const GUTF8String & id) const
    DEBUG_MAKE_INDENT(3);
 
    if (flags & DOC_TYPE_KNOWN)
-      switch(doc_type)
+      switch(properties.type)
       {
 	 case BUNDLED:
 	    if (flags & DOC_DIR_KNOWN)
@@ -835,7 +833,7 @@ DjVuDocument::id_to_url(const GUTF8String & id) const
 	 case OLD_BUNDLED:
 	    if (flags & DOC_DIR_KNOWN)
 	    {
-	       GP<DjVmDir0::FileRec> frec=djvm_dir0->get_file(id);
+	       GP<DjVmDir0::FileRec> frec=legacy.directory->get_file(id);
 	       if (frec)
                  return GURL::UTF8(id,init_url);
 	    }
@@ -872,7 +870,7 @@ DjVuDocument::url_to_file(const GURL & url, bool dont_create) const
    DjVuPortcaster * pcaster=DjVuPort::get_portcaster();
    GP<DjVuPort> port;
 
-   if (cache)
+   if (services.cache)
    {
 	 // First - fully decoded files
       port=pcaster->alias_to_port(url.get_string());
@@ -929,7 +927,7 @@ DjVuDocument::get_djvu_file(int page_num, bool dont_create) const
 	 
 	 DEBUG_MSG("Structure is not known => check <doc_url>#<page_num> alias...\n");
 	 GP<DjVuPort> port;
-	 if (cache)
+	 if (services.cache)
 	    port=pcaster->alias_to_port(init_url.get_string()+"#"+GUTF8String(page_num));
 	 if (!port || !port->inherits("DjVuFile"))
 	 {
@@ -943,10 +941,10 @@ DjVuDocument::get_djvu_file(int page_num, bool dont_create) const
             name+=".djvu";
             url=invent_url(name);
 
-            GCriticalSectionLock(&(const_cast<DjVuDocument *>(this)->ufiles_lock));
-	    for(GPosition pos=ufiles_list;pos;++pos)
+            GCriticalSectionLock(&(const_cast<DjVuDocument *>(this)->pending.files_lock));
+	    for(GPosition pos=pending.files;pos;++pos)
 	    {
-	       GP<UnnamedFile> f=ufiles_list[pos];
+	       GP<UnnamedFile> f=pending.files[pos];
 	       if (f->url==url) return f->file;
 	    }
 	    GP<UnnamedFile> ufile=new UnnamedFile(UnnamedFile::PAGE_NUM, 0,
@@ -956,9 +954,9 @@ DjVuDocument::get_djvu_file(int page_num, bool dont_create) const
 	       // because DjVuFile::init() will call request_data(), and the
 	       // latter should be able to find the record.
 	       //
-	       // We also want to keep ufiles_lock to make sure that when
+	       // We also want to keep pending.files_lock to make sure that when
 	       // request_data() is called, the record is still there
-	    const_cast<DjVuDocument *>(this)->ufiles_list.append(ufile);
+	    const_cast<DjVuDocument *>(this)->pending.files.append(ufile);
       
 	    GP<DjVuFile> file=
               DjVuFile::create(url,const_cast<DjVuDocument *>(this),recover_errors,verbose_eof);
@@ -1016,10 +1014,10 @@ DjVuDocument::get_djvu_file(const GUTF8String& id, bool dont_create)
       url=invent_url(id);
       DEBUG_MSG("Invented url='" << url << "'\n");
 
-      GCriticalSectionLock lock(&ufiles_lock);
-      for(GPosition pos=ufiles_list;pos;++pos)
+      GCriticalSectionLock lock(&pending.files_lock);
+      for(GPosition pos=pending.files;pos;++pos)
       {
-        GP<UnnamedFile> f=ufiles_list[pos];
+        GP<UnnamedFile> f=pending.files[pos];
         if (f->url==url)
           return f->file;
       }
@@ -1029,9 +1027,9 @@ DjVuDocument::get_djvu_file(const GUTF8String& id, bool dont_create)
       // because DjVuFile::init() will call request_data(), and the
       // latter should be able to find the record.
       //
-      // We also want to keep ufiles_lock to make sure that when
+      // We also want to keep pending.files_lock to make sure that when
       // request_data() is called, the record is still there
-      ufiles_list.append(ufile);
+      pending.files.append(ufile);
       
       GP<DjVuFile> file=DjVuFile::create(url,this,recover_errors,verbose_eof);
       ufile->file=file;
@@ -1106,12 +1104,12 @@ DjVuDocument::get_page(const GUTF8String &id, bool sync, DjVuPort * port)
 
 void
 DjVuDocument::process_threqs(void)
-      // Will look thru threqs_list and try to fulfil every request
+      // Will look thru pending.thumbnails and try to fulfil every request
 {
-  GCriticalSectionLock lock(&threqs_lock);
-  for(GPosition pos=threqs_list;pos;)
+  GCriticalSectionLock lock(&pending.thumbnails_lock);
+  for(GPosition pos=pending.thumbnails;pos;)
   {
-    GP<ThumbReq> req=threqs_list[pos];
+    GP<ThumbReq> req=pending.thumbnails[pos];
     bool remove=false;
     if (req->thumb_file)
     {
@@ -1243,7 +1241,7 @@ DjVuDocument::process_threqs(void)
     {
       GPosition this_pos=pos;
       ++pos;
-      threqs_list.del(this_pos);
+      pending.thumbnails.del(this_pos);
     } else ++pos;
   }
 }
@@ -1254,14 +1252,14 @@ DjVuDocument::add_thumb_req(const GP<ThumbReq> & thumb_req)
       // and try to add the specified request. If a duplicate is found,
       // it will be returned and the list will not be modified
 {
-   GCriticalSectionLock lock(&threqs_lock);
-   for(GPosition pos=threqs_list;pos;++pos)
+   GCriticalSectionLock lock(&pending.thumbnails_lock);
+   for(GPosition pos=pending.thumbnails;pos;++pos)
    {
-      GP<ThumbReq> req=threqs_list[pos];
+      GP<ThumbReq> req=pending.thumbnails[pos];
       if (req->page_num==thumb_req->page_num)
 	 return req;
    }
-   threqs_list.append(thumb_req);
+   pending.thumbnails.append(thumb_req);
    return thumb_req;
 }
 
@@ -1310,10 +1308,10 @@ DjVuDocument::get_thumbnail(int page_num, bool dont_decode)
    
    {
 	 // See if we already have request for this thumbnail pending
-      GCriticalSectionLock lock(&threqs_lock);
-      for(GPosition pos=threqs_list;pos;++pos)
+      GCriticalSectionLock lock(&pending.thumbnails_lock);
+      for(GPosition pos=pending.thumbnails;pos;++pos)
       {
-	 GP<ThumbReq> req=threqs_list[pos];
+	 GP<ThumbReq> req=pending.thumbnails[pos];
 	 if (req->page_num==page_num)
 	    return req->data_pool;	// That's it. Just return it.
       }
@@ -1408,10 +1406,10 @@ add_to_cache(const GP<DjVuFile> & f, GMap<GURL, void *> & map,
 void
 DjVuDocument::add_to_cache(const GP<DjVuFile> & f)
 {
-   if (cache)
+   if (services.cache)
    {
       GMap<GURL, void *> map;
-      ::add_to_cache(f, map, cache);
+      ::add_to_cache(f, map, services.cache);
    }
 }
 
@@ -1425,16 +1423,16 @@ DjVuDocument::notify_file_flags_changed(const DjVuFile * source,
    if (set_mask & DjVuFile::DECODE_OK)
    {
       set_file_aliases(source);
-      if (cache) add_to_cache((DjVuFile *) source);
-      if(!needs_compression_flag)
+      if (services.cache) add_to_cache((DjVuFile *) source);
+      if(!properties.needs_compression)
       {
         if(source->needs_compression())
         {
-          can_compress_flag=true;
-          needs_compression_flag=true;
+          properties.can_compress=true;
+          properties.needs_compression=true;
         }else if(source->can_compress())
         {
-          can_compress_flag=true;
+          properties.can_compress=true;
         }
       }
    }
@@ -1463,10 +1461,10 @@ DjVuDocument::request_data(const DjVuPort * source, const GURL & url)
 	 // If it's there, then create an empty DataPool and store its
 	 // pointer in the list. The "init thread" will eventually
 	 // do smth with it.
-      GCriticalSectionLock lock(&ufiles_lock);
-      for(GPosition pos=ufiles_list;pos;++pos)
+      GCriticalSectionLock lock(&pending.files_lock);
+      for(GPosition pos=pending.files;pos;++pos)
       {
-	 GP<UnnamedFile> f=ufiles_list[pos];
+	 GP<UnnamedFile> f=pending.files[pos];
 	 if (f->url==url)
 	 {
 	    DEBUG_MSG("Found tmp unnamed DjVuFile. Return empty DataPool\n");
@@ -1482,7 +1480,7 @@ DjVuDocument::request_data(const DjVuPort * source, const GURL & url)
       // mean, that it's not "artificial". Stay alert!
    GP<DataPool> data_pool;
    if (flags & DOC_TYPE_KNOWN)
-      switch(doc_type)
+      switch(properties.type)
       {
 	 case OLD_BUNDLED:
 	 {
@@ -1492,7 +1490,7 @@ DjVuDocument::request_data(const DjVuPort * source, const GURL & url)
 	       if (url.base()!=init_url)
 		        G_THROW( ERR_MSG("DjVuDocument.URL_outside") "\t"+url.get_string());
 	 
-	       GP<DjVmDir0::FileRec> file=djvm_dir0->get_file(url.fname());
+	       GP<DjVmDir0::FileRec> file=legacy.directory->get_file(url.fname());
 	       if (!file)
                {
                  G_THROW( ERR_MSG("DjVuDocument.file_outside") "\t"+url.fname());
@@ -1527,7 +1525,7 @@ DjVuDocument::request_data(const DjVuPort * source, const GURL & url)
 	 {
 	    DEBUG_MSG("The document is in SINGLE_PAGE or OLD_INDEXED or INDIRECT format\n");
 	    if (flags & DOC_DIR_KNOWN)
-	       if (doc_type==INDIRECT && !djvm_dir->id_to_file(url.fname()))
+	       if (properties.type==INDIRECT && !djvm_dir->id_to_file(url.fname()))
 		        G_THROW( ERR_MSG("DjVuDocument.URL_outside2") "\t"+url.get_string());
 	 
 	    if (url.is_local_file_url())
@@ -1633,13 +1631,13 @@ DjVuDocument::get_url_names(void)
 {
   check();
 
-  GCriticalSectionLock lock(&url_names_lock);
-  if(has_url_names)
-    return url_names;
+  GCriticalSectionLock lock(&properties.url_names_lock);
+  if(properties.has_url_names)
+    return properties.url_names;
 
   GMap<GURL, void *> map;
   int i;
-  if (doc_type==BUNDLED || doc_type==INDIRECT)
+  if (properties.type==BUNDLED || properties.type==INDIRECT)
   {
     GPList<DjVmDir::File> files_list=djvm_dir->get_files_list();
     for(GPosition pos=files_list;pos;++pos)
@@ -1677,11 +1675,11 @@ DjVuDocument::get_url_names(void)
   {
     if (map.key(j).is_local_file_url())
     {
-      url_names.append(map.key(j));
+      properties.url_names.append(map.key(j));
     }
   }
-  has_url_names=true;
-  return url_names;
+  properties.has_url_names=true;
+  return properties.url_names;
 }
 
 GP<DjVmDoc>
@@ -1697,7 +1695,7 @@ DjVuDocument::get_djvm_doc()
 
    GP<DjVmDoc> doc=DjVmDoc::create();
 
-   if (doc_type==BUNDLED || doc_type==INDIRECT)
+   if (properties.type==BUNDLED || properties.type==INDIRECT)
      {
        GPList<DjVmDir::File> files_list=djvm_dir->get_files_list();
        for(GPosition pos=files_list;pos;++pos)
@@ -1714,36 +1712,36 @@ DjVuDocument::get_djvm_doc()
        if (djvm_nav)
          doc->set_djvm_nav(djvm_nav);
      } 
-   else if (doc_type==SINGLE_PAGE)
+   else if (properties.type==SINGLE_PAGE)
      {
        DEBUG_MSG("Creating: djvm for a single page document.\n");
        GMap<GURL, void *> map_add;
        GP<DjVuFile> file=get_djvu_file(0);
        add_file_to_djvm(file, true, *doc, map_add,
-                        needs_compression_flag,can_compress_flag);
+                        properties.needs_compression,properties.can_compress);
      } 
-   else if (doc_type!=UNKNOWN_TYPE)
+   else if (properties.type!=UNKNOWN_TYPE)
      {
        DEBUG_MSG("Converting: the document is in an old format.\n");
        GMap<GURL, void *> map_add;
        if(recover_errors == ABORT)
          {
-           for(int page_num=0;page_num<ndir->get_pages_num();page_num++)
+           for(int page_num=0;page_num<legacy.navigation->get_pages_num();page_num++)
              {
-               GP<DjVuFile> file=url_to_file(ndir->page_to_url(page_num));
+               GP<DjVuFile> file=url_to_file(legacy.navigation->page_to_url(page_num));
                add_file_to_djvm(file, true, *doc, map_add,
-                                needs_compression_flag,can_compress_flag);
+                                properties.needs_compression,properties.can_compress);
              }
          }
        else
          {
-           for(int page_num=0;page_num<ndir->get_pages_num();page_num++)
+           for(int page_num=0;page_num<legacy.navigation->get_pages_num();page_num++)
              {
                G_TRY
                  {
-                   GP<DjVuFile> file=url_to_file(ndir->page_to_url(page_num));
+                   GP<DjVuFile> file=url_to_file(legacy.navigation->page_to_url(page_num));
                    add_file_to_djvm(file, true, *doc, map_add,
-                                    needs_compression_flag,can_compress_flag);
+                                    properties.needs_compression,properties.can_compress);
                  }
                G_CATCH(ex)
                  {

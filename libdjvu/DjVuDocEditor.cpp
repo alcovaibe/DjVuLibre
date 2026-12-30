@@ -452,7 +452,7 @@ DjVuDocEditor::insert_file(const GURL &file_url, const GUTF8String &parent_id,
    }
    if(file_pool && file_url && DjVuDocument::djvu_import_codec)
    {
-     (*DjVuDocument::djvu_import_codec)(file_pool,file_url,needs_compression_flag,can_compress_flag);
+     (*DjVuDocument::djvu_import_codec)(file_pool,file_url,properties.needs_compression,properties.can_compress);
    }
 
       // Strip any INCL chunks
@@ -551,8 +551,8 @@ DjVuDocEditor::insert_file(const GURL &file_url, bool is_page,
   if(file_pool && !file_url.is_empty() && DjVuDocument::djvu_import_codec)
   {
       (*DjVuDocument::djvu_import_codec)(file_pool,file_url,
-                                         needs_compression_flag,
-                                         can_compress_flag);
+                                         properties.needs_compression,
+                                         properties.can_compress);
   }
 
   // Oh. It does exist... Check that it has IFF structure
@@ -804,8 +804,8 @@ DjVuDocEditor::insert_group(const GList<GURL> & file_urls, int page_num,
            && furl.is_local_file_url() && DjVuDocument::djvu_import_codec)
         {
           (*DjVuDocument::djvu_import_codec)(xdata_pool,furl,
-                                             needs_compression_flag,
-                                             can_compress_flag);
+                                             properties.needs_compression,
+                                             properties.can_compress);
         }
         GUTF8String chkid;
         IFFByteStream::create(xdata_pool->get_stream())->get_chunk(chkid);
@@ -1573,8 +1573,8 @@ DjVuDocEditor::unfile_thumbnails(void)
    DEBUG_MAKE_INDENT(3);
 
    {
-     GCriticalSectionLock lock(&threqs_lock);
-     threqs_list.empty();
+     GCriticalSectionLock lock(&pending.thumbnails_lock);
+     pending.thumbnails.empty();
    }
    if((const DjVmDir *)djvm_dir)
    {
@@ -2123,7 +2123,7 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
        }
    }
    orig_doc_type=save_doc_type;
-   doc_type=save_doc_type;
+   properties.type=save_doc_type;
 
    if (doc_url!=save_doc_url)
    {
