@@ -1260,199 +1260,172 @@ void t2p_validate(T2P* t2p){
 }
 
 
-/*
-	This function scans the input TIFF file for pages.  It attempts
-        to determine which IFD's of the TIFF file contain image document
-        pages.  For each, it gathers some information that has to do
-        with the output of the PDF document as a whole.  
-*/
+/* One transfer function is shared by all channels, or three distinct
+ * functions are stored. Use the same rule for counting and writing objects.
+ * The returned pointers belong to the current input directory. */
+static void
+t2p_read_transfer(T2P_COLOR *color, TIFF *input)
+{
+	float **curves = color->transfer_function;
+	if (!TIFFGetField(input, TIFFTAG_TRANSFERFUNCTION, &curves[0], &curves[1], &curves[2]))
+		color->transfer_count = 0;
+	else if (curves[1] && curves[2] && curves[1] != curves[0])
+		color->transfer_count = 3;
+	else
+		color->transfer_count = 1;
+}
 
-static
-void t2p_read_tiff_init(T2P* t2p, TIFF* input){
+/* Explicit page numbering takes precedence over subfile type. Preserve
+ * the legacy interpretation of reversed page-number and total fields. */
+static int
+t2p_directory_is_page(TIFF *input, T2P_PAGE *page, tdir_t index)
+{
+	uint16_t number, total;
+	uint32_t type = 0;
 
-	tdir_t directorycount=0;
-	tdir_t i=0;
-	uint16_t pagen=0;
-	uint16_t paged=0;
-	uint16_t xuint16=0;
-
-	directorycount=TIFFNumberOfDirectories(input);
-	t2p->tiff_pages = (T2P_PAGE*) _TIFFmalloc(TIFFSafeMultiply(tmsize_t,directorycount,sizeof(T2P_PAGE)));
-	if(t2p->tiff_pages==NULL){
-		TIFFError(
-			TIFF2PDF_MODULE, 
-			"Can't allocate " TIFF_SIZE_FORMAT " bytes of memory for tiff_pages array, %s", 
-			(TIFF_SIZE_T) directorycount * sizeof(T2P_PAGE), 
-			TIFFFileName(input));
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return;
+	if (TIFFGetField(input, TIFFTAG_PAGENUMBER, &number, &total)) {
+		page->page_number = number > total && total != 0 ? total : number;
+		return 1;
 	}
-	_TIFFmemset( t2p->tiff_pages, 0x00, directorycount * sizeof(T2P_PAGE));
-	t2p->tiff_tiles = (T2P_TILES*) _TIFFmalloc(TIFFSafeMultiply(tmsize_t,directorycount,sizeof(T2P_TILES)));
-	if(t2p->tiff_tiles==NULL){
-		TIFFError(
-			TIFF2PDF_MODULE, 
-			"Can't allocate " TIFF_SIZE_FORMAT " bytes of memory for tiff_tiles array, %s", 
-			(TIFF_SIZE_T) directorycount * sizeof(T2P_TILES), 
-			TIFFFileName(input));
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return;
+	if (TIFFGetField(input, TIFFTAG_SUBFILETYPE, &type)) {
+		if (type != 0 && !(type & FILETYPE_PAGE))
+			return 0;
+	} else if (TIFFGetField(input, TIFFTAG_OSUBFILETYPE, &type)) {
+		if (type != 0 && type != OFILETYPE_IMAGE && type != OFILETYPE_PAGE)
+			return 0;
 	}
-	_TIFFmemset( t2p->tiff_tiles, 0x00, directorycount * sizeof(T2P_TILES));
-	for(i=0;i<directorycount;i++){
-		uint32_t subfiletype = 0;
-		
-		if(!TIFFSetDirectory(input, i)){
-			TIFFError(
-				TIFF2PDF_MODULE, 
-				"Can't set directory %u of input file %s", 
-				i,
-				TIFFFileName(input));
-			t2p->t2p_error = T2P_ERR_ERROR;
-			return;
-		}
-		if(TIFFGetField(input, TIFFTAG_PAGENUMBER, &pagen, &paged)){
-			if((pagen>paged) && (paged != 0)){
-				t2p->tiff_pages[t2p->tiff_pagecount].page_number = 
-					paged;
-			} else {
-				t2p->tiff_pages[t2p->tiff_pagecount].page_number = 
-					pagen;
-			}
-			goto ispage2;
-		}
-		if(TIFFGetField(input, TIFFTAG_SUBFILETYPE, &subfiletype)){
-			if ( ((subfiletype & FILETYPE_PAGE) != 0)
-                             || (subfiletype == 0)){
-				goto ispage;
-			} else {
-				goto isnotpage;
-			}
-		}
-		if(TIFFGetField(input, TIFFTAG_OSUBFILETYPE, &subfiletype)){
-			if ((subfiletype == OFILETYPE_IMAGE) 
-				|| (subfiletype == OFILETYPE_PAGE)
-				|| (subfiletype == 0) ){
-				goto ispage;
-			} else {
-				goto isnotpage;
-			}
-		}
-		ispage:
-		t2p->tiff_pages[t2p->tiff_pagecount].page_number=t2p->tiff_pagecount;
-		ispage2:
-		t2p->tiff_pages[t2p->tiff_pagecount].page_directory=i;
-		if(TIFFIsTiled(input)){
-			t2p->tiff_pages[t2p->tiff_pagecount].page_tilecount = 
-				TIFFNumberOfTiles(input);
-		}
-		t2p->tiff_pagecount++;
-		isnotpage:
-		(void)0;
-	}
-	
-	qsort((void*) t2p->tiff_pages, t2p->tiff_pagecount,
-              sizeof(T2P_PAGE), t2p_cmp_t2p_page);
+	page->page_number = index;
+	return 1;
+}
 
-	for(i=0;i<t2p->tiff_pagecount;i++){
-		t2p->pdf.xref_count += 5;
-		TIFFSetDirectory(input, t2p->tiff_pages[i].page_directory );
-		if((TIFFGetField(input, TIFFTAG_PHOTOMETRIC, &xuint16)
-                    && (xuint16==PHOTOMETRIC_PALETTE))
-		   || TIFFGetField(input, TIFFTAG_INDEXED, &xuint16)) {
-			t2p->tiff_pages[i].page_extra++;
-			t2p->pdf.xref_count++;
-		}
 #ifdef ZIP_SUPPORT
-		if (TIFFGetField(input, TIFFTAG_COMPRESSION, &xuint16)) {
-                        if( (xuint16== COMPRESSION_DEFLATE ||
-                             xuint16== COMPRESSION_ADOBE_DEFLATE) && 
-                            ((t2p->tiff_pages[i].page_tilecount != 0) 
-                             || TIFFNumberOfStrips(input)==1) &&
-			    (t2p->options.no_passthrough==0)	){
-				if(t2p->pdf.minor_version<2){t2p->pdf.minor_version=2;}
-                        }
-                }
+static int
+t2p_is_deflate(uint16_t compression)
+{
+	return compression == COMPRESSION_DEFLATE || compression == COMPRESSION_ADOBE_DEFLATE;
+}
 #endif
-		if (TIFFGetField(input, TIFFTAG_TRANSFERFUNCTION,
-				 &(t2p->color.transfer_function[0]),
-				 &(t2p->color.transfer_function[1]),
-				 &(t2p->color.transfer_function[2]))) {
-			if((t2p->color.transfer_function[1] != (float*) NULL) &&
-			   (t2p->color.transfer_function[2] != (float*) NULL) &&
-			   (t2p->color.transfer_function[1] !=
-			    t2p->color.transfer_function[0])) {
-				t2p->color.transfer_count = 3;
-				t2p->tiff_pages[i].page_extra += 4;
-				t2p->pdf.xref_count += 4;
-			} else {
-				t2p->color.transfer_count = 1;
-				t2p->tiff_pages[i].page_extra += 2;
-				t2p->pdf.xref_count += 2;
-			}
-			if(t2p->pdf.minor_version < 2)
-				t2p->pdf.minor_version = 2;
-                } else {
-			t2p->color.transfer_count=0;
-		}
-		if( TIFFGetField(
-			input, 
-			TIFFTAG_ICCPROFILE, 
-			&(t2p->color.icc_length),
-			&(t2p->color.icc_profile)) != 0){
-			t2p->tiff_pages[i].page_extra++;
-			t2p->pdf.xref_count++;
-			if(t2p->pdf.minor_version<3){t2p->pdf.minor_version=3;}
-		}
-		t2p->tiff_tiles[i].tiles_tilecount=
-			t2p->tiff_pages[i].page_tilecount;
-		if( (TIFFGetField(input, TIFFTAG_PLANARCONFIG, &xuint16) != 0)
-			&& (xuint16 == PLANARCONFIG_SEPARATE ) ){
-				if( !TIFFGetField(input, TIFFTAG_SAMPLESPERPIXEL, &xuint16) )
-				{
-					TIFFError(
-                        TIFF2PDF_MODULE, 
-                        "Missing SamplesPerPixel, %s", 
-                        TIFFFileName(input));
-                    t2p->t2p_error = T2P_ERR_ERROR;
-                    return;
-				}
-                if( (t2p->tiff_tiles[i].tiles_tilecount % xuint16) != 0 )
-                {
-                    TIFFError(
-                        TIFF2PDF_MODULE, 
-                        "Invalid tile count, %s", 
-                        TIFFFileName(input));
-                    t2p->t2p_error = T2P_ERR_ERROR;
-                    return;
-                }
-				t2p->tiff_tiles[i].tiles_tilecount/= xuint16;
-		}
-		if( t2p->tiff_tiles[i].tiles_tilecount > 0){
-			t2p->pdf.xref_count +=
-				(t2p->tiff_tiles[i].tiles_tilecount -1)*2;
-			TIFFGetField(input, 
-				TIFFTAG_TILEWIDTH, 
-				&( t2p->tiff_tiles[i].tiles_tilewidth) );
-			TIFFGetField(input, 
-				TIFFTAG_TILELENGTH, 
-				&( t2p->tiff_tiles[i].tiles_tilelength) );
-			t2p->tiff_tiles[i].tiles_tiles = 
-			(T2P_TILE*) _TIFFmalloc(TIFFSafeMultiply(tmsize_t,t2p->tiff_tiles[i].tiles_tilecount,
-                                                                 sizeof(T2P_TILE)) );
-			if( t2p->tiff_tiles[i].tiles_tiles == NULL){
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"Can't allocate " TIFF_SIZE_FORMAT " bytes of memory for t2p_read_tiff_init, %s", 
-					(TIFF_SIZE_T) t2p->tiff_tiles[i].tiles_tilecount * sizeof(T2P_TILE), 
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			}
-		}
-	}
 
+#if defined(CCITT_SUPPORT) || defined(ZIP_SUPPORT)
+/* Each tile gets its own PDF stream, while strips share one stream. */
+static int
+t2p_can_copy_stream(TIFF *input, int tiled)
+{
+	return tiled || TIFFNumberOfStrips(input) == 1;
+}
+#endif
+
+/* A page contributes five base objects. Palette, transfer and ICC objects
+ * also shift the first image reference within the page. */
+static void
+t2p_count_page_objects(T2P *t2p, TIFF *input, T2P_PAGE *page)
+{
+	uint16_t tag;
+	if ((TIFFGetField(input, TIFFTAG_PHOTOMETRIC, &tag) && tag == PHOTOMETRIC_PALETTE) ||
+	    TIFFGetField(input, TIFFTAG_INDEXED, &tag))
+		++page->page_extra;
+#ifdef ZIP_SUPPORT
+	if (TIFFGetField(input, TIFFTAG_COMPRESSION, &tag) && t2p_is_deflate(tag) &&
+	    t2p_can_copy_stream(input, page->page_tilecount != 0) &&
+	    !t2p->options.no_passthrough && t2p->pdf.minor_version < 2)
+		t2p->pdf.minor_version = 2;
+#endif
+	t2p_read_transfer(&t2p->color, input);
+	if (t2p->color.transfer_count) {
+		page->page_extra += 1 + t2p->color.transfer_count;
+		if (t2p->pdf.minor_version < 2)
+			t2p->pdf.minor_version = 2;
+	}
+	if (TIFFGetField(input, TIFFTAG_ICCPROFILE, &t2p->color.icc_length, &t2p->color.icc_profile)) {
+		++page->page_extra;
+		if (t2p->pdf.minor_version < 3)
+			t2p->pdf.minor_version = 3;
+	}
+	t2p->pdf.xref_count += 5 + page->page_extra;
+}
+
+/* PDF combines the sample planes of a tile into one image object. */
+static int
+t2p_read_page_tiles(T2P *t2p, TIFF *input, tdir_t index)
+{
+	T2P_TILES *tiles = &t2p->tiff_tiles[index];
+	uint16_t planar, samples;
+
+	tiles->tiles_tilecount = t2p->tiff_pages[index].page_tilecount;
+	if (TIFFGetField(input, TIFFTAG_PLANARCONFIG, &planar) && planar == PLANARCONFIG_SEPARATE) {
+		if (!TIFFGetField(input, TIFFTAG_SAMPLESPERPIXEL, &samples)) {
+			TIFFError(TIFF2PDF_MODULE, "Missing SamplesPerPixel, %s", TIFFFileName(input));
+			return 0;
+		}
+		if (tiles->tiles_tilecount % samples != 0) {
+			TIFFError(TIFF2PDF_MODULE, "Invalid tile count, %s", TIFFFileName(input));
+			return 0;
+		}
+		tiles->tiles_tilecount /= samples;
+	}
+	if (!tiles->tiles_tilecount)
+		return 1;
+	t2p->pdf.xref_count += (tiles->tiles_tilecount - 1) * 2;
+	TIFFGetField(input, TIFFTAG_TILEWIDTH, &tiles->tiles_tilewidth);
+	TIFFGetField(input, TIFFTAG_TILELENGTH, &tiles->tiles_tilelength);
+	tiles->tiles_tiles = (T2P_TILE *)_TIFFmalloc(
+		TIFFSafeMultiply(tmsize_t, tiles->tiles_tilecount, sizeof(T2P_TILE)));
+	if (!tiles->tiles_tiles) {
+		TIFFError(TIFF2PDF_MODULE,
+			"Can't allocate " TIFF_SIZE_FORMAT " bytes of memory for t2p_read_tiff_init, %s",
+			(TIFF_SIZE_T)(tiles->tiles_tilecount * sizeof(T2P_TILE)), TIFFFileName(input));
+		return 0;
+	}
+	return 1;
+}
+
+/* Identify document directories first, then count objects in PDF order. */
+static void
+t2p_read_tiff_init(T2P *t2p, TIFF *input)
+{
+	tdir_t i, count = TIFFNumberOfDirectories(input);
+	t2p->tiff_pages = (T2P_PAGE *)_TIFFmalloc(TIFFSafeMultiply(tmsize_t, count, sizeof(T2P_PAGE)));
+	if (!t2p->tiff_pages) {
+		TIFFError(TIFF2PDF_MODULE,
+			"Can't allocate " TIFF_SIZE_FORMAT " bytes of memory for tiff_pages array, %s",
+			(TIFF_SIZE_T)(count * sizeof(T2P_PAGE)), TIFFFileName(input));
+		goto fail;
+	}
+	_TIFFmemset(t2p->tiff_pages, 0, count * sizeof(T2P_PAGE));
+	t2p->tiff_tiles = (T2P_TILES *)_TIFFmalloc(TIFFSafeMultiply(tmsize_t, count, sizeof(T2P_TILES)));
+	if (!t2p->tiff_tiles) {
+		TIFFError(TIFF2PDF_MODULE,
+			"Can't allocate " TIFF_SIZE_FORMAT " bytes of memory for tiff_tiles array, %s",
+			(TIFF_SIZE_T)(count * sizeof(T2P_TILES)), TIFFFileName(input));
+		goto fail;
+	}
+	_TIFFmemset(t2p->tiff_tiles, 0, count * sizeof(T2P_TILES));
+	for (i = 0; i < count; ++i) {
+		T2P_PAGE *page = &t2p->tiff_pages[t2p->tiff_pagecount];
+		if (!TIFFSetDirectory(input, i)) {
+			TIFFError(TIFF2PDF_MODULE, "Can't set directory %u of input file %s",
+				i, TIFFFileName(input));
+			goto fail;
+		}
+		if (!t2p_directory_is_page(input, page, t2p->tiff_pagecount))
+			continue;
+		page->page_directory = i;
+		if (TIFFIsTiled(input))
+			page->page_tilecount = TIFFNumberOfTiles(input);
+		++t2p->tiff_pagecount;
+	}
+	qsort(t2p->tiff_pages, t2p->tiff_pagecount, sizeof(T2P_PAGE), t2p_cmp_t2p_page);
+	for (i = 0; i < t2p->tiff_pagecount; ++i) {
+		T2P_PAGE *page = &t2p->tiff_pages[i];
+		TIFFSetDirectory(input, page->page_directory);
+		t2p_count_page_objects(t2p, input, page);
+		if (!t2p_read_page_tiles(t2p, input, i))
+			goto fail;
+	}
 	return;
+
+fail:
+	t2p->t2p_error = T2P_ERR_ERROR;
 }
 
 /*
@@ -1595,516 +1568,405 @@ t2p_can_join_jpeg_strips(const T2P *t2p, TIFF *input)
 }
 #endif
 
-/*
-	This function sets the input directory to the directory of a given
-	page and determines information about the image.  It checks
-	the image characteristics to determine if it is possible to convert
-	the image data into a page of PDF output, setting values of the T2P
-	struct for this page.  It determines what color space is used in
-	the output PDF to represent the image.
-	
-	It determines if the image can be converted as raw data without
-	requiring transcoding of the image data.
-*/
-
-static
-void t2p_read_tiff_data(T2P* t2p, TIFF* input){
-
-	uint16_t xuint16;
-	float* xfloatp;
-
-	t2p->codec.transcode = T2P_TRANSCODE_ENCODE;
-	t2p->codec.sample = T2P_SAMPLE_NOTHING;
-	t2p->color.switch_decode = t2p->options.invert;
-        
-	
-	TIFFSetDirectory(input, t2p->tiff_pages[t2p->pdf_page].page_directory);
-
-	TIFFGetField(input, TIFFTAG_IMAGEWIDTH, &(t2p->image.width));
-	if(t2p->image.width == 0){
-		TIFFError(
-			TIFF2PDF_MODULE, 
-			"No support for %s with zero width", 
-			TIFFFileName(input)	);
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return;
+static int
+t2p_read_image_header(T2P_IMAGE *image, TIFF *input)
+{
+	TIFFGetField(input, TIFFTAG_IMAGEWIDTH, &image->width);
+	if (image->width == 0) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with zero width", TIFFFileName(input));
+		return 0;
 	}
-
-	TIFFGetField(input, TIFFTAG_IMAGELENGTH, &(t2p->image.length));
-	if(t2p->image.length == 0){
-		TIFFError(
-			TIFF2PDF_MODULE, 
-			"No support for %s with zero length", 
-			TIFFFileName(input)	);
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return;
+	TIFFGetField(input, TIFFTAG_IMAGELENGTH, &image->length);
+	if (image->length == 0) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with zero length", TIFFFileName(input));
+		return 0;
 	}
-
-	if(TIFFGetField(input, TIFFTAG_COMPRESSION, &(t2p->image.compression)) == 0){
-                TIFFError(
-                        TIFF2PDF_MODULE, 
-                        "No support for %s with no compression tag", 
-                        TIFFFileName(input)     );
-                t2p->t2p_error = T2P_ERR_ERROR;
-                return;
-
-        }
-	if( TIFFIsCODECConfigured(t2p->image.compression) == 0){
-		TIFFError(
-			TIFF2PDF_MODULE, 
-			"No support for %s with compression type %u:  not configured", 
-			TIFFFileName(input), 
-			t2p->image.compression
-			);
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return;
-	
+	if (!TIFFGetField(input, TIFFTAG_COMPRESSION, &image->compression)) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with no compression tag", TIFFFileName(input));
+		return 0;
 	}
-
-	TIFFGetFieldDefaulted(input, TIFFTAG_BITSPERSAMPLE, &(t2p->image.bits_per_sample));
-	switch(t2p->image.bits_per_sample){
-		case 1:
-		case 2:
-		case 4:
-		case 8:
-			break;
-		case 0:
-			TIFFWarning(
-				TIFF2PDF_MODULE, 
-				"Image %s has 0 bits per sample, assuming 1",
-				TIFFFileName(input));
-			t2p->image.bits_per_sample=1;
-			break;
-		default:
-			TIFFError(
-				TIFF2PDF_MODULE, 
-				"No support for %s with %u bits per sample",
-				TIFFFileName(input),
-				t2p->image.bits_per_sample);
-			t2p->t2p_error = T2P_ERR_ERROR;
-			return;
+	if (!TIFFIsCODECConfigured(image->compression)) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with compression type %u:  not configured",
+			TIFFFileName(input), image->compression);
+		return 0;
 	}
+	return 1;
+}
 
-	TIFFGetFieldDefaulted(input, TIFFTAG_SAMPLESPERPIXEL, &(t2p->image.samples_per_pixel));
-	if(t2p->image.samples_per_pixel>4){
-		TIFFError(
-			TIFF2PDF_MODULE, 
-			"No support for %s with %u samples per pixel",
-			TIFFFileName(input),
-			t2p->image.samples_per_pixel);
-		t2p->t2p_error = T2P_ERR_ERROR;
-		return;
-	}
-	if(t2p->image.samples_per_pixel==0){
-		TIFFWarning(
-			TIFF2PDF_MODULE, 
-			"Image %s has 0 samples per pixel, assuming 1",
+static int
+t2p_read_sample_layout(T2P_IMAGE *image, TIFF *input)
+{
+	uint16_t format;
+	TIFFGetFieldDefaulted(input, TIFFTAG_BITSPERSAMPLE, &image->bits_per_sample);
+	switch (image->bits_per_sample) {
+	case 1:
+	case 2:
+	case 4:
+	case 8:
+		break;
+	case 0:
+		TIFFWarning(TIFF2PDF_MODULE, "Image %s has 0 bits per sample, assuming 1",
 			TIFFFileName(input));
-		t2p->image.samples_per_pixel=1;
+		image->bits_per_sample = 1;
+		break;
+	default:
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with %u bits per sample",
+			TIFFFileName(input), image->bits_per_sample);
+		return 0;
 	}
-	
-	if(TIFFGetField(input, TIFFTAG_SAMPLEFORMAT, &xuint16) != 0 ){
-		switch(xuint16){
-			case 0:
-			case 1:
-			case 4:
-				break;
-			default:
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"No support for %s with sample format %u",
-					TIFFFileName(input),
-					xuint16);
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-				break;
-		}
-	}
-	
-	TIFFGetFieldDefaulted(input, TIFFTAG_FILLORDER, &(t2p->image.fill_order));
-	
-	if(TIFFGetField(input, TIFFTAG_PHOTOMETRIC, &(t2p->image.photometric)) == 0){
-                TIFFError(
-                        TIFF2PDF_MODULE, 
-                        "No support for %s with no photometric interpretation tag", 
-                        TIFFFileName(input)     );
-                t2p->t2p_error = T2P_ERR_ERROR;
-                return;
 
-        }
-        
-	switch(t2p->image.photometric){
-		case PHOTOMETRIC_MINISWHITE:
-		case PHOTOMETRIC_MINISBLACK: 
-			if (t2p->image.bits_per_sample==1){
-				t2p->color.space=T2P_CS_BILEVEL;
-				if(t2p->image.photometric==PHOTOMETRIC_MINISWHITE){
-					t2p->color.switch_decode ^= 1;
-				}
-			} else {
-				t2p->color.space=T2P_CS_GRAY;
-				if(t2p->image.photometric==PHOTOMETRIC_MINISWHITE){
-					t2p->color.switch_decode ^= 1;
-				} 
-			}
-			break;
-		case PHOTOMETRIC_RGB:
-			t2p->color.space = T2P_CS_RGB;
-			if (t2p->image.samples_per_pixel == 3)
-				break;
-			if (TIFFGetField(input, TIFFTAG_INDEXED, &xuint16) && xuint16 == 1) {
-				if (!t2p_read_palette(t2p, input, 0))
-					return;
-			} else if (t2p->image.samples_per_pixel == 4) {
-				if (!t2p_read_rgb_extra(t2p, input))
-					return;
-			} else {
-				TIFFError(TIFF2PDF_MODULE,
-					"No support for RGB image %s with %u samples per pixel",
-					TIFFFileName(input), t2p->image.samples_per_pixel);
-				t2p->t2p_error = T2P_ERR_ERROR;
-			}
-			break;
-		case PHOTOMETRIC_PALETTE:
-			if (!t2p_read_palette(t2p, input, 0))
-				return;
-			break;
-		case PHOTOMETRIC_SEPARATED:
-			if (TIFFGetField(input, TIFFTAG_INDEXED, &xuint16) && xuint16 == 1) {
-				if (!t2p_read_palette(t2p, input, 1))
-					return;
-				break;
-			}
-			if (TIFFGetField(input, TIFFTAG_INKSET, &xuint16) && xuint16 != INKSET_CMYK) {
-				TIFFError(TIFF2PDF_MODULE, "No support for %s because its inkset is not CMYK",
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			}
-			if (t2p->image.samples_per_pixel != 4) {
-				TIFFError(TIFF2PDF_MODULE, "No support for %s because it has %u samples per pixel",
-					TIFFFileName(input), t2p->image.samples_per_pixel);
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			}
-			t2p->color.space = T2P_CS_CMYK;
-			break;
-		case PHOTOMETRIC_YCBCR:
-			t2p->color.space=T2P_CS_RGB;
-			if(t2p->image.samples_per_pixel==1){
-				t2p->color.space=T2P_CS_GRAY;
-				t2p->image.photometric=PHOTOMETRIC_MINISBLACK;
-				break;
-			}
-			t2p->codec.sample=T2P_SAMPLE_YCBCR_TO_RGB;
+	TIFFGetFieldDefaulted(input, TIFFTAG_SAMPLESPERPIXEL, &image->samples_per_pixel);
+	if (image->samples_per_pixel > 4) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with %u samples per pixel",
+			TIFFFileName(input), image->samples_per_pixel);
+		return 0;
+	}
+	if (image->samples_per_pixel == 0) {
+		TIFFWarning(TIFF2PDF_MODULE, "Image %s has 0 samples per pixel, assuming 1",
+			TIFFFileName(input));
+		image->samples_per_pixel = 1;
+	}
+	if (TIFFGetField(input, TIFFTAG_SAMPLEFORMAT, &format) &&
+	    format != 0 && format != SAMPLEFORMAT_UINT && format != SAMPLEFORMAT_VOID) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with sample format %u",
+			TIFFFileName(input), format);
+		return 0;
+	}
+	TIFFGetFieldDefaulted(input, TIFFTAG_FILLORDER, &image->fill_order);
+	return 1;
+}
+
+static int
+t2p_read_rgb(T2P *t2p, TIFF *input)
+{
+	uint16_t indexed;
+	t2p->color.space = T2P_CS_RGB;
+	if (t2p->image.samples_per_pixel == 3)
+		return 1;
+	if (TIFFGetField(input, TIFFTAG_INDEXED, &indexed) && indexed == 1)
+		return t2p_read_palette(t2p, input, 0);
+	if (t2p->image.samples_per_pixel == 4)
+		return t2p_read_rgb_extra(t2p, input);
+	TIFFError(TIFF2PDF_MODULE, "No support for RGB image %s with %u samples per pixel",
+		TIFFFileName(input), t2p->image.samples_per_pixel);
+	/* Preserve the legacy diagnostics for the remaining layout tags.
+	 * The caller checks t2p_error after composing the page. */
+	t2p->t2p_error = T2P_ERR_ERROR;
+	return 1;
+}
+
+static int
+t2p_read_separated(T2P *t2p, TIFF *input)
+{
+	uint16_t indexed, inkset;
+	if (TIFFGetField(input, TIFFTAG_INDEXED, &indexed) && indexed == 1)
+		return t2p_read_palette(t2p, input, 1);
+	if (TIFFGetField(input, TIFFTAG_INKSET, &inkset) && inkset != INKSET_CMYK) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s because its inkset is not CMYK",
+			TIFFFileName(input));
+		return 0;
+	}
+	if (t2p->image.samples_per_pixel != 4) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s because it has %u samples per pixel",
+			TIFFFileName(input), t2p->image.samples_per_pixel);
+		return 0;
+	}
+	t2p->color.space = T2P_CS_CMYK;
+	return 1;
+}
+
+static void
+t2p_read_ycbcr(T2P *t2p)
+{
+	if (t2p->image.samples_per_pixel == 1) {
+		t2p->color.space = T2P_CS_GRAY;
+		t2p->image.photometric = PHOTOMETRIC_MINISBLACK;
+		return;
+	}
+	t2p->color.space = T2P_CS_RGB;
 #ifdef JPEG_SUPPORT
-			if(t2p->options.compression==T2P_COMPRESS_JPEG){
-				t2p->codec.sample=T2P_SAMPLE_NOTHING;
-			}
+	if (t2p->options.compression == T2P_COMPRESS_JPEG)
+		return;
 #endif
-			break;
-		case PHOTOMETRIC_CIELAB:
-	    if( t2p->image.samples_per_pixel != 3){
-                TIFFError(
-                    TIFF2PDF_MODULE, 
-                    "Unsupported samplesperpixel = %d for CIELAB", 
-		    t2p->image.samples_per_pixel);
-                t2p->t2p_error = T2P_ERR_ERROR;
-                return;
-            }
-	    if( t2p->image.bits_per_sample != 8){
-                TIFFError(
-                    TIFF2PDF_MODULE, 
-                    "Invalid bitspersample = %d for CIELAB", 
-		    t2p->image.bits_per_sample);
-                t2p->t2p_error = T2P_ERR_ERROR;
-                return;
-            }
-			t2p->color.lab_range[0]= -127;
-			t2p->color.lab_range[1]= 127;
-			t2p->color.lab_range[2]= -127;
-			t2p->color.lab_range[3]= 127;
-			t2p->codec.sample=T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED;
-			t2p->color.space=T2P_CS_LAB;
-			break;
-		case PHOTOMETRIC_ICCLAB:
-			t2p->color.lab_range[0]= 0;
-			t2p->color.lab_range[1]= 255;
-			t2p->color.lab_range[2]= 0;
-			t2p->color.lab_range[3]= 255;
-			t2p->color.space=T2P_CS_LAB;
-			break;
-		case PHOTOMETRIC_ITULAB:
-	    if( t2p->image.samples_per_pixel != 3){
-                TIFFError(
-                    TIFF2PDF_MODULE, 
-                    "Unsupported samplesperpixel = %d for ITULAB", 
-		    t2p->image.samples_per_pixel);
-                t2p->t2p_error = T2P_ERR_ERROR;
-                return;
-            }
-	    if( t2p->image.bits_per_sample != 8){
-                TIFFError(
-                    TIFF2PDF_MODULE, 
-                    "Invalid bitspersample = %d for ITULAB", 
-		    t2p->image.bits_per_sample);
-                t2p->t2p_error = T2P_ERR_ERROR;
-                return;
-            }
-			t2p->color.lab_range[0]=-85;
-			t2p->color.lab_range[1]=85;
-			t2p->color.lab_range[2]=-75;
-			t2p->color.lab_range[3]=124;
-			t2p->codec.sample=T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED;
-			t2p->color.space=T2P_CS_LAB;
-			break;
-		case PHOTOMETRIC_LOGL:
-		case PHOTOMETRIC_LOGLUV:
-			TIFFError(
-				TIFF2PDF_MODULE, 
-				"No support for %s with photometric interpretation LogL/LogLuv", 
-				TIFFFileName(input));
-			t2p->t2p_error = T2P_ERR_ERROR;
-			return;
-		default:
-			TIFFError(
-				TIFF2PDF_MODULE, 
-				"No support for %s with photometric interpretation %u", 
-				TIFFFileName(input),
-				t2p->image.photometric);
-			t2p->t2p_error = T2P_ERR_ERROR;
-			return;
-	}
+	t2p->codec.sample = T2P_SAMPLE_YCBCR_TO_RGB;
+}
 
-	if(TIFFGetField(input, TIFFTAG_PLANARCONFIG, &(t2p->image.planar))){
-		switch(t2p->image.planar){
-			case 0:
-				TIFFWarning(
-					TIFF2PDF_MODULE, 
-					"Image %s has planar configuration 0, assuming 1", 
-					TIFFFileName(input));
-				t2p->image.planar=PLANARCONFIG_CONTIG;
-			case PLANARCONFIG_CONTIG:
-				break;
-			case PLANARCONFIG_SEPARATE:
-				t2p->codec.sample=T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG;
-				if(t2p->image.bits_per_sample!=8){
-					TIFFError(
-						TIFF2PDF_MODULE, 
-						"No support for %s with separated planar configuration and %u bits per sample", 
-						TIFFFileName(input),
-						t2p->image.bits_per_sample);
-					t2p->t2p_error = T2P_ERR_ERROR;
-					return;
-				}
-				break;
-			default:
-				TIFFError(
-					TIFF2PDF_MODULE, 
-					"No support for %s with planar configuration %u", 
-					TIFFFileName(input),
-					t2p->image.planar);
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
+static int
+t2p_read_lab(T2P *t2p)
+{
+	static const int cie_range[] = {-127, 127, -127, 127};
+	static const int itu_range[] = {-85, 85, -75, 124};
+	static const int icc_range[] = {0, 255, 0, 255};
+	const int *range = icc_range;
+
+	/* ICC samples already use unsigned chroma coordinates. */
+	if (t2p->image.photometric != PHOTOMETRIC_ICCLAB) {
+		int cie = t2p->image.photometric == PHOTOMETRIC_CIELAB;
+		const char *name = cie ? "CIELAB" : "ITULAB";
+		if (t2p->image.samples_per_pixel != 3) {
+			TIFFError(TIFF2PDF_MODULE, "Unsupported samplesperpixel = %d for %s",
+				t2p->image.samples_per_pixel, name);
+			return 0;
 		}
+		if (t2p->image.bits_per_sample != 8) {
+			TIFFError(TIFF2PDF_MODULE, "Invalid bitspersample = %d for %s",
+				t2p->image.bits_per_sample, name);
+			return 0;
+		}
+		range = cie ? cie_range : itu_range;
+		t2p->codec.sample = T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED;
 	}
+	memcpy(t2p->color.lab_range, range, sizeof(t2p->color.lab_range));
+	t2p->color.space = T2P_CS_LAB;
+	return 1;
+}
 
-        TIFFGetFieldDefaulted(input, TIFFTAG_ORIENTATION,
-			      &(t2p->image.orientation));
-	if(t2p->image.orientation>8){
-                TIFFWarning(TIFF2PDF_MODULE,
-                            "Image %s has orientation %u, assuming 0",
-			    TIFFFileName(input), t2p->image.orientation);
-		t2p->image.orientation=0;
-        }
-
-	if(TIFFGetField(input, TIFFTAG_XRESOLUTION, &(t2p->image.xres) ) == 0){
-		t2p->image.xres=0.0;
-        }
-	if(TIFFGetField(input, TIFFTAG_YRESOLUTION, &(t2p->image.yres) ) == 0){
-		t2p->image.yres=0.0;
-        }
-	TIFFGetFieldDefaulted(input, TIFFTAG_RESOLUTIONUNIT,
-			      &(t2p->image.resunit));
-	if(t2p->image.resunit == RESUNIT_CENTIMETER) {
-		t2p->image.xres *= 2.54F;
-		t2p->image.yres *= 2.54F;
-	} else if (t2p->image.resunit != RESUNIT_INCH
-		   && t2p->options.centimeters != 0) {
-		t2p->image.xres *= 2.54F;
-		t2p->image.yres *= 2.54F;
+static int
+t2p_read_photometric(T2P *t2p, TIFF *input)
+{
+	if (!TIFFGetField(input, TIFFTAG_PHOTOMETRIC, &t2p->image.photometric)) {
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with no photometric interpretation tag",
+			TIFFFileName(input));
+		return 0;
 	}
+	switch (t2p->image.photometric) {
+	case PHOTOMETRIC_MINISWHITE:
+	case PHOTOMETRIC_MINISBLACK:
+		t2p->color.space = t2p->image.bits_per_sample == 1 ? T2P_CS_BILEVEL : T2P_CS_GRAY;
+		if (t2p->image.photometric == PHOTOMETRIC_MINISWHITE)
+			t2p->color.switch_decode ^= 1;
+		return 1;
+	case PHOTOMETRIC_RGB:
+		return t2p_read_rgb(t2p, input);
+	case PHOTOMETRIC_PALETTE:
+		return t2p_read_palette(t2p, input, 0);
+	case PHOTOMETRIC_SEPARATED:
+		return t2p_read_separated(t2p, input);
+	case PHOTOMETRIC_YCBCR:
+		t2p_read_ycbcr(t2p);
+		return 1;
+	case PHOTOMETRIC_CIELAB:
+	case PHOTOMETRIC_ICCLAB:
+	case PHOTOMETRIC_ITULAB:
+		return t2p_read_lab(t2p);
+	case PHOTOMETRIC_LOGL:
+	case PHOTOMETRIC_LOGLUV:
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with photometric interpretation LogL/LogLuv",
+			TIFFFileName(input));
+		return 0;
+	default:
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with photometric interpretation %u",
+			TIFFFileName(input), t2p->image.photometric);
+		return 0;
+	}
+}
 
+static int
+t2p_read_planar(T2P *t2p, TIFF *input)
+{
+	T2P_IMAGE *image = &t2p->image;
+	if (!TIFFGetField(input, TIFFTAG_PLANARCONFIG, &image->planar))
+		return 1;
+	switch (image->planar) {
+	case 0:
+		TIFFWarning(TIFF2PDF_MODULE, "Image %s has planar configuration 0, assuming 1",
+			TIFFFileName(input));
+		image->planar = PLANARCONFIG_CONTIG;
+		return 1;
+	case PLANARCONFIG_CONTIG:
+		return 1;
+	case PLANARCONFIG_SEPARATE:
+		t2p->codec.sample = T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG;
+		if (image->bits_per_sample == 8)
+			return 1;
+		TIFFError(TIFF2PDF_MODULE,
+			"No support for %s with separated planar configuration and %u bits per sample",
+			TIFFFileName(input), image->bits_per_sample);
+		return 0;
+	default:
+		TIFFError(TIFF2PDF_MODULE, "No support for %s with planar configuration %u",
+			TIFFFileName(input), image->planar);
+		return 0;
+	}
+}
+
+static void
+t2p_read_geometry(T2P *t2p, TIFF *input)
+{
+	T2P_IMAGE *image = &t2p->image;
+	TIFFGetFieldDefaulted(input, TIFFTAG_ORIENTATION, &image->orientation);
+	if (image->orientation > 8) {
+		TIFFWarning(TIFF2PDF_MODULE, "Image %s has orientation %u, assuming 0",
+			TIFFFileName(input), image->orientation);
+		image->orientation = 0;
+	}
+	if (!TIFFGetField(input, TIFFTAG_XRESOLUTION, &image->xres))
+		image->xres = 0.0F;
+	if (!TIFFGetField(input, TIFFTAG_YRESOLUTION, &image->yres))
+		image->yres = 0.0F;
+	TIFFGetFieldDefaulted(input, TIFFTAG_RESOLUTIONUNIT, &image->resunit);
+	if (image->resunit == RESUNIT_CENTIMETER ||
+	    (image->resunit != RESUNIT_INCH && t2p->options.centimeters)) {
+		image->xres *= 2.54F;
+		image->yres *= 2.54F;
+	}
 	t2p_compose_pdf_page(t2p);
-        if( t2p->t2p_error == T2P_ERR_ERROR )
-	    return;
+}
 
+static void
+t2p_select_transcode(T2P *t2p, TIFF *input)
+{
 	t2p->codec.transcode = T2P_TRANSCODE_ENCODE;
-        /* It seems that T2P_TRANSCODE_RAW mode doesn't support separate->contig */
-        /* conversion. At least t2p_read_tiff_size and t2p_read_tiff_size_tile */
-        /* do not take into account the number of samples, and thus */
-        /* that can cause heap buffer overflows such as in */
-        /* http://bugzilla.maptools.org/show_bug.cgi?id=2715 */
-	if(t2p->options.no_passthrough==0 && t2p->image.planar!=PLANARCONFIG_SEPARATE){
+	t2p->codec.compression = t2p->options.compression;
+	/* Raw strip and tile sizes do not account for separate sample planes.
+	 * Re-encode these images when converting to contiguous samples.
+	 * See http://bugzilla.maptools.org/show_bug.cgi?id=2715 */
+	if (t2p->options.no_passthrough || t2p->image.planar == PLANARCONFIG_SEPARATE)
+		return;
 #ifdef CCITT_SUPPORT
-		if(t2p->image.compression==COMPRESSION_CCITTFAX4
-			){
-			if(TIFFIsTiled(input) || (TIFFNumberOfStrips(input)==1) ){
-				t2p->codec.transcode = T2P_TRANSCODE_RAW;
-				t2p->codec.compression=T2P_COMPRESS_G4;
-			}
-		}
-#endif
-#ifdef ZIP_SUPPORT
-		if(t2p->image.compression== COMPRESSION_ADOBE_DEFLATE
-			|| t2p->image.compression==COMPRESSION_DEFLATE){
-			if(TIFFIsTiled(input) || (TIFFNumberOfStrips(input)==1) ){
-				t2p->codec.transcode = T2P_TRANSCODE_RAW;
-				t2p->codec.compression=T2P_COMPRESS_ZIP;
-			}
-		}
-#endif
-#ifdef OJPEG_SUPPORT
-		if(t2p->image.compression==COMPRESSION_OJPEG){
-			t2p->codec.transcode = T2P_TRANSCODE_RAW;
-			t2p->codec.compression=T2P_COMPRESS_JPEG;
-			t2p_process_ojpeg_tables(t2p, input);
-		}
-#endif
-#ifdef JPEG_SUPPORT
-		if (t2p->image.compression == COMPRESSION_JPEG &&
-		    t2p_can_join_jpeg_strips(t2p, input)) {
-			t2p->codec.transcode = T2P_TRANSCODE_RAW;
-			t2p->codec.compression=T2P_COMPRESS_JPEG;
-		}
-#endif
-		(void)0;
-	}
-
-	if(t2p->codec.transcode!=T2P_TRANSCODE_RAW){
-		t2p->codec.compression = t2p->options.compression;
-	}
-
-#ifdef JPEG_SUPPORT
-	if(t2p->options.compression==T2P_COMPRESS_JPEG){
-		if(t2p->color.space & T2P_CS_PALETTE){
-			t2p->codec.sample|=T2P_SAMPLE_REALIZE_PALETTE;
-			t2p->color.space ^= T2P_CS_PALETTE;
-			t2p->tiff_pages[t2p->pdf_page].page_extra--;
-		}
-	}
-	if(t2p->image.compression==COMPRESSION_JPEG){
-		/* Read complete RGB rows when recompressing multiple YCbCr strips.
-		 * Raw subsampled rows are grouped in clumps, including padding on
-		 * the final strip, and cannot be concatenated as scanlines. */
-		if (t2p->codec.transcode == T2P_TRANSCODE_ENCODE &&
-		    t2p->image.photometric == PHOTOMETRIC_YCBCR &&
-		    t2p->image.planar == PLANARCONFIG_CONTIG &&
-		    !TIFFIsTiled(input) && TIFFNumberOfStrips(input) > 1) {
-			if (!TIFFSetField(input, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB)) {
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			}
-			t2p->image.photometric = PHOTOMETRIC_RGB;
-			t2p->codec.sample = T2P_SAMPLE_NOTHING;
-		}
-		if(t2p->image.planar==PLANARCONFIG_SEPARATE){
-			TIFFError(
-				TIFF2PDF_MODULE, 
-				"No support for %s with JPEG compression and separated planar configuration", 
-				TIFFFileName(input));
-				t2p->t2p_error=T2P_ERR_ERROR;
-			return;
-		}
-	}
-#endif
-#ifdef OJPEG_SUPPORT
-	if(t2p->image.compression==COMPRESSION_OJPEG){
-		if(t2p->image.planar==PLANARCONFIG_SEPARATE){
-			TIFFError(
-				TIFF2PDF_MODULE, 
-				"No support for %s with OJPEG compression and separated planar configuration", 
-				TIFFFileName(input));
-				t2p->t2p_error=T2P_ERR_ERROR;
-			return;
-		}
-	}
-#endif
-
-	if(t2p->codec.sample & T2P_SAMPLE_REALIZE_PALETTE){
-		if(t2p->color.space & T2P_CS_CMYK){
-			t2p->image.samples_per_pixel=4;
-			t2p->image.photometric=PHOTOMETRIC_SEPARATED;
-		} else {
-			t2p->image.samples_per_pixel=3;
-			t2p->image.photometric=PHOTOMETRIC_RGB;
-		}
-	}
-
-	if (TIFFGetField(input, TIFFTAG_TRANSFERFUNCTION,
-			 &(t2p->color.transfer_function[0]),
-			 &(t2p->color.transfer_function[1]),
-			 &(t2p->color.transfer_function[2]))) {
-		if((t2p->color.transfer_function[1] != (float*) NULL) &&
-		   (t2p->color.transfer_function[2] != (float*) NULL) &&
-		   (t2p->color.transfer_function[1] !=
-		    t2p->color.transfer_function[0])) {
-			t2p->color.transfer_count=3;
-		} else {
-			t2p->color.transfer_count=1;
-		}
-	} else {
-		t2p->color.transfer_count=0;
-	}
-	if(TIFFGetField(input, TIFFTAG_WHITEPOINT, &xfloatp)!=0){
-		t2p->color.white_chromaticities[0]=xfloatp[0];
-		t2p->color.white_chromaticities[1]=xfloatp[1];
-		if(t2p->color.space & T2P_CS_GRAY){
-			t2p->color.space |= T2P_CS_CALGRAY;
-		}
-		if(t2p->color.space & T2P_CS_RGB){
-			t2p->color.space |= T2P_CS_CALRGB;
-		}
-	}
-	if(TIFFGetField(input, TIFFTAG_PRIMARYCHROMATICITIES, &xfloatp)!=0){
-		t2p->color.primary_chromaticities[0]=xfloatp[0];
-		t2p->color.primary_chromaticities[1]=xfloatp[1];
-		t2p->color.primary_chromaticities[2]=xfloatp[2];
-		t2p->color.primary_chromaticities[3]=xfloatp[3];
-		t2p->color.primary_chromaticities[4]=xfloatp[4];
-		t2p->color.primary_chromaticities[5]=xfloatp[5];
-		if(t2p->color.space & T2P_CS_RGB){
-			t2p->color.space |= T2P_CS_CALRGB;
-		}
-	}
-	if(t2p->color.space & T2P_CS_LAB){
-		if(TIFFGetField(input, TIFFTAG_WHITEPOINT, &xfloatp) != 0){
-			t2p->color.white_chromaticities[0]=xfloatp[0];
-			t2p->color.white_chromaticities[1]=xfloatp[1];
-		} else {
-			t2p->color.white_chromaticities[0]=0.3457F; /* 0.3127F; */
-			t2p->color.white_chromaticities[1]=0.3585F; /* 0.3290F; */
-		}
-	}
-	if(TIFFGetField(input, 
-		TIFFTAG_ICCPROFILE, 
-		&(t2p->color.icc_length),
-		&(t2p->color.icc_profile))!=0){
-		t2p->color.space |= T2P_CS_ICCBASED;
-	} else {
-		t2p->color.icc_length=0;
-		t2p->color.icc_profile=NULL;
-	}
-	
-#ifdef CCITT_SUPPORT
-	if( t2p->image.bits_per_sample==1 &&
-		t2p->image.samples_per_pixel==1){
+	if (t2p->image.compression == COMPRESSION_CCITTFAX4 &&
+	    t2p_can_copy_stream(input, TIFFIsTiled(input))) {
+		t2p->codec.transcode = T2P_TRANSCODE_RAW;
 		t2p->codec.compression = T2P_COMPRESS_G4;
 	}
 #endif
+#ifdef ZIP_SUPPORT
+	if (t2p_is_deflate(t2p->image.compression) &&
+	    t2p_can_copy_stream(input, TIFFIsTiled(input))) {
+		t2p->codec.transcode = T2P_TRANSCODE_RAW;
+		t2p->codec.compression = T2P_COMPRESS_ZIP;
+	}
+#endif
+#ifdef OJPEG_SUPPORT
+	if (t2p->image.compression == COMPRESSION_OJPEG) {
+		t2p->codec.transcode = T2P_TRANSCODE_RAW;
+		t2p->codec.compression = T2P_COMPRESS_JPEG;
+		t2p_process_ojpeg_tables(t2p, input);
+	}
+#endif
+#ifdef JPEG_SUPPORT
+	if (t2p->image.compression == COMPRESSION_JPEG && t2p_can_join_jpeg_strips(t2p, input)) {
+		t2p->codec.transcode = T2P_TRANSCODE_RAW;
+		t2p->codec.compression = T2P_COMPRESS_JPEG;
+	}
+#endif
+}
 
+#ifdef JPEG_SUPPORT
+static int
+t2p_prepare_jpeg(T2P *t2p, TIFF *input)
+{
+	/* Read complete RGB rows when recompressing multiple YCbCr strips.
+	 * Raw subsampled rows are grouped in clumps, including padding on
+	 * the final strip, and cannot be concatenated as scanlines. */
+	if (t2p->codec.transcode == T2P_TRANSCODE_ENCODE &&
+	    t2p->image.photometric == PHOTOMETRIC_YCBCR &&
+	    t2p->image.planar == PLANARCONFIG_CONTIG &&
+	    !TIFFIsTiled(input) && TIFFNumberOfStrips(input) > 1) {
+		if (!TIFFSetField(input, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB))
+			return 0;
+		t2p->image.photometric = PHOTOMETRIC_RGB;
+		t2p->codec.sample = T2P_SAMPLE_NOTHING;
+	}
+	if (t2p->image.planar == PLANARCONFIG_SEPARATE) {
+		TIFFError(TIFF2PDF_MODULE,
+			"No support for %s with JPEG compression and separated planar configuration",
+			TIFFFileName(input));
+		return 0;
+	}
+	return 1;
+}
+#endif
 
+static int
+t2p_prepare_samples(T2P *t2p, TIFF *input)
+{
+#ifdef JPEG_SUPPORT
+	if (t2p->options.compression == T2P_COMPRESS_JPEG && (t2p->color.space & T2P_CS_PALETTE)) {
+		t2p->codec.sample |= T2P_SAMPLE_REALIZE_PALETTE;
+		t2p->color.space ^= T2P_CS_PALETTE;
+		t2p->tiff_pages[t2p->pdf_page].page_extra--;
+	}
+	if (t2p->image.compression == COMPRESSION_JPEG && !t2p_prepare_jpeg(t2p, input))
+		return 0;
+#endif
+#ifdef OJPEG_SUPPORT
+	if (t2p->image.compression == COMPRESSION_OJPEG && t2p->image.planar == PLANARCONFIG_SEPARATE) {
+		TIFFError(TIFF2PDF_MODULE,
+			"No support for %s with OJPEG compression and separated planar configuration",
+			TIFFFileName(input));
+		return 0;
+	}
+#endif
+	if (t2p->codec.sample & T2P_SAMPLE_REALIZE_PALETTE) {
+		if (t2p->color.space & T2P_CS_CMYK) {
+			t2p->image.samples_per_pixel = 4;
+			t2p->image.photometric = PHOTOMETRIC_SEPARATED;
+		} else {
+			t2p->image.samples_per_pixel = 3;
+			t2p->image.photometric = PHOTOMETRIC_RGB;
+		}
+	}
+	return 1;
+}
+
+static void
+t2p_read_color_profile(T2P_COLOR *color, TIFF *input)
+{
+	float *values;
+	t2p_read_transfer(color, input);
+	if (TIFFGetField(input, TIFFTAG_WHITEPOINT, &values)) {
+		memcpy(color->white_chromaticities, values, sizeof(color->white_chromaticities));
+		if (color->space & T2P_CS_GRAY)
+			color->space |= T2P_CS_CALGRAY;
+		if (color->space & T2P_CS_RGB)
+			color->space |= T2P_CS_CALRGB;
+	} else if (color->space & T2P_CS_LAB) {
+		color->white_chromaticities[0] = 0.3457F;
+		color->white_chromaticities[1] = 0.3585F;
+	}
+	if (TIFFGetField(input, TIFFTAG_PRIMARYCHROMATICITIES, &values)) {
+		memcpy(color->primary_chromaticities, values, sizeof(color->primary_chromaticities));
+		if (color->space & T2P_CS_RGB)
+			color->space |= T2P_CS_CALRGB;
+	}
+	if (TIFFGetField(input, TIFFTAG_ICCPROFILE, &color->icc_length, &color->icc_profile)) {
+		color->space |= T2P_CS_ICCBASED;
+	} else {
+		color->icc_length = 0;
+		color->icc_profile = NULL;
+	}
+}
+
+/* Resolve the page layout before deciding whether the TIFF samples can be
+ * copied directly into the PDF or must be converted and re-encoded. */
+static void
+t2p_read_tiff_data(T2P *t2p, TIFF *input)
+{
+	t2p->codec.transcode = T2P_TRANSCODE_ENCODE;
+	t2p->codec.sample = T2P_SAMPLE_NOTHING;
+	t2p->color.switch_decode = t2p->options.invert;
+	TIFFSetDirectory(input, t2p->tiff_pages[t2p->pdf_page].page_directory);
+	if (!t2p_read_image_header(&t2p->image, input) ||
+	    !t2p_read_sample_layout(&t2p->image, input) ||
+	    !t2p_read_photometric(t2p, input) ||
+	    !t2p_read_planar(t2p, input))
+		goto fail;
+	t2p_read_geometry(t2p, input);
+	if (t2p->t2p_error == T2P_ERR_ERROR)
+		return;
+	t2p_select_transcode(t2p, input);
+	if (!t2p_prepare_samples(t2p, input))
+		goto fail;
+	t2p_read_color_profile(&t2p->color, input);
+#ifdef CCITT_SUPPORT
+	if (t2p->image.bits_per_sample == 1 && t2p->image.samples_per_pixel == 1)
+		t2p->codec.compression = T2P_COMPRESS_G4;
+#endif
 	return;
+
+fail:
+	t2p->t2p_error = T2P_ERR_ERROR;
 }
 
 /*

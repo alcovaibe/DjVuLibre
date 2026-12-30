@@ -63,6 +63,47 @@ def multipage():
     print("PASS three pages in order with exact RGB pixels, raw and Deflate")
 
 
+def page_directories():
+    # Page numbers take precedence over the subfile flag. Equal numbers
+    # retain directory order. The reduced image without a number is skipped.
+    directories = [({297: (2, 4)}, 30), ({254: 1}, 90), ({297: (0, 4)}, 10),
+                   ({297: (1, 4)}, 20), ({297: (1, 4), 254: 1}, 21)]
+    with TiffImagePlugin.AppendingTiffWriter("directories.tif") as writer:
+        for tags, level in directories:
+            Image.new("L", (10, 10), level).save(writer, format="TIFF", tiffinfo=tags)
+            writer.newFrame()
+    pages = convert_pages("directories.tif", "-d")
+    assert len(pages) == 4
+    for page, level in zip(pages, (10, 20, 21, 30)):
+        obj, = page["/Resources"]["/XObject"].values()
+        assert obj.get_object().get_data() == bytes([level]) * 100
+    print("PASS numbered TIFF directories, duplicate numbers and reduced images")
+
+
+def page_metadata():
+    # Rotate 90 degrees with unequal X/Y density and different resolution units.
+    for unit, bounds in ((2, (144, 182.88)), (3, (56.6929, 72))):
+        Image.new("L", (254, 100), 107).save(
+            "rotated.tif", tiffinfo={274: 6, 282: 100, 283: 50, 296: unit})
+        page, = convert_pages("rotated.tif", "-d")
+        for actual, expected in zip((page.mediabox.width, page.mediabox.height), bounds):
+            assert abs(float(actual) - expected) < 0.0001
+
+    Image.new("L", (12, 9), 107).save("gray.tif", tiffinfo={318: (0.3457, 0.3585)})
+    gray, = convert("gray.tif", "-d")
+    assert gray["/ColorSpace"][0] == "/CalGray"
+    Image.new("LAB", (12, 9), (126, 140, 110)).save("lab.tif")
+    lab, = convert("lab.tif", "-d")
+    space, params = lab["/ColorSpace"]
+    assert space == "/Lab" and params["/Range"] == [-127, 127, -127, 127]
+    assert lab.get_data() == bytes([126, 140, 110]) * (12 * 9)
+
+    Image.new("I;16", (12, 9), 107).save("depth.tif")
+    result = subprocess.run(["./current", "depth.tif", "depth.pdf"], capture_output=True)
+    assert result.returncode and b"with 16 bits per sample" in result.stderr
+    print("PASS rotated inch and metric pages, CalGray, CIELab and 16-bit rejection")
+
+
 def colors():
     base = Image.frombytes("RGB", (37, 29), bytes(range(256)) * 13)
     for mode, space in (("RGB", "/DeviceRGB"), ("RGBA", "/DeviceRGB"),
@@ -212,6 +253,8 @@ if __name__ == "__main__":
             compile_converter(args.baseline.resolve(), build, Path(work) / "reference", reference=True)
         os.chdir(work)
         multipage()
+        page_directories()
+        page_metadata()
         colors()
         jpeg_strips()
         jpeg_tiles()
