@@ -18,6 +18,37 @@ using Setter = void (*)(ddjvu_context_t *, ddjvu_message_callback_t, void *);
 static_assert(std::is_same<Setter, decltype(&ddjvu_message_set_callback)>::value,
               "callback setter signature changed");
 
+static miniexp_t expand_pair(miniexp_io_t *)
+{
+  return miniexp_cons(miniexp_number(3), miniexp_cons(miniexp_number(4), miniexp_nil));
+}
+
+static bool check_reader()
+{
+  std::unique_ptr<FILE, int (*)(FILE *)> input(std::tmpfile(), &std::fclose);
+  if (!input || std::fputs("(|a||b| . 2) @ #a 5 (a . b c)", input.get()) == EOF)
+    return false;
+  std::rewind(input.get());
+  miniexp_io_t io;
+  miniexp_io_init(&io);
+  miniexp_io_set_input(&io, input.get());
+  minivar_t queue = miniexp_nil;
+  miniexp_macrochar_t regular[128] = {}, sharp[128] = {};
+  regular['@'] = sharp['a'] = expand_pair;
+  io.p_macrochar = regular;
+  io.p_diezechar = sharp;
+  io.p_macroqueue = std::addressof(queue);
+  minivar_t pair = miniexp_read_r(&io);
+  if (miniexp_car(pair) != miniexp_symbol("a|b") || miniexp_cdr(pair) != miniexp_number(2))
+    return false;
+  // Read queued terms before resuming the input stream.
+  const int expected[] = {3, 4, 3, 4, 5};
+  for (int n : expected)
+    if (miniexp_read_r(&io) != miniexp_number(n))
+      return false;
+  return miniexp_read_r(&io) == miniexp_dummy;
+}
+
 int main()
 {
   using Context = std::unique_ptr<ddjvu_context_t, decltype(&ddjvu_context_release)>;
@@ -32,6 +63,9 @@ int main()
   const auto text = miniexp_lstring(3, "a\0b");
   if (miniexp_to_lstr(text, &data) != 3 || !data || std::memcmp(data, "a\0b", 3))
     return 3;
+  if (!check_reader())
+    return 4;
+  std::puts("PASS MiniExp quoted symbols, dotted pairs and macro queues");
   std::puts("PASS C++11 context ownership, API 24 callback and binary strings");
   return 0;
 }

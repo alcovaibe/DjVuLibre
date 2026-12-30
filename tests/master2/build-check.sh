@@ -31,6 +31,8 @@ if "$tools/ddjvu$ext" -scale=50 -size=10x10 "$sample" "$work/conflict.pnm" 2>/de
 fi
 echo "PASS: ddjvu aliases, arguments and conflicting size options"
 
+"$1/tests/master2/tiff-page$ext" "$work/tile.tif"
+
 # Ask the configured C probe so a failed ddjvu cannot look like disabled TIFF.
 probe=$1/tests/master2/tiff-types$ext
 tiff=$("$probe")

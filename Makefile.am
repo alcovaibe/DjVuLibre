@@ -65,7 +65,7 @@ EXTRA_DIST += docs/master2/source-snapshot.md tests/master2/source-snapshot.py
 
 EXTRA_DIST += docs/master2/pdf-labels.md tests/master2/pdf-labels.py
 
-EXTRA_DIST += docs/master2/long-switch.md tests/master2/switch-unicode.cpp
+EXTRA_DIST += docs/master2/long-switch.md tests/master2/check-tools.sh
 
 EXTRA_DIST += tests/master2/switch-mmr.py
 
@@ -85,6 +85,25 @@ EXTRA_DIST += docs/master2/cxx11.md tests/master2/abi-check.py tests/master2/rea
 check_PROGRAMS = tests/master2/cxx11 tests/master2/decoder-limits tests/master2/field-groups \
  tests/master2/page-operations tests/master2/override-dispatch \
  tests/master2/header-dispatch tests/master2/reading-order tests/master2/print-options
+
+check_PROGRAMS += tests/master2/stream-structures tests/master2/switch-unicode \
+ tests/master2/codec-roundtrip tests/master2/tiff-page
+
+tests_master2_stream_structures_SOURCES = tests/master2/stream-structures.cpp
+tests_master2_stream_structures_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_stream_structures_LDADD = libdjvu/libdjvulibre.la
+
+tests_master2_switch_unicode_SOURCES = tests/master2/switch-unicode.cpp
+tests_master2_switch_unicode_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_switch_unicode_LDADD = libdjvu/libdjvulibre.la
+
+tests_master2_codec_roundtrip_SOURCES = tests/master2/codec-roundtrip.cpp
+tests_master2_codec_roundtrip_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_codec_roundtrip_LDADD = libdjvu/libdjvulibre.la
+
+tests_master2_tiff_page_SOURCES = tests/master2/tiff-page.c tools/tiff2pdf.c
+tests_master2_tiff_page_CPPFLAGS = -I$(top_srcdir)/tools $(TIFF_CFLAGS)
+tests_master2_tiff_page_LDADD = $(TIFF_LIBS) -lm
 
 tests_master2_print_options_SOURCES = tests/master2/print-options.c
 tests_master2_print_options_CPPFLAGS = -I$(top_srcdir)
@@ -143,12 +162,22 @@ endif
 	if test "x$(build)" = "x$(host)"; then \
 	  ./tests/master2/cxx11$(EXEEXT) || exit 1; \
 	  ./tests/master2/reading-order$(EXEEXT) || exit 1; \
+	  ./tests/master2/codec-roundtrip$(EXEEXT) || exit 1; \
+	  ./tests/master2/stream-structures$(EXEEXT) || exit 1; \
+	  profiles="$(abs_top_srcdir)/share/djvu/osi"; \
+	  DJVU_CONFIG_DIR="$$profiles" LANGUAGE=DE_DE.UTF-8 \
+	    ./tests/master2/stream-structures$(EXEEXT) "$$profiles/de" || exit 1; \
+	  DJVU_CONFIG_DIR="$$profiles" LANGUAGE=unknown_ZZ \
+	    ./tests/master2/stream-structures$(EXEEXT) "$$profiles/en" || exit 1; \
+	  ./tests/master2/switch-unicode$(EXEEXT) || exit 1; \
 	  ./tests/master2/decoder-limits$(EXEEXT) || exit 1; \
 	  ./tests/master2/field-groups$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  ./tests/master2/page-operations$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  ./tests/master2/print-options$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  ./tests/master2/override-dispatch$(EXEEXT) || exit 1; \
 	  ./tests/master2/header-dispatch$(EXEEXT) || exit 1; \
+	  $(SHELL) "$(top_srcdir)/tests/master2/check-tools.sh" \
+	    "$(abs_top_builddir)" "$(abs_top_srcdir)" "$(EXEEXT)" || exit 1; \
 	  $(SHELL) "$(top_srcdir)/tests/master2/build-check.sh" \
 	    "$(abs_top_builddir)" "$(abs_top_srcdir)" "$(EXEEXT)"; \
 	else \
