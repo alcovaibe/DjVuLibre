@@ -72,93 +72,111 @@ namespace DJVU {
 #endif
 #endif
 
+namespace {
+using Record = DjVmDir0::FileRec;
+using Records = GPArray<Record>;
+using RecordMap = GMap<GUTF8String, GP<Record> >;
+
+// DIR0 stores one NUL-terminated name, a flag and two 32-bit words.
+int directory_size(const Records &files)
+{
+  int size = 2;
+  for (int i = 0; i < files.size(); ++i)
+    size += files[i]->name.length() + 1 + 1 + 4 + 4;
+  return size;
+}
+
+#ifndef NEED_DECODER_ONLY
+void write_directory(ByteStream &stream, const Records &files)
+{
+  stream.write16(files.size());
+  for (int i = 0; i < files.size(); ++i)
+    {
+      const Record &file = *files[i];
+      stream.writestring(file.name);
+      stream.write8(0);
+      stream.write8(file.iff_file);
+      stream.write32(file.offset);
+      stream.write32(file.size);
+    }
+}
+#endif
+
+void read_directory(ByteStream &stream, DjVmDir0 &directory, RecordMap &names, Records &files)
+{
+  names.empty();
+  files.empty();
+  for (int i = stream.read16(); i > 0; --i)
+    {
+      GUTF8String name;
+      char ch;
+      while (stream.read(&ch, 1) && ch)
+        name += ch;
+      const bool iff = stream.read8() != 0;
+      const int offset = stream.read32();
+      const int size = stream.read32();
+      directory.add_file(name, iff, offset, size);
+    }
+}
+
+GP<Record> find_file(const RecordMap &names, const GUTF8String &name)
+{
+  const GPosition pos = names.contains(name);
+  if (pos)
+    return names[pos];
+  return 0;
+}
+
+GP<Record> index_file(RecordMap &names, const GUTF8String &name,
+                      bool iff, int offset, int size)
+{
+  if (name.search('/') >= 0)
+    G_THROW( ERR_MSG("DjVmDir0.no_slash") );
+  GP<Record> file = new Record(name, iff, offset, size);
+  names[name] = file;
+  return file;
+}
+} // namespace
+
 int
 DjVmDir0::get_size(void) const
-      // WARNING! make sure, that get_size(), encode() and decode() are in sync
 {
-   int size=0;
-
-   size+=2;	// number of files
-   for(int i=0;i<num2file.size();i++)
-   {
-      FileRec & file=*num2file[i];
-      size+=file.name.length()+1;	// file name
-      size+=1;				// is IFF file
-      size+=4;				// file offset
-      size+=4;				// file size
-   };
-
-   return size;
+  return directory_size(files.by_number.entries);
 }
 
 #ifndef NEED_DECODER_ONLY
 void
-DjVmDir0::encode(ByteStream & bs)
-      // WARNING! make sure, that get_size(), encode() and decode() are in sync
+DjVmDir0::encode(ByteStream &stream)
 {
-   bs.write16(num2file.size());
-   for(int i=0;i<num2file.size();i++)
-   {
-      FileRec & file=*num2file[i];
-      bs.writestring(file.name);
-      bs.write8(0);
-      bs.write8(file.iff_file);
-      bs.write32(file.offset);
-      bs.write32(file.size);
-   }
+  write_directory(stream, files.by_number.entries);
 }
 #endif
 
 void
-DjVmDir0::decode(ByteStream & bs)
-      // WARNING! make sure, that get_size(), encode() and decode() are in sync
+DjVmDir0::decode(ByteStream &stream)
 {
-   name2file.empty();
-   num2file.empty();
-
-   for(int i=bs.read16();i>0;i--)
-   {
-      GUTF8String name;
-      char ch;
-      while(bs.read(&ch, 1) && ch) name+=ch;
-      bool iff_file=bs.read8()?true:false;
-      int offset=bs.read32();
-      int size=bs.read32();
-      add_file(name, iff_file, offset, size);
-   };
+  read_directory(stream, *this, files.by_name, files.by_number.entries);
 }
 
 GP<DjVmDir0::FileRec>
 DjVmDir0::get_file(const GUTF8String &name)
 {
-   if (name2file.contains(name))
-     return name2file[name];
-   return 0;
+  return find_file(files.by_name, name);
 }
 
 GP<DjVmDir0::FileRec>
 DjVmDir0::get_file(int file_num)
 {
-   if (file_num<num2file.size()) return num2file[file_num];
-   return 0;
+  return files.by_number.find(file_num);
 }
 
 void
-DjVmDir0::add_file(
-  const GUTF8String &name, bool iff_file, int offset, int size)
+DjVmDir0::add_file(const GUTF8String &name, bool iff_file, int offset, int size)
 {
-   DEBUG_MSG("DjVmDir0::add_file(): name='" << name << "', iff=" << iff_file <<
-	     ", offset=" << offset << "\n");
-   
-   if (name.search('/') >= 0)
-     G_THROW( ERR_MSG("DjVmDir0.no_slash") );
-   
-   GP<FileRec> file=new FileRec(name, iff_file, offset, size);
-   name2file[name]=file;
-   num2file.resize(num2file.size());
-   num2file[num2file.size()-1]=file;
+  DEBUG_MSG("DjVmDir0::add_file(): name='" << name << "', iff=" << iff_file <<
+            ", offset=" << offset << "\n");
+  files.by_number.append(index_file(files.by_name, name, iff_file, offset, size));
 }
-
 
 #ifdef HAVE_NAMESPACES
 }

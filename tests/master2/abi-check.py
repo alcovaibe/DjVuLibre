@@ -178,12 +178,28 @@ def check_layout(baseline, build):
         require(tables and classes, "Expected GCC class dump with DJVU namespace")
         return tables, classes
 
+    # Adding a private storage type produces a new GCC dump entry. Check
+    # every old entry, including repeated class names, then compare the
+    # complete new layouts across standards. field-layout.py also checks
+    # the offsets and sizes of all members moved into these records.
+    storage = {"Class DJVU::" + name for name in (
+        "DjVmDir0::FileIndex", "DjVmDir0::FileIndex::Records",
+        "DjVuNavDir::PageTable", "DjVuNavDir::PageLookup",
+    )}
     tables, classes = layout(baseline, "c++98")
+    added = storage - {entry[0] for entry in classes}
+    reference = None
     for standard in ("c++11", "c++17"):
         current, sizes = layout(ROOT, standard)
         require(current == tables, f"Virtual tables changed in {standard}")
-        require(sizes == classes, f"Class size or alignment changed in {standard}")
-        print(f"PASS {standard}: {len(tables)} vtables and {len(classes)} class layouts")
+        original = [row for row in sizes if row[0] not in added]
+        require(original == classes, f"Class size or alignment changed in {standard}")
+        require(added <= {row[0] for row in sizes}, f"Missing storage layouts in {standard}")
+        if reference is None:
+            reference = sizes
+        require(reference == sizes, f"Storage layout changed in {standard}")
+        print(f"PASS {standard}: {len(tables)} vtables and {len(classes)} original class layouts"
+              f" and {len(added)} new storage layouts")
 
 
 def main():

@@ -108,8 +108,11 @@ public:
 protected:
    DjVmNav(void) { } ;
 private:
-   GCriticalSection class_lock;
-   GPList<DjVuBookMark>	bookmark_list;
+   struct BookmarkStore
+   {
+      GCriticalSection lock;
+      GPList<DjVuBookMark> entries;
+   } bookmarks;
 };
 
 /** The DjVuBookMark.

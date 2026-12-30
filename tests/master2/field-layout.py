@@ -60,6 +60,10 @@ FIELDS = {
         decode_thread=state.decoder.thread decode_data_pool=state.decoder.data_pool
         decode_life_saver=state.decoder.life_saver simple_port=state.events.simple_port
         chunk_mon=state.events.chunk_mon finish_mon=state.events.finish_mon""",
+    "DjVmNav": "class_lock=bookmarks.lock bookmark_list=bookmarks.entries",
+    "DjVuNavDir": """
+        lock baseURL page2name=pages.names name2page=lookup.by_name url2page=lookup.by_url""",
+    "DjVmDir0": "name2file=files.by_name num2file=files.by_number.entries",
     "DjVuDocEditor": "",  # Derived type, check total size and alignment.
 }
 
@@ -82,7 +86,8 @@ def protected_paths():
 
 def includes():
     yield '#include "config.h"'
-    for header in ("DjVuToPS", "DataPool", "JB2Image", "ZPCodec", "DjVuDocEditor", "DjVuFile"):
+    for header in ("DjVuToPS", "DataPool", "JB2Image", "ZPCodec", "DjVuDocEditor", "DjVuFile",
+                   "DjVmNav", "DjVuNavDir", "DjVmDir0"):
         yield f'#include "{header}.h"'
 
 

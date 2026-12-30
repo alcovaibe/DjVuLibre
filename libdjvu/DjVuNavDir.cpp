@@ -79,154 +79,197 @@ namespace DJVU {
 
 
 
-DjVuNavDir::DjVuNavDir(const GURL &dirURL)
+namespace {
+using PageNames = GArray<GUTF8String>;
+using NameIndex = GMap<GUTF8String, int>;
+using UrlIndex = GMap<GURL, int>;
+
+void check_directory_url(const GURL &url)
 {
-   if (!dirURL) G_THROW( ERR_MSG("DjVuNavDir.zero_dir") );
-   baseURL=dirURL.base();
+  if (!url)
+    G_THROW( ERR_MSG("DjVuNavDir.zero_dir") );
 }
 
-DjVuNavDir::DjVuNavDir(ByteStream & str, const GURL &dirURL)
+GURL page_url(const GUTF8String &name, const GURL &base)
 {
-   if (!dirURL) G_THROW( ERR_MSG("DjVuNavDir.zero_dir") );
-   
-   baseURL=GURL(dirURL).base();
-   
-   decode(str);
+  return GURL::UTF8(name, base);
+}
+
+void index_page(NameIndex &names, UrlIndex &urls, const GURL &base,
+                const GUTF8String &name, int page)
+{
+  names[name] = page;
+  urls[page_url(name, base)] = page;
+}
+
+template<class Index, class Key>
+int find_page(GCriticalSection &lock, const Index &index, const Key &key)
+{
+  GCriticalSectionLock guard(&lock);
+  if (!index.contains(key))
+    return -1;
+  return index[key];
+}
+
+// Blank lines and duplicate names do not consume page numbers. Keep the
+// last unterminated line and finish reading before replacing the array.
+void read_page_names(ByteStream &stream, PageNames &pages)
+{
+  GList<GUTF8String> names;
+  bool eof = false;
+  while (!eof)
+    {
+      char buffer[1024];
+      char *ptr = buffer;
+      for (; ptr != buffer + sizeof(buffer); ++ptr)
+        if ((eof = !stream.read(ptr, 1)) || *ptr == '\n')
+          break;
+      if (ptr == buffer + sizeof(buffer))
+        G_THROW( ERR_MSG("DjVuNavDir.long_line") );
+      *ptr = 0;
+      if (*buffer && !names.contains(buffer))
+        names.append(buffer);
+    }
+  pages.resize(names.size() - 1);
+  int page = 0;
+  for (GPosition pos = names; pos; ++pos)
+    pages[page++] = names[pos];
+}
+
+void read_directory(GCriticalSection &lock, ByteStream &stream, const GURL &base,
+                    PageNames &pages, NameIndex &names, UrlIndex &urls)
+{
+  GCriticalSectionLock guard(&lock);
+  read_page_names(stream, pages);
+  for (int i = 0; i < pages.size(); ++i)
+    index_page(names, urls, base, pages[i], i);
+}
+
+#ifndef NEED_DECODER_ONLY
+void write_page_names(GCriticalSection &lock, ByteStream &stream, const PageNames &pages)
+{
+  GCriticalSectionLock guard(&lock);
+  for (int i = 0; i < pages.size(); ++i)
+    {
+      const char *name = pages[i];
+      stream.writall(name, pages[i].length());
+      stream.writall("\n", 1);
+    }
+}
+
+void remove_page(GCriticalSection &lock, PageNames &pages, int number)
+{
+  GCriticalSectionLock guard(&lock);
+  const int count = pages.size();
+  if (number < 0 || number >= count)
+    G_THROW( ERR_MSG("DjVuNavDir.bad_page") );
+  for (int i = number; i < count - 1; ++i)
+    pages[i] = pages[i + 1];
+  pages.resize(count - 2);
+}
+#endif
+
+void insert_name(GCriticalSection &lock, const GURL &base, PageNames &pages,
+                 NameIndex &names, UrlIndex &urls, int where, const char *name)
+{
+  GCriticalSectionLock guard(&lock);
+  const int count = pages.size();
+  if (where < 0)
+    where = count;
+  pages.resize(count);
+  for (int i = count; i > where; --i)
+    pages[i] = pages[i - 1];
+  pages[where] = name;
+  index_page(names, urls, base, name, where);
+}
+
+GUTF8String name_at(GCriticalSection &lock, const PageNames &names, int page)
+{
+  GCriticalSectionLock guard(&lock);
+  if (page < 0)
+    G_THROW( ERR_MSG("DjVuNavDir.neg_page") );
+  if (page >= names.size())
+    G_THROW( ERR_MSG("DjVuNavDir.large_page") );
+  return names[page];
+}
+
+GURL url_at(GCriticalSection &lock, const DjVuNavDir &directory, int page, const GURL &base)
+{
+  GCriticalSectionLock guard(&lock);
+  return page_url(directory.page_to_name(page), base);
+}
+} // namespace
+
+DjVuNavDir::DjVuNavDir(const GURL &dirURL)
+{
+  check_directory_url(dirURL);
+  baseURL = dirURL.base();
+}
+
+DjVuNavDir::DjVuNavDir(ByteStream &stream, const GURL &dirURL)
+{
+  check_directory_url(dirURL);
+  baseURL = GURL(dirURL).base();
+  decode(stream);
 }
 
 void
-DjVuNavDir::decode(ByteStream & str)
+DjVuNavDir::decode(ByteStream &stream)
 {
-   GCriticalSectionLock lk(&lock);
-   
-   GList<GUTF8String> tmp_page2name;
-   int eof=0;
-   while(!eof)
-   {
-      char buffer[1024];
-      char * ptr;
-      for(ptr=buffer;ptr-buffer<1024;ptr++)
-	 if ((eof=!str.read(ptr, 1)) || *ptr=='\n') break;
-      if (ptr-buffer==1024) G_THROW( ERR_MSG("DjVuNavDir.long_line") );
-      *ptr=0;
-      if (!strlen(buffer)) continue;
-
-      if (!tmp_page2name.contains(buffer))
-	 tmp_page2name.append(buffer);
-   };
-
-   // Now copying lists to arrays for faster access later
-   int pages=tmp_page2name.size();
-   page2name.resize(pages-1);
-
-   int cnt;
-   GPosition pos;
-   for(pos=tmp_page2name, cnt=0;pos;++pos, cnt++)
-      page2name[cnt]=tmp_page2name[pos];
-   
-   // Now creating reverse mapping (strings => numbers)
-   for(cnt=0;cnt<pages;cnt++)
-   {
-      name2page[page2name[cnt]]=cnt;
-      url2page[GURL::UTF8(page2name[cnt],baseURL)]=cnt;
-   }
+  read_directory(lock, stream, baseURL, pages.names, lookup.by_name, lookup.by_url);
 }
 
 #ifndef NEED_DECODER_ONLY
 void
-DjVuNavDir::encode(ByteStream & str)
+DjVuNavDir::encode(ByteStream &stream)
 {
-   GCriticalSectionLock lk(&lock);
-
-   for(int i=0;i<page2name.size();i++)
-   {
-      GUTF8String & name=page2name[i];
-      str.writall((const char*)name, name.length());
-      str.writall("\n", 1);
-   };
+  write_page_names(lock, stream, pages.names);
 }
-#endif //NEED_DECODER_ONLY
+#endif
 
 int
 DjVuNavDir::get_pages_num(void) const
 {
-   GCriticalSectionLock lk((GCriticalSection *)&lock);
-   
-   return page2name.size();
+  return pages.size(lock);
 }
 
 int
-DjVuNavDir::name_to_page(const char * name) const
+DjVuNavDir::name_to_page(const char *name) const
 {
-   GCriticalSectionLock lk((GCriticalSection *)&lock);
-
-   if (!name2page.contains(name)) return -1;
-   return name2page[name];
+  return find_page(lock, lookup.by_name, name);
 }
 
 int
-DjVuNavDir::url_to_page(const GURL & url) const
+DjVuNavDir::url_to_page(const GURL &url) const
 {
-   GCriticalSectionLock lk((GCriticalSection *)&lock);
-
-   if (!url2page.contains(url)) return -1;
-   return url2page[url];
+  return find_page(lock, lookup.by_url, url);
 }
 
 GUTF8String
 DjVuNavDir::page_to_name(int page) const
 {
-   GCriticalSectionLock lk((GCriticalSection *)&lock);
-   
-   if (page<0) 
-      G_THROW( ERR_MSG("DjVuNavDir.neg_page") );
-   if (page>=page2name.size())
-      G_THROW( ERR_MSG("DjVuNavDir.large_page") );
-   return page2name[page];
+  return name_at(lock, pages.names, page);
 }
 
 GURL
 DjVuNavDir::page_to_url(int page) const
 {
-   GCriticalSectionLock lk((GCriticalSection *)&lock);
-   
-   return GURL::UTF8(page_to_name(page),baseURL);
+  return url_at(lock, *this, page, baseURL);
 }
 
 void
-DjVuNavDir::insert_page(int where, const char * name)
+DjVuNavDir::insert_page(int where, const char *name)
 {
-   GCriticalSectionLock lk((GCriticalSection *)&lock);
-
-   int pages=page2name.size();
-   if (where<0) where=pages;
-   
-   page2name.resize(pages);
-   for(int i=pages;i>where;i--)
-      page2name[i]=page2name[i-1];
-   page2name[where]=name;
-   name2page[name]=where;
-   url2page[GURL::UTF8(name,baseURL)]=where;
+  insert_name(lock, baseURL, pages.names, lookup.by_name, lookup.by_url, where, name);
 }
 
 #ifndef NEED_DECODER_ONLY
 void
 DjVuNavDir::delete_page(int page_num)
 {
-   GCriticalSectionLock lk((GCriticalSection *)&lock);
-
-   int pages=page2name.size();
-   
-   if (page_num<0 || page_num>=pages)
-      G_THROW( ERR_MSG("DjVuNavDir.bad_page") );
-
-   for(int i=page_num;i<pages-1;i++)
-      page2name[i]=page2name[i+1];
-   page2name.resize(--pages-1);
+  remove_page(lock, pages.names, page_num);
 }
 #endif
-
-
 
 #ifdef HAVE_NAMESPACES
 }

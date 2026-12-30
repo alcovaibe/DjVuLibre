@@ -111,8 +111,19 @@ public:
       /** Describes a file record inside a DjVm document (archive) */
    class FileRec;
 private:
-   GMap<GUTF8String, GP<FileRec> >	name2file;
-   GPArray<FileRec>		num2file;
+   // Repeated names replace one lookup entry but still count separately
+   // in the numbered sequence written to DIR0.
+   struct FileIndex
+   {
+      GMap<GUTF8String, GP<FileRec> > by_name;
+      struct Records
+      {
+         GPArray<FileRec> entries;
+         int size() const { return entries.size(); }
+         GP<FileRec> find(int number) const;
+         void append(const GP<FileRec> &record);
+      } by_number;
+   } files;
 protected:
       /// Default constructor
    DjVmDir0(void) {};
@@ -192,15 +203,31 @@ DjVmDir0::FileRec::~FileRec(void)
 {
 }
 
+inline GP<DjVmDir0::FileRec>
+DjVmDir0::FileIndex::Records::find(int number) const
+{
+  if (number < size())
+    return entries[number];
+  return 0;
+}
+
+inline void
+DjVmDir0::FileIndex::Records::append(const GP<FileRec> &record)
+{
+  const int number = size();
+  entries.resize(number);
+  entries[number] = record;
+}
+
 inline int
 DjVmDir0::get_files_num(void) const
 {
-   return num2file.size();
+   return files.by_number.size();
 }
 
 inline
 DjVmDir0::DjVmDir0(const DjVmDir0 & d) :
-      name2file(d.name2file), num2file(d.num2file)
+      files(d.files)
 {
 }
 

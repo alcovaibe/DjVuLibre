@@ -116,11 +116,23 @@ class ByteStream;
 class DjVuNavDir : public GPEnabled
 {
 private:
-   GCriticalSection		lock;
-   GURL				baseURL;
-   GArray<GUTF8String>		page2name;
-   GMap<GUTF8String, int>		name2page;
-   GMap<GURL, int>		url2page;
+   mutable GCriticalSection lock;
+   GURL baseURL;
+   struct PageTable
+   {
+      GArray<GUTF8String> names;
+
+      int size(GCriticalSection &lock) const
+      {
+         GCriticalSectionLock guard(&lock);
+         return names.size();
+      }
+   } pages;
+   struct PageLookup
+   {
+      GMap<GUTF8String, int> by_name;
+      GMap<GURL, int> by_url;
+   } lookup;
 protected:
    DjVuNavDir(const GURL &dir_url);
    DjVuNavDir(ByteStream & str, const GURL &dir_url);

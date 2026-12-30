@@ -177,103 +177,106 @@ DjVmNav::DjVuBookMark::dump(const GP<ByteStream> &gstr)
   bs.format("  (%d) %s\n",textsize, url.getbuf());
 }
 
-// Decode the input bytestream and populate this object
-void 
-DjVmNav::decode(const GP<ByteStream> &gstr)
+namespace {
+using Bookmark = DjVmNav::DjVuBookMark;
+using Bookmarks = GPList<Bookmark>;
+
+// NAVM stores the number of entries, including children at every depth.
+int bookmark_count(const Bookmarks &entries)
 {
-  //ByteStream &str=*gstr;
-  GP<ByteStream> gpBSByteStream = BSByteStream::create(gstr);
-  GCriticalSectionLock lock(&class_lock);
-  bookmark_list.empty();
-  int nbookmarks=gpBSByteStream->read16();
-  if (nbookmarks)
+  return entries.size();
+}
+
+void append_bookmark(Bookmarks &entries, const GP<Bookmark> &entry)
+{
+  entries.append(entry);
+}
+
+void read_bookmarks(const GP<ByteStream> &input, Bookmarks &entries, GCriticalSection &section)
+{
+  GP<ByteStream> stream = BSByteStream::create(input);
+  GCriticalSectionLock lock(&section);
+  entries.empty();
+  const int count = stream->read16();
+  for (int i = 0; i < count; ++i)
     {
-      for(int bookmark=0;bookmark<nbookmarks;bookmark++)
-        {
-          GP<DjVuBookMark> pBookMark=DjVuBookMark::create();
-          pBookMark->decode(gpBSByteStream);
-          bookmark_list.append(pBookMark);  
-        }
+      GP<Bookmark> entry = Bookmark::create();
+      entry->decode(stream);
+      append_bookmark(entries, entry);
     }
 }
 
-// Serialize this object to the output stream
-void 
-DjVmNav::encode(const GP<ByteStream> &gstr)
+// Both representations carry the entry count. Check it against the same
+// traversal, retaining the original diagnostic for a corrupt list.
+void write_bookmarks(const Bookmarks &entries, const GP<ByteStream> &output,
+                     GCriticalSection &section, bool text)
 {
-  //ByteStream &str=*gstr;
-  GP<ByteStream> gpBSByteStream = BSByteStream::create(gstr, 1024);
-  GCriticalSectionLock lock(&class_lock);
-  int nbookmarks=bookmark_list.size();
-  gpBSByteStream->write16(nbookmarks);
-  if (nbookmarks)
+  GP<ByteStream> stream = text ? output : BSByteStream::create(output, 1024);
+  GCriticalSectionLock lock(&section);
+  const int count = bookmark_count(entries);
+  if (text)
+    stream->format("%d bookmarks:\n", count);
+  else
+    stream->write16(count);
+  int written = 0;
+  for (GPosition pos = entries; pos; ++pos, ++written)
+    if (text)
+      entries[pos]->dump(stream);
+    else
+      entries[pos]->encode(stream);
+  if (written != count)
     {
-      GPosition pos;
-      int cnt=0;
-      for (pos = bookmark_list; pos; ++pos)
-        {
-          bookmark_list[pos]->encode(gpBSByteStream);
-          cnt++;
-        }
-      if (nbookmarks != cnt)
-        {
-          GUTF8String msg;
-          msg.format("Corrupt bookmarks found during encode: %d of %d \n",
-                     cnt, nbookmarks);
-          G_THROW (msg);
-        }
+      GUTF8String message;
+      message.format("Corrupt bookmarks found during encode: %d of %d \n", written, count);
+      G_THROW(message);
     }
 }
 
-int 
+bool lookup_bookmark(const Bookmarks &entries, int index, GP<Bookmark> &entry)
+{
+  const GPosition pos = entries.nth(index);
+  if (pos)
+    entry = entries[pos];
+  else
+    entry = 0;
+  return entry ? true : false;
+}
+} // namespace
+
+void
+DjVmNav::decode(const GP<ByteStream> &stream)
+{
+  read_bookmarks(stream, bookmarks.entries, bookmarks.lock);
+}
+
+void
+DjVmNav::encode(const GP<ByteStream> &stream)
+{
+  write_bookmarks(bookmarks.entries, stream, bookmarks.lock, false);
+}
+
+void
+DjVmNav::dump(const GP<ByteStream> &stream)
+{
+  write_bookmarks(bookmarks.entries, stream, bookmarks.lock, true);
+}
+
+int
 DjVmNav::getBookMarkCount()
 {
-  return(bookmark_list.size());
+  return bookmark_count(bookmarks.entries);
 }
 
-void 
-DjVmNav::append (const GP<DjVuBookMark> &gpBookMark) 
+void
+DjVmNav::append(const GP<DjVuBookMark> &entry)
 {
-  bookmark_list.append(gpBookMark);
+  append_bookmark(bookmarks.entries, entry);
 }
 
-bool 
-DjVmNav::getBookMark(GP<DjVuBookMark> &gpBookMark, int iPos)
+bool
+DjVmNav::getBookMark(GP<DjVuBookMark> &entry, int index)
 {
-  GPosition pos = bookmark_list.nth(iPos);
-  if (pos)
-    gpBookMark = bookmark_list[pos];
-  else
-    gpBookMark = 0;
-  return (gpBookMark?true:false);
-}
-
-
-// A text dump of this object
-void 
-DjVmNav::dump(const GP<ByteStream> &gstr)
-{
-  ByteStream &str=*gstr;
-  GCriticalSectionLock lock(&class_lock);
-  int nbookmarks=bookmark_list.size();
-  str.format("%d bookmarks:\n",nbookmarks);
-  if (nbookmarks)
-    {
-      GPosition pos;
-      int cnt=0;
-      for (pos = bookmark_list; pos; ++pos)
-        {
-          bookmark_list[pos]->dump(&str);
-          cnt++;
-        }
-      if (nbookmarks != cnt)
-        {
-          GUTF8String msg;
-          msg.format("Corrupt bookmarks found during encode: %d of %d \n",
-                     cnt,nbookmarks);
-          G_THROW (msg);
-        }
-    }
+  return lookup_bookmark(bookmarks.entries, index, entry);
 }
 
 bool 
