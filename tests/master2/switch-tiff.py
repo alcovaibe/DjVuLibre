@@ -3,13 +3,14 @@
 """Exercise the embedded converter with a configured TIFF build and optionally a reference."""
 import argparse
 import io
+from itertools import product
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
 
-from PIL import Image
+from PIL import Image, ImageChops, TiffImagePlugin
 from pypdf import PdfReader
 
 
@@ -25,14 +26,14 @@ def compile_converter(source, build, exe):
                    check=True)
 
 
-def convert(image, *options):
+def convert(image, *options, unchanged=True):
     def run(exe):
         subprocess.run([exe, image, "out.pdf", "-e", "20261230000000", *options],
                        check=True, stdout=subprocess.PIPE)
         return Path("out.pdf").read_bytes()
 
     data = run("./current")
-    if args.baseline and data != run("./reference"):
+    if args.baseline and unchanged and data != run("./reference"):
         raise AssertionError(f"PDF bytes differ for {image} with {options}")
     page, = PdfReader(io.BytesIO(data)).pages
     return [obj.get_object() for obj in page["/Resources"]["/XObject"].values()]
@@ -84,25 +85,75 @@ def jpeg_tiles():
 
 
 def jpeg_frame():
-    subprocess.run(["./current", "--jpeg-strips", "multi.tif"], check=True)
-    obj, = convert("multi.tif")
-    assert obj["/Filter"] == "/DCTDecode"
-    jpeg = obj.get_data()
-    # Each 48 x 16 strip covers three 16 x 16 minimum coded units.
-    assert jpeg.count(b"\xff\xdd\x00\x04\x00\x03") == 1
-    assert b"\xff\xd0" in jpeg and b"\xff\xd1" in jpeg
-    with Image.open(io.BytesIO(jpeg)) as decoded:
-        assert decoded.size == (48, 41)
-        print("PASS JPEG frame height, restart interval and two restart markers")
-        rows = [(0, 40), (15, 40), (16, 120), (31, 120), (32, 200), (40, 200)]
-        mismatches = [y for y, value in rows
-                      if any(abs(n - value) > 2 for n in decoded.getpixel((11, y)))]
-        if mismatches:
-            if args.strict_pixels or mismatches != [16, 31, 32, 40]:
-                raise AssertionError(f"Joined JPEG differs on rows {mismatches}")
-            print("XFAIL 46a91b3 also loses pixels after the first JPEG strip (rows 16, 31, 32, 40)")
-        else:
-            print("PASS JPEG strip boundary pixels")
+    for height in (16, 32, 41, 145):
+        subprocess.run(["./current", "--jpeg-strips", "multi.tif", str(height)], check=True)
+        strips = (height + 15) // 16
+        with Image.open("multi.tif") as source:
+            assert len(source.tag_v2[273]) == strips
+            expected = source.convert("RGB")
+        obj, = convert("multi.tif", unchanged=strips == 1)
+        assert obj["/Filter"] == "/DCTDecode"
+        jpeg = obj.get_data()
+        # Each 48 x 16 strip covers three 16 x 16 minimum coded units.
+        assert jpeg.count(b"\xff\xdd\x00\x04\x00\x03") == 1
+        if strips > 1:
+            assert jpeg.count(b"\xff\xd9") == 1 and jpeg.endswith(b"\xff\xd9")
+            markers = [m for m in range(1, len(jpeg)) if jpeg[m-1] == 255 and 208 <= jpeg[m] <= 215]
+            assert [jpeg[m] - 208 for m in markers] == [n % 8 for n in range(strips - 1)]
+        with Image.open(io.BytesIO(jpeg)) as decoded:
+            assert decoded.size == expected.size
+            assert ImageChops.difference(decoded, expected).getbbox() is None, height
+
+        if strips > 1:
+            obj, = convert("multi.tif", "-n", "-j", "-q", "88", unchanged=False)
+            with Image.open(io.BytesIO(obj.get_data())) as decoded:
+                assert decoded.size == expected.size
+                delta = ImageChops.difference(decoded, expected)
+                assert max(hi for lo, hi in delta.getextrema()) <= 3, (height, delta.getextrema())
+    print("PASS JPEG strips (1, 2, 3, 10), all pixels, restart wrap and recompression")
+
+
+def split_tables():
+    # Keep luminance in JPEGTables, move chroma quantization to each strip.
+    subprocess.run(["./current", "--jpeg-strips", "multi.tif", "32"], check=True)
+    with Image.open("multi.tif") as src:
+        tags = TiffImagePlugin.ImageFileDirectory_v2()
+        for key in src.tag_v2:
+            tags.tagtype[key] = src.tag_v2.tagtype[key]
+            tags[key] = src.tag_v2[key]
+        expected = src.convert("RGB")
+    tables = tags[347]
+    start = tables.index(b"\xff\xdb\x00\x43\x01")
+    chroma = tables[start:start + 69]
+    tags[347] = tables[:start] + tables[start + len(chroma):]
+    raw = Path("multi.tif").read_bytes()
+    pixels = bytearray()
+    offsets, lengths = [], []
+    for pos, size in zip(tags[273], tags[279]):
+        offsets.append(len(pixels))
+        lengths.append(size + len(chroma))
+        pixels.extend(raw[pos:pos + 2] + chroma + raw[pos + 2:pos + size])
+    tags[273], tags[279] = tuple(offsets), tuple(lengths)
+    Path("mixed.tif").write_bytes(b"II*\0\x08\0\0\0" + tags.tobytes(8) + pixels)
+    with Image.open("mixed.tif") as check:
+        assert check.convert("RGB").tobytes() == expected.tobytes()
+    obj, = convert("mixed.tif", unchanged=False)
+    assert obj.get_data() == expected.tobytes()
+    print("PASS JPEG strips with both shared and private quantization tables")
+
+
+def jpeg_local_tables():
+    # No shared tables, quantization only, or Huffman only.
+    for height, tables in product((32, 41), (0, 1, 2)):
+        subprocess.run(["./current", "--jpeg-strips", "local.tif", str(height), str(tables)],
+                       check=True)
+        with Image.open("local.tif") as source:
+            expected = source.convert("RGB")
+        obj, = convert("local.tif", unchanged=False)
+        assert obj["/ColorSpace"] == "/DeviceRGB"
+        assert (obj["/Width"], obj["/Height"]) == expected.size
+        assert obj.get_data() == expected.tobytes(), tables
+    print("PASS JPEG strips with local quantization and/or Huffman tables")
 
 
 def ccitt_dimensions():
@@ -129,8 +180,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path, help="directory containing config.h")
     parser.add_argument("--baseline", type=Path, help="reference source tree with matching configuration")
-    parser.add_argument("--strict-pixels", action="store_true",
-                        help="also fail on the known 46a91b3 multi-strip pixel mismatch")
     args = parser.parse_args()
     build = args.build.resolve()
     with tempfile.TemporaryDirectory() as work:
@@ -142,4 +191,6 @@ if __name__ == "__main__":
         jpeg_strips()
         jpeg_tiles()
         jpeg_frame()
+        jpeg_local_tables()
+        split_tables()
         ccitt_dimensions()

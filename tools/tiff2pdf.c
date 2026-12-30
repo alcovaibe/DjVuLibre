@@ -1524,6 +1524,53 @@ t2p_read_rgb_extra(T2P *t2p, TIFF *input)
 	return 1;
 }
 
+#ifdef JPEG_SUPPORT
+/* Join only matching baseline JPEG strips with shared tables. A local
+ * table or restart interval cannot be inserted into an open scan. For
+ * other layouts let libtiff decode the strips independently. */
+static int
+t2p_can_join_jpeg_strips(const T2P *t2p, TIFF *input)
+{
+	unsigned char header[40], first[40], *tables;
+	uint32 length;
+	tstrip_t i, strips;
+	int n = t2p->tiff_samplesperpixel;
+	/* SOI (2), SOF0 (10 + 3 bytes/component), SOS (8 + 2/component). */
+	int sos = 12 + 3 * n, size = sos + 8 + 2 * n;
+
+	if (TIFFIsTiled(input))
+		return 1;
+	strips = TIFFNumberOfStrips(input);
+	if (strips <= 1)
+		return 1;
+	if (n < 1 || n > 4 || t2p->tiff_length > 65535 ||
+	    !TIFFGetField(input, TIFFTAG_JPEGTABLES, &length, &tables) ||
+	    length <= 4)
+		return 0;
+
+	for (i = 0; i < strips; ++i) {
+		if (TIFFReadRawStrip(input, i, header, size) != size ||
+		    memcmp(header, "\xff\xd8\xff\xc0\x00", 5) != 0 ||
+		    header[5] != 8 + 3 * n || header[11] != n)
+			return 0;
+		if (memcmp(header + sos, "\xff\xda\x00", 3) != 0 ||
+		    header[sos + 3] != 6 + 2 * n || header[sos + 4] != n)
+			return 0;
+		/* The final strip can have fewer rows. Compare all other fields,
+		 * including sampling factors and the table selectors. */
+		if (i == strips - 1) {
+			header[7] = first[7];
+			header[8] = first[8];
+		}
+		if (i == 0)
+			memcpy(first, header, size);
+		else if (memcmp(first, header, size) != 0)
+			return 0;
+	}
+	return 1;
+}
+#endif
+
 /*
 	This function sets the input directory to the directory of a given
 	page and determines information about the image.  It checks
@@ -1901,7 +1948,8 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 		}
 #endif
 #ifdef JPEG_SUPPORT
-		if(t2p->tiff_compression==COMPRESSION_JPEG){
+		if (t2p->tiff_compression == COMPRESSION_JPEG &&
+		    t2p_can_join_jpeg_strips(t2p, input)) {
 			t2p->pdf_transcode = T2P_TRANSCODE_RAW;
 			t2p->pdf_compression=T2P_COMPRESS_JPEG;
 		}
@@ -1922,6 +1970,20 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 		}
 	}
 	if(t2p->tiff_compression==COMPRESSION_JPEG){
+		/* Read complete RGB rows when recompressing multiple YCbCr strips.
+		 * Raw subsampled rows are grouped in clumps, including padding on
+		 * the final strip, and cannot be concatenated as scanlines. */
+		if (t2p->pdf_transcode == T2P_TRANSCODE_ENCODE &&
+		    t2p->tiff_photometric == PHOTOMETRIC_YCBCR &&
+		    t2p->tiff_planar == PLANARCONFIG_CONTIG &&
+		    !TIFFIsTiled(input) && TIFFNumberOfStrips(input) > 1) {
+			if (!TIFFSetField(input, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB)) {
+				t2p->t2p_error = T2P_ERR_ERROR;
+				return;
+			}
+			t2p->tiff_photometric = PHOTOMETRIC_RGB;
+			t2p->pdf_sample = T2P_SAMPLE_NOTHING;
+		}
 		if(t2p->tiff_planar==PLANARCONFIG_SEPARATE){
 			TIFFError(
 				TIFF2PDF_MODULE, 
@@ -2565,6 +2627,13 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 			}
 			for(i=0;i<stripcount;i++){
 				striplength=TIFFReadRawStrip(input, i, (tdata_t) stripbuffer, -1);
+				/* In a joined scan the restart markers separate strips.
+				 * An EOI here would terminate the image at the first one.
+				 * The writer appends a final EOI below the loop. */
+				if (stripcount > 1 && striplength >= 2 &&
+				    stripbuffer[striplength - 2] == 0xff &&
+				    stripbuffer[striplength - 1] == 0xd9)
+					striplength -= 2;
 				if(!t2p_process_jpeg_strip(
 					stripbuffer, 
 					&striplength, 

@@ -203,6 +203,11 @@ counted 3,318 functions. Counts above complexity 15, maximum complexity,
 CodeQL, clang-tidy and ShellCheck totals were unchanged. Equal counts
 alone cannot establish that the individual findings are identical.
 
+The [switch follow-up](long-switch.md#integration-checks-against-46a91b3)
+cleared the 11 long switches in the five-query CodeQL suite. The 77
+dependency and 7 field-count results remain. The same series includes
+a separate fix for multi-strip JPEG input in the TIFF to PDF converter.
+
 ## Keep releases distinct
 
 | Channel | Git tag | Release title |

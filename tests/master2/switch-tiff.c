@@ -49,7 +49,7 @@ static int tiles(const char *file, int mono)
     return !ok;
 }
 
-static int jpeg_strips(const char *file)
+static int jpeg_strips(const char *file, int height, int tables)
 {
     unsigned char row[48 * 3];
     int i, ok = 1;
@@ -57,7 +57,7 @@ static int jpeg_strips(const char *file)
     if (!image)
         return 1;
     TIFFSetField(image, TIFFTAG_IMAGEWIDTH, 48);
-    TIFFSetField(image, TIFFTAG_IMAGELENGTH, 41);
+    TIFFSetField(image, TIFFTAG_IMAGELENGTH, height);
     TIFFSetField(image, TIFFTAG_ROWSPERSTRIP, 16);
     TIFFSetField(image, TIFFTAG_BITSPERSAMPLE, 8);
     TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, 3);
@@ -65,9 +65,18 @@ static int jpeg_strips(const char *file)
     TIFFSetField(image, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR);
     TIFFSetField(image, TIFFTAG_YCBCRSUBSAMPLING, 2, 2);
     TIFFSetField(image, TIFFTAG_COMPRESSION, COMPRESSION_JPEG);
+    TIFFSetField(image, TIFFTAG_JPEGTABLESMODE, tables);
     TIFFSetField(image, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
-    for (i = 0; i < 41; ++i) {
-        memset(row, 40 + 80 * (i / 16), sizeof(row));
+    for (i = 0; i < height; ++i) {
+        int j;
+        unsigned char value = 40 + 80 * ((i / 16) % 3);
+        memset(row, value, sizeof(row));
+        if (height != 41) {
+            for (j = 0; j < 48; ++j) {
+                row[j * 3] += 24;
+                row[j * 3 + 2] -= 16;
+            }
+        }
         if (TIFFWriteScanline(image, row, i, 0) < 0)
             ok = 0;
     }
@@ -89,7 +98,8 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "--mono-tiles") == 0)
         return tiles(argv[2], 1);
     if (strcmp(argv[1], "--jpeg-strips") == 0)
-        return jpeg_strips(argv[2]);
+        return jpeg_strips(argv[2], argc >= 4 ? atoi(argv[3]) : 41,
+                           argc >= 5 ? atoi(argv[4]) : (JPEGTABLESMODE_QUANT | JPEGTABLESMODE_HUFF));
     input = TIFFOpen(argv[1], "r");
     if (!input)
         return 1;

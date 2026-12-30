@@ -107,10 +107,10 @@ fallback. Indexed input no longer jumps between cases.
 The test builds a small driver for the embedded converter. Run with
 a TIFF-enabled Linux build, libtiff development files, Pillow and
 pypdf. It checks RGB, associated and unassociated alpha, ordinary CMYK,
-indexed RGB and gray. With `--baseline` it also compares each entire
-PDF against the original converter using identical options and a fixed
-creation date. Omit that argument for standalone checks. The unusual
-four-channel indexed TIFF path lacks a representative sample.
+indexed RGB and gray. With `--baseline` it compares complete PDFs for
+unchanged cases against the original converter using identical options
+and a fixed creation date. Omit that argument for standalone checks.
+The unusual four-channel indexed TIFF path lacks a representative sample.
 
 ```sh
 python3 tests/master2/switch-tiff.py "$BUILD" --baseline "$BASE"
@@ -143,19 +143,9 @@ sampling factors and dimensions, and substitutes the full page height.
 The three-strip test checks the height, restart interval and two restart
 markers. The generated PDF was byte-identical to 46a91b3.
 
-**Separate pixel failure.** On a 48×41 YCbCr TIFF with strips of 16, 16
-and 9 rows, both converters produced incorrect pixels in the last two
-strips. Decoding the embedded JPEG failed the sample checks at rows 16,
-31, 32 and 40. The test reports this specific mismatch as XFAIL. Other
-mismatches and any PDF byte difference against the reference fail the
-comparison. To reproduce the pixel failure as a nonzero exit, run
-
-```sh
-python3 tests/master2/switch-tiff.py "$BUILD" --baseline "$BASE" --strict-pixels
-```
-
-This format-preserving change leaves the separate scan concatenation
-path unchanged. It does not claim successful multi-strip pixel recovery.
+The same three-strip PDF decoded incorrectly on both revisions. The
+isolated refactoring recorded this as an expected failure. The separate
+JPEG fix below makes the pixel comparison mandatory.
 
 ## Resolve Group 4 image dimensions before writing the PDF filter
 
@@ -169,3 +159,65 @@ six tiles of a 39×25 bitonal input, including a 7×9 corner.
 The eleven refactorings preserve output bytes against the original
 converter on the TIFF fixtures. The separate pixel issue recorded in
 the preceding section is independent of the switch layout.
+
+## Preserve all JPEG strips when embedding TIFF pages in PDF
+
+The 48×41 YCbCr reproducer contains three strips of 16, 16 and 9 rows.
+The first end-of-image marker stopped decoding before the first restart
+marker. On 46a91b3 this left the lower two bands gray. Strip boundaries
+now carry restart markers and the joined scan ends with one end-of-image
+marker. For compatible baseline JPEG strips this preserves the compressed
+data without another lossy encode.
+
+The join requires shared tables and matching frame and scan headers
+apart from the final strip height. When a strip defines its own tables
+or uses a different header layout, libtiff decodes the strips separately.
+The output then uses the requested compression, which can increase PDF
+size. For contiguous multi-strip YCbCr input the decoder returns complete
+RGB rows so that subsampled padding cannot shift the next strip.
+Single-strip and tiled inputs retain their original paths.
+
+Run the converter test above. It compares all decoded pixels at 1, 2, 3
+and 10 strips, including a partial final strip and restart numbering
+across RST7. The single-strip PDF must still match 46a91b3 byte for byte.
+The forced JPEG encoder at quality 88 allows a difference of at most
+three levels per channel on these samples. Lossless fallback tests cover
+color and gray bands with private tables, one shared table type and
+mixed shared luminance and private chroma quantization tables.
+
+An independent PDFium rendering at native pixel dimensions with image
+smoothing off matched every pixel on 16 PDFs (two heights, four table
+modes, default output and forced JPEG). Poppler no longer diagnosed a
+premature end-of-image marker. With smoothing on, the viewer can blend
+adjacent rows at band boundaries.
+
+## Integration checks against 46a91b3
+
+- Linux full and small builds passed `make check`, the regression
+  scripts and 20 and 16 smoke groups respectively. Rendered PGM and text
+  hashes matched on all six bundled DjVu documents. Both the reference
+  and updated full runs logged the existing libtiff warning about a
+  directory at offset zero during PDF export.
+- The installed public headers, SONAME `libdjvulibre.so.21` and 2,857
+  defined dynamic symbol names and types matched in the full build.
+  A C client built against the old installation opened the 48-page
+  Russian book using the new shared object. All 38 header probes passed.
+  The Windows check inspected project metadata only. No native Windows
+  build or binary compatibility check was performed.
+- CodeQL CLI 2.27.7 with `codeql/cpp-queries` 1.10.2 ran the same five
+  maintainability queries on fresh full builds. The total fell from 95
+  to 84. All 11 `cpp/long-switch` results disappeared. The remaining 77
+  class dependency and 7 field-count reports matched by rule, location
+  and message after sorting grouped message lines. No query or threshold
+  changed. This comparison covers only the quality suite.
+
+To repeat the CodeQL comparison, run these commands from a fresh,
+configured full source tree for each revision. Use a new absolute
+directory outside the sources for `OUT` each time.
+
+```sh
+mkdir -p "$OUT"
+codeql database create "$OUT/database" --language=cpp --source-root="$PWD" --command='make -j4'
+codeql database analyze "$OUT/database" tests/master2/quality.qls \
+  --format=sarifv2.1.0 --output="$OUT/quality.sarif"
+```
