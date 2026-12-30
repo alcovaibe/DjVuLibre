@@ -1161,252 +1161,190 @@ JB2Dict::JB2Codec::code(const GP<JB2Dict> &gjim)
 
 // CODE JB2IMAGE RECORD
 
+namespace {
+// JB2 records distinguish where a new shape goes (library, image or
+// both) from how its bitmap is coded (directly or by refinement).
+struct ImageRecord
+{
+  int type;
+  const GP<JB2Image> &image;
+  JB2Shape *shape;
+  JB2Blit *blit;
+
+  bool has_shape() const
+  {
+    return (type >= NEW_MARK && type <= MATCHED_REFINE_IMAGE_ONLY)
+        || type == NON_MARK_DATA;
+  }
+
+  bool is_refinement() const
+  {
+    return type >= MATCHED_REFINE && type <= MATCHED_REFINE_IMAGE_ONLY;
+  }
+
+  bool in_library() const
+  {
+    return type == NEW_MARK || type == NEW_MARK_LIBRARY_ONLY
+        || type == MATCHED_REFINE || type == MATCHED_REFINE_LIBRARY_ONLY;
+  }
+
+  bool has_blit() const
+  {
+    return type == MATCHED_COPY || (has_shape() && type != NEW_MARK_LIBRARY_ONLY
+                                    && type != MATCHED_REFINE_LIBRARY_ONLY);
+  }
+
+  int border() const
+  {
+    return is_refinement() || in_library() ? 4 : 3;
+  }
+
+  JB2Image &checked_image() const
+  {
+    if (!image)
+      G_THROW( ERR_MSG("JB2Image.bad_number") );
+    return *image;
+  }
+
+  GP<GBitmap> prepare_shape(bool encoding) const
+  {
+    if (!shape)
+      G_THROW( ERR_MSG("JB2Image.bad_number") );
+    if (!encoding)
+      {
+        shape->bits = GBitmap::create();
+        shape->parent = type == NON_MARK_DATA ? -2 : -1;
+      }
+    return shape->bits;
+  }
+
+  int add_shape(GTArray<int> &shape2lib) const
+  {
+    const int shapeno = checked_image().add_shape(*shape);
+    shape2lib.touch(shapeno);
+    shape2lib[shapeno] = -1;
+    return shapeno;
+  }
+
+  void finish_shape(const GP<GBitmap> &bm, int shapeno) const
+  {
+    if (bm)
+      bm->compress();
+    if (has_blit())
+      {
+        blit->shapeno = shapeno;
+        image->add_blit(*blit);
+      }
+  }
+
+  int copy_index(bool encoding) const
+  {
+    return encoding ? blit->shapeno : 0;
+  }
+
+  // Matched copies locate the ink bounding box, except in legacy mode.
+  template<class Bounds, class Place>
+  void place_copy(bool encoding, int shapeno, GTArray<Bounds> &libinfo,
+                  int match, Place place) const
+  {
+    if (!encoding)
+      blit->shapeno = shapeno;
+    GP<GBitmap> bm = image->get_shape(blit->shapeno).bits;
+    const Bounds &l = libinfo[match];
+    blit->left += l.left;
+    blit->bottom += l.bottom;
+    if (image->reproduce_old_bug)
+      place(bm->rows(), bm->columns());
+    else
+      place(l.top-l.bottom+1, l.right-l.left+1);
+    blit->left -= l.left;
+    blit->bottom -= l.bottom;
+    if (!encoding)
+      {
+        if (bm)
+          bm->compress();
+        image->add_blit(*blit);
+      }
+  }
+};
+}
+
 void
 JB2Dict::JB2Codec::code_record(
   int &rectype, const GP<JB2Image> &gjim, JB2Shape *xjshp, JB2Blit *jblt)
 {
-  GP<GBitmap> bm;
-  GP<GBitmap> cbm;
-  int shapeno = -1;
-  int match;
-
-  // Code record type
   code_record_type(rectype);
-  
-  // Pre-coding actions
-  switch(rectype)
+  const ImageRecord item = { rectype, gjim, xjshp, jblt };
+  if (item.has_shape())
     {
-    case NEW_MARK:
-    case NEW_MARK_LIBRARY_ONLY:
-    case NEW_MARK_IMAGE_ONLY:
-    case MATCHED_REFINE:
-    case MATCHED_REFINE_LIBRARY_ONLY:
-    case MATCHED_REFINE_IMAGE_ONLY:
-    case NON_MARK_DATA:
-      {
-        if(!xjshp)
+      GP<GBitmap> bm = item.prepare_shape(encoding);
+      GP<GBitmap> parent;
+      if (item.is_refinement())
         {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
+          JB2Image &jim = item.checked_image();
+          const int match = code_match_index(xjshp->parent, jim);
+          parent = jim.get_shape(xjshp->parent).bits;
+          const LibRect &l = libinfo[match];
+          code_relative_mark_size(*bm, l.right-l.left+1, l.top-l.bottom+1, item.border());
+          // The image codec omits cross-coding for library-only refinements.
+          if (item.has_blit())
+            code_bitmap_by_cross_coding(*bm, parent, match);
         }
-        JB2Shape &jshp=*xjshp;
-        if (!encoding) 
+      else
         {
-          jshp.bits = GBitmap::create();
-          jshp.parent = -1;
-          if (rectype == NON_MARK_DATA)
-            jshp.parent = -2;
+          code_absolute_mark_size(*bm, item.border());
+          code_bitmap_directly(*bm);
         }
-        bm = jshp.bits;
-        break;
-      }
+      if (rectype == NON_MARK_DATA)
+        code_absolute_location(jblt, bm->rows(), bm->columns());
+      else if (item.has_blit())
+        code_relative_location(jblt, bm->rows(), bm->columns());
+      if (!encoding)
+        {
+          const int shapeno = item.add_shape(shape2lib);
+          if (item.in_library())
+            add_library(shapeno, *xjshp);
+          item.finish_shape(bm, shapeno);
+        }
+      return;
     }
-  // Coding actions
   switch (rectype)
     {
     case START_OF_DATA:
       {
-        if(!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Image &jim=*gjim;
-        code_image_size (jim);
-        code_eventual_lossless_refinement ();
-        if (! encoding)
+        JB2Image &jim = item.checked_image();
+        code_image_size(jim);
+        code_eventual_lossless_refinement();
+        if (!encoding)
           init_library(jim);
-        break;
-      }
-    case NEW_MARK:
-      {
-        code_absolute_mark_size (*bm, 4);
-        code_bitmap_directly (*bm);
-        code_relative_location (jblt, bm->rows(), bm->columns() );
-        break;
-      }
-    case NEW_MARK_LIBRARY_ONLY:
-      {
-        code_absolute_mark_size (*bm, 4);
-        code_bitmap_directly (*bm);
-        break;
-      }
-    case NEW_MARK_IMAGE_ONLY:
-      {
-        code_absolute_mark_size (*bm, 3);
-        code_bitmap_directly (*bm);
-        code_relative_location (jblt, bm->rows(), bm->columns() );
-        break;
-      }
-    case MATCHED_REFINE:
-      {
-        if(!xjshp || !gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Shape &jshp=*xjshp;
-        JB2Image &jim=*gjim;
-        match = code_match_index (jshp.parent, jim);
-        cbm = jim.get_shape(jshp.parent).bits;
-        LibRect &l = libinfo[match];
-        code_relative_mark_size (*bm, l.right-l.left+1, l.top-l.bottom+1, 4); 
-        code_bitmap_by_cross_coding (*bm, cbm, match);
-        code_relative_location (jblt, bm->rows(), bm->columns() );
-        break;
-      }
-    case MATCHED_REFINE_LIBRARY_ONLY:
-      {
-        if(!xjshp||!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Image &jim=*gjim;
-        JB2Shape &jshp=*xjshp;
-        match = code_match_index (jshp.parent, jim);
-        cbm = jim.get_shape(jshp.parent).bits;
-        LibRect &l = libinfo[match];
-        code_relative_mark_size (*bm, l.right-l.left+1, l.top-l.bottom+1, 4);
-        break;
-      }
-    case MATCHED_REFINE_IMAGE_ONLY:
-      {
-        if(!xjshp||!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Image &jim=*gjim;
-        JB2Shape &jshp=*xjshp;
-        match = code_match_index (jshp.parent, jim);
-        cbm = jim.get_shape(jshp.parent).bits;
-        LibRect &l = libinfo[match];
-        code_relative_mark_size (*bm, l.right-l.left+1, l.top-l.bottom+1, 4);
-        code_bitmap_by_cross_coding (*bm, cbm, match);
-        code_relative_location (jblt, bm->rows(), bm->columns() );
         break;
       }
     case MATCHED_COPY:
       {
-        int temp;
-        if (encoding) temp = jblt->shapeno;
-        if(!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Image &jim=*gjim;
-        match = code_match_index (temp, jim);
-        if (!encoding) jblt->shapeno = temp;
-        bm = jim.get_shape(jblt->shapeno).bits;
-        LibRect &l = libinfo[match];
-        jblt->left += l.left;
-        jblt->bottom += l.bottom;
-        if (jim.reproduce_old_bug)
-          code_relative_location (jblt, bm->rows(), bm->columns() );
-        else
-          code_relative_location (jblt, l.top-l.bottom+1, l.right-l.left+1 );
-        jblt->left -= l.left;
-        jblt->bottom -= l.bottom; 
-        break;
-      }
-    case NON_MARK_DATA:
-      {
-        code_absolute_mark_size (*bm, 3);
-        code_bitmap_directly (*bm);
-        code_absolute_location (jblt, bm->rows(), bm->columns() );
+        int shapeno = item.copy_index(encoding);
+        const int match = code_match_index(shapeno, item.checked_image());
+        item.place_copy(encoding, shapeno, libinfo, match,
+                        [this,jblt](int rows, int cols) {
+                          code_relative_location(jblt, rows, cols);
+                        });
         break;
       }
     case PRESERVED_COMMENT:
-      {
-        if(!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Image &jim=*gjim;
-        code_comment(jim.comment);
-        break;
-      }
+      code_comment(item.checked_image().comment);
+      break;
     case REQUIRED_DICT_OR_RESET:
       {
-        if(!gjim)
-        {
-           G_THROW( ERR_MSG("JB2Image.bad_number") );
-        }
-        JB2Image &jim=*gjim;
-        if (! record.gotstartrecordp)
-	  // Indicates need for a shape dictionary
-	  code_inherited_shape_count(jim);
-	else
-	  // Reset all numerical contexts to zero
-	  reset_numcoder();
+        JB2Image &jim = item.checked_image();
+        if (!record.gotstartrecordp)
+          code_inherited_shape_count(jim);
+        else
+          reset_numcoder();
         break;
       }
     case END_OF_DATA:
-      {
-        break;
-      }
+      break;
     default:
-      {
-        G_THROW( ERR_MSG("JB2Image.unknown_type") );
-      }
-    }
-  
-  // Post-coding action
-  if (!encoding)
-    {
-      // add shape to image
-      switch(rectype)
-        {
-        case NEW_MARK:
-        case NEW_MARK_LIBRARY_ONLY:
-        case NEW_MARK_IMAGE_ONLY:
-        case MATCHED_REFINE:
-        case MATCHED_REFINE_LIBRARY_ONLY:
-        case MATCHED_REFINE_IMAGE_ONLY:
-        case NON_MARK_DATA:
-          {
-            if(!xjshp||!gjim)
-            {
-              G_THROW( ERR_MSG("JB2Image.bad_number") );
-            }
-            JB2Shape &jshp=*xjshp;
-            shapeno = gjim->add_shape(jshp);
-            shape2lib.touch(shapeno);
-            shape2lib[shapeno] = -1;
-            break;
-          }
-        }
-      // add shape to library
-      switch(rectype)
-        {
-        case NEW_MARK:
-        case NEW_MARK_LIBRARY_ONLY:
-        case MATCHED_REFINE:
-        case MATCHED_REFINE_LIBRARY_ONLY:
-          if(!xjshp)
-          {
-            G_THROW( ERR_MSG("JB2Image.bad_number") );
-          }
-          add_library(shapeno, *xjshp);
-          break;
-        }
-      // make sure everything is compacted
-      // decompaction will occur automatically on cross-coding bitmaps
-      if (bm)
-        bm->compress();
-      // add blit to image
-      switch (rectype)
-        {
-        case NEW_MARK:
-        case NEW_MARK_IMAGE_ONLY:
-        case MATCHED_REFINE:
-        case MATCHED_REFINE_IMAGE_ONLY:
-        case NON_MARK_DATA:
-          jblt->shapeno = shapeno;
-        case MATCHED_COPY:
-          if(!gjim)
-          {
-            G_THROW( ERR_MSG("JB2Image.bad_number") );
-          }
-          gjim->add_blit(* jblt);
-          break;
-        }
+      G_THROW( ERR_MSG("JB2Image.unknown_type") );
     }
 }
 
