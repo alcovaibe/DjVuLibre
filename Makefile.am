@@ -39,6 +39,8 @@ EXTRA_DIST += docs/master2/p2.md
 
 EXTRA_DIST += tests/master2/dash-paths.py
 
+EXTRA_DIST += tests/master2/context-languages.py
+
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)
