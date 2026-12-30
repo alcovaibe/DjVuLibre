@@ -162,11 +162,52 @@ method. The OS-specific file operations in `GURL` are a candidate for
 separate testing on native platforms. Counts for template instantiations
 can vary between builds. Compare reported locations as well as totals.
 
-Two existing GIFF behaviors reproduced before and after the refactoring.
-Deleting the only `DATA` child of `FORM:TEST` removes it and then throws
-`GIFFManager.no_chunk`. Looking up `"X"` after adding that one-character
-identifier throws `GString.bad_subscript`, while the padded identifier
-`"X   "` counts one match. Both need separate fixes and regression tests.
+Two GIFF errors reproduced both before and after the fourth pass.
+The [follow-up fixes](#giffchunk-child-deletion-and-short-ids) address
+them separately from the dependency count.
+
+## GIFFChunk child deletion and short IDs
+
+On [986556d](https://github.com/alcovaibe/DjVuLibre/commit/986556d3a3d6cf7f8bd5cd2638828e3e7f0ec447),
+the full and minimal builds reproduced both failures.
+
+* Removing the only `DATA` child of `FORM:TEST` left zero children but
+  threw `GIFFManager.no_chunk`. The list invalidates its position on
+  deletion. `remove_child` now checks the search result before deleting.
+  A missing occurrence still raises the same error and leaves the list
+  intact. In `DATA[1]`, the index counts only matching siblings.
+* Looking up `"X"` threw `GString.bad_subscript` even though `"X   "`
+  matched. The decoder used indexed writes to extend a string.
+  After parsing the optional prefix and occurrence, it now appends
+  spaces to short child IDs to match the four bytes stored on creation.
+  Lookup, counting and deletion share this rule. Longer selectors
+  remain untruncated.
+
+The mandatory [IFF test](../../tests/master2/iff-manager.cpp) covers
+single and repeated children, deletion around an unrelated sibling,
+missing occurrences and one-, two- and three-byte IDs. It saves and
+reloads nested forms before checking indexed lookup and deletion.
+From a configured native build directory, run the focused program or
+the entire suite.
+
+```sh
+make tests/master2/iff-manager
+./tests/master2/iff-manager
+make check
+```
+
+The two cases failed independently on 986556d and passed with the fixes
+in both Linux profiles. The same dynamically linked test binaries passed
+after replacing the library without recompilation. The full and minimal
+installed smoke tests passed 20 and 16 groups respectively. Loading and
+resaving the six bundled documents with `GIFFManager` produced identical
+bytes before and after the fixes.
+
+The IFF tests also passed against the new Linux library when built with
+the original 3.5.28, 3.5.29 and 3.5.30.1 headers and linked to those
+original libraries. This checks the IFF operations exercised here.
+The [private cache compatibility limits](cxx11.md#private-cache-clients)
+still apply. No header or file format changed.
 
 ## Third pass after 1479d7a
 
