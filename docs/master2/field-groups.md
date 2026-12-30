@@ -43,3 +43,16 @@ The four arrays `p`, `m`, `up` and `dn` are columns of the same
 `adaptation`. The optional bit counter adds one direct field. Inline
 and out-of-line coding paths use the same table. The test round-trips
 8,192 adaptive bits in each compatibility mode.
+
+## JB2Dict::JB2Codec · 45 to 15
+
+`cells` keeps each number-coder pointer next to its owning buffer and
+resizes all three buffers together. The count stays before the group
+to preserve alignment. `record`, `absolute`, `relative`, `placement`
+and `bitmap` separate record state, number contexts, position history
+and pixel contexts. The offset bit keeps its original reset behavior.
+
+The native test encodes a repeated glyph on two rows and compares each
+rendered row after decoding. Additional comparisons exercised inherited
+dictionaries, two number-coder resets and the two ZP compatibility
+modes. The encoded bytes matched the original implementation.

@@ -339,35 +339,17 @@ JB2Dict::JB2Codec::JB2Codec(const bool xencoding)
     cbarg(0),
     encoding(xencoding),
     cur_ncell(0),
-    gbitcells(bitcells,CELLCHUNK+CELLEXTRA),
-    gleftcell(leftcell,CELLCHUNK+CELLEXTRA),
-    grightcell(rightcell,CELLCHUNK+CELLEXTRA),
-    refinementp(false),
-    gotstartrecordp(0),
-    dist_comment_byte(0),
-    dist_comment_length(0),
-    dist_record_type(0),
-    dist_match_index(0),
-    dist_refinement_flag(0),
-    abs_loc_x(0),
-    abs_loc_y(0),
-    abs_size_x(0),
-    abs_size_y(0),
-    image_size_dist(0),
-    inherited_shape_count_dist(0),
+    cells(CELLCHUNK+CELLEXTRA),
+    record(),
+    absolute(),
     offset_type_dist(0),
-    rel_loc_x_current(0),
-    rel_loc_x_last(0),
-    rel_loc_y_current(0),
-    rel_loc_y_last(0),
-    rel_size_x(0),
-    rel_size_y(0)
+    relative(),
+    placement(),
+    bitmap()
 {
-  memset(bitdist, 0, sizeof(bitdist));
-  memset(cbitdist, 0, sizeof(cbitdist));
   // Initialize numcoder
-  bitcells[0] = 0; // dummy cell
-  leftcell[0] = rightcell[0] = 0;
+  cells.bitcells[0] = 0; // dummy cell
+  cells.leftcell[0] = cells.rightcell[0] = 0;
   cur_ncell = 1;
 }
 
@@ -382,25 +364,13 @@ JB2Dict::JB2Codec::init(const GP<ByteStream> &gbs)
 void 
 JB2Dict::JB2Codec::reset_numcoder()
 {
-  dist_comment_byte = 0;
-  dist_comment_length = 0;
-  dist_record_type = 0;
-  dist_match_index = 0;
-  abs_loc_x = 0;
-  abs_loc_y = 0;
-  abs_size_x = 0;
-  abs_size_y = 0;
-  image_size_dist = 0;
-  inherited_shape_count_dist = 0;
-  rel_loc_x_current = 0;
-  rel_loc_x_last = 0;
-  rel_loc_y_current = 0;
-  rel_loc_y_last = 0;
-  rel_size_x = 0;
-  rel_size_y = 0;
-  gbitcells.clear();
-  gleftcell.clear();
-  grightcell.clear();
+  record.dist_comment_byte = 0;
+  record.dist_comment_length = 0;
+  record.dist_record_type = 0;
+  record.dist_match_index = 0;
+  absolute = AbsoluteContexts();
+  relative = RelativeContexts();
+  cells.clear();
   cur_ncell = 1;
 }
 
@@ -445,23 +415,21 @@ JB2Dict::JB2Codec::CodeNum(int &num, int low, int high, NumContext &ctx)
     {
       if (! *pctx)
         {
-          const int max_ncell=gbitcells;
+          const int max_ncell=cells.gbitcells;
           if (cur_ncell >= max_ncell)
             {
               const int nmax_ncell = max_ncell+CELLCHUNK;
-              NumContext *oleft = leftcell;
-              NumContext *oright = rightcell;
-              gbitcells.resize(nmax_ncell);
-              gleftcell.resize(nmax_ncell);
-              grightcell.resize(nmax_ncell);
+              NumContext *oleft = cells.leftcell;
+              NumContext *oright = cells.rightcell;
+              cells.resize(nmax_ncell);
               if (pctx >= oleft && pctx < oleft + max_ncell)
-                pctx = leftcell + (pctx - oleft);
+                pctx = cells.leftcell + (pctx - oleft);
               else if (pctx >= oright && pctx < oright + max_ncell)
-                pctx = rightcell + (pctx - oright);
+                pctx = cells.rightcell + (pctx - oright);
             }
           *pctx = cur_ncell ++;
-          bitcells[*pctx] = 0;
-          leftcell[*pctx] = rightcell[*pctx] = 0;
+          cells.bitcells[*pctx] = 0;
+          cells.leftcell[*pctx] = cells.rightcell[*pctx] = 0;
         }
       // encode
       int decision;
@@ -469,7 +437,7 @@ JB2Dict::JB2Codec::CodeNum(int &num, int low, int high, NumContext &ctx)
         {
           decision = (v >= cutoff);
           if (low < cutoff && high >= cutoff)
-            CodeBit(decision, bitcells[*pctx]);
+            CodeBit(decision, cells.bitcells[*pctx]);
         }
       else
         {
@@ -478,10 +446,10 @@ JB2Dict::JB2Codec::CodeNum(int &num, int low, int high, NumContext &ctx)
           else if (high < cutoff)
             decision = 0;
           else
-            CodeBit(decision, bitcells[*pctx]);
+            CodeBit(decision, cells.bitcells[*pctx]);
         }
       // context for new bit
-      pctx = decision?(&rightcell[*pctx]):(&leftcell[*pctx]);
+      pctx = decision?(&cells.rightcell[*pctx]):(&cells.leftcell[*pctx]);
       // phase dependent part
       switch (phase) 
         {
@@ -553,7 +521,7 @@ JB2Dict::JB2Codec::code_comment(GUTF8String &comment)
         {
           comment.empty();
         }
-      CodeNum(size, 0, BIGPOSITIVE, dist_comment_length);
+      CodeNum(size, 0, BIGPOSITIVE, record.dist_comment_length);
       if (! encoding)
         combuf = comment.getbuf(size);
       for (int i=0; i<size; i++) 
@@ -561,7 +529,7 @@ JB2Dict::JB2Codec::code_comment(GUTF8String &comment)
           int ch;
           if (encoding)
             ch = comment[i];
-          CodeNum(ch, 0, 255, dist_comment_byte);
+          CodeNum(ch, 0, 255, record.dist_comment_byte);
           if (! encoding)
             combuf[i] = ch;
         }
@@ -607,7 +575,7 @@ JB2Dict::JB2Codec::add_library(const int shapeno, JB2Shape &jshp)
 inline void 
 JB2Dict::JB2Codec::code_record_type(int &rectype)
 {
-  CodeNum(rectype, START_OF_DATA, END_OF_DATA, dist_record_type);
+  CodeNum(rectype, START_OF_DATA, END_OF_DATA, record.dist_record_type);
 }
 
 int 
@@ -616,7 +584,7 @@ JB2Dict::JB2Codec::code_match_index(int &index, JB2Dict &)
     int match;
     if (encoding)
       match = shape2lib[index];
-    CodeNum(match, 0, lib2shape.hbound(), dist_match_index);
+    CodeNum(match, 0, lib2shape.hbound(), record.dist_match_index);
     if (! encoding)
       index = lib2shape[match];
     return match;
@@ -628,10 +596,10 @@ JB2Dict::JB2Codec::code_match_index(int &index, JB2Dict &)
 int 
 JB2Dict::JB2Codec::update_short_list(const int v)
 {
-  if (++ short_list_pos == 3)
-    short_list_pos = 0;
-  int * const s = short_list;
-  s[short_list_pos] = v;
+  if (++ placement.short_list_pos == 3)
+    placement.short_list_pos = 0;
+  int * const s = placement.short_list;
+  s[placement.short_list_pos] = v;
 
   return (s[0] >= s[1])
     ?((s[0] > s[2])?((s[1] >= s[2])?s[1]:s[2]):s[0])
@@ -649,7 +617,7 @@ JB2Dict::JB2Codec::code_inherited_shape_count(JB2Dict &jim)
   int size;
   if (encoding)
     size = jim.get_inherited_shape_count();
-  CodeNum(size, 0, BIGPOSITIVE, inherited_shape_count_dist);
+  CodeNum(size, 0, BIGPOSITIVE, absolute.inherited_shape_count_dist);
   if (! encoding)
     {
       GP<JB2Dict> dict = jim.get_inherited_dict();
@@ -673,19 +641,19 @@ JB2Dict::JB2Codec::code_image_size(JB2Dict &jim)
 {
   int w = 0;
   int h = 0;
-  CodeNum(w, 0, BIGPOSITIVE, image_size_dist);
-  CodeNum(h, 0, BIGPOSITIVE, image_size_dist);
+  CodeNum(w, 0, BIGPOSITIVE, absolute.image_size_dist);
+  CodeNum(h, 0, BIGPOSITIVE, absolute.image_size_dist);
   if (! encoding)
     {
       if (w || h)
         G_THROW( ERR_MSG("JB2Image.bad_dict2") );
     }
-  last_left = 1;
-  last_row_left = 0;
-  last_row_bottom = 0;
-  last_right = 0;
-  fill_short_list(last_row_bottom);
-  gotstartrecordp = 1;
+  placement.last_left = 1;
+  placement.last_row_left = 0;
+  placement.last_row_bottom = 0;
+  placement.last_right = 0;
+  fill_short_list(placement.last_row_bottom);
+  record.gotstartrecordp = 1;
 }
 
 void 
@@ -693,23 +661,23 @@ JB2Dict::JB2Codec::code_image_size(JB2Image &jim)
 {
   if (encoding)
     {
-      image_columns = jim.get_width();
-      image_rows = jim.get_height();
+      placement.image_columns = jim.get_width();
+      placement.image_rows = jim.get_height();
     }
-  CodeNum(image_columns, 0, BIGPOSITIVE, image_size_dist);
-  CodeNum(image_rows, 0, BIGPOSITIVE, image_size_dist);
+  CodeNum(placement.image_columns, 0, BIGPOSITIVE, absolute.image_size_dist);
+  CodeNum(placement.image_rows, 0, BIGPOSITIVE, absolute.image_size_dist);
   if (! encoding)
     {
-      if (!image_columns || !image_rows)
+      if (!placement.image_columns || !placement.image_rows)
         G_THROW( ERR_MSG("JB2Image.zero_dim") );
-      jim.set_dimension(image_columns, image_rows);
+      jim.set_dimension(placement.image_columns, placement.image_rows);
     }
-  last_left = 1 + image_columns;
-  last_row_left = 0;
-  last_row_bottom = image_rows;
-  last_right = 0;
-  fill_short_list(last_row_bottom);
-  gotstartrecordp = 1;
+  placement.last_left = 1 + placement.image_columns;
+  placement.last_row_left = 0;
+  placement.last_row_bottom = placement.image_rows;
+  placement.last_right = 0;
+  fill_short_list(placement.last_row_bottom);
+  record.gotstartrecordp = 1;
 }
 
 inline int
@@ -723,7 +691,7 @@ void
 JB2Dict::JB2Codec::code_relative_location(JB2Blit *jblt, int rows, int columns)
 {
   // Check start record
-  if (!gotstartrecordp)
+  if (!record.gotstartrecordp)
     G_THROW( ERR_MSG("JB2Image.no_start") );
   // Find location
   int bottom=0, left=0, top=0, right=0;
@@ -735,42 +703,42 @@ JB2Dict::JB2Codec::code_relative_location(JB2Blit *jblt, int rows, int columns)
       bottom = jblt->bottom + 1;
       right = left + columns - 1;
       top = bottom + rows - 1;
-      new_row = (left < last_left);
+      new_row = (left < placement.last_left);
     }
   // Code offset type
   CodeBit(new_row, offset_type_dist);
   if (new_row)
     {
       // Begin a new row
-      x_diff=get_diff(left-last_row_left,rel_loc_x_last);
-      y_diff=get_diff(top-last_row_bottom,rel_loc_y_last);
+      x_diff=get_diff(left-placement.last_row_left,relative.rel_loc_x_last);
+      y_diff=get_diff(top-placement.last_row_bottom,relative.rel_loc_y_last);
       if (!encoding)
         {
-          left = last_row_left + x_diff;
-          top = last_row_bottom + y_diff;
+          left = placement.last_row_left + x_diff;
+          top = placement.last_row_bottom + y_diff;
           right = left + columns - 1;
           bottom = top - rows + 1;
         }
-      last_left = last_row_left = left;
-      last_right = right;
-      last_bottom = last_row_bottom = bottom;
+      placement.last_left = placement.last_row_left = left;
+      placement.last_right = right;
+      placement.last_bottom = placement.last_row_bottom = bottom;
       fill_short_list(bottom);
     }
   else
     {
       // Same row
-      x_diff=get_diff(left-last_right,rel_loc_x_current);
-      y_diff=get_diff(bottom-last_bottom,rel_loc_y_current);
+      x_diff=get_diff(left-placement.last_right,relative.rel_loc_x_current);
+      y_diff=get_diff(bottom-placement.last_bottom,relative.rel_loc_y_current);
       if (!encoding)
         {
-          left = last_right + x_diff;
-          bottom = last_bottom + y_diff;
+          left = placement.last_right + x_diff;
+          bottom = placement.last_bottom + y_diff;
           right = left + columns - 1;
           top = bottom + rows - 1;
         }
-      last_left = left;
-      last_right = right;
-      last_bottom = update_short_list(bottom);
+      placement.last_left = left;
+      placement.last_right = right;
+      placement.last_bottom = update_short_list(bottom);
     }
   // Store in blit record
   if (!encoding)
@@ -784,7 +752,7 @@ void
 JB2Dict::JB2Codec::code_absolute_location(JB2Blit *jblt, int rows, int columns)
 {
   // Check start record
-  if (!gotstartrecordp)
+  if (!record.gotstartrecordp)
     G_THROW( ERR_MSG("JB2Image.no_start") );
   int left, top;
   if (encoding)
@@ -793,8 +761,8 @@ JB2Dict::JB2Codec::code_absolute_location(JB2Blit *jblt, int rows, int columns)
       left = jblt->left + 1;
       top = jblt->bottom + rows - 1 + 1;
     }
-  CodeNum(left, 1, image_columns, abs_loc_x);
-  CodeNum(top, 1, image_rows, abs_loc_y);
+  CodeNum(left, 1, placement.image_columns, absolute.abs_loc_x);
+  CodeNum(top, 1, placement.image_rows, absolute.abs_loc_y);
   if (! encoding)
     {
       jblt->bottom = top - rows + 1 - 1;
@@ -812,8 +780,8 @@ JB2Dict::JB2Codec::code_absolute_mark_size(GBitmap &bm, int border)
       xsize = bm.columns();
       ysize = bm.rows();
     }
-  CodeNum(xsize, 0, BIGPOSITIVE, abs_size_x);
-  CodeNum(ysize, 0, BIGPOSITIVE, abs_size_y);
+  CodeNum(xsize, 0, BIGPOSITIVE, absolute.abs_size_x);
+  CodeNum(ysize, 0, BIGPOSITIVE, absolute.abs_size_y);
   if (! encoding)
     {
       if ((xsize!=(unsigned short)xsize) || (ysize!=(unsigned short)ysize))
@@ -831,8 +799,8 @@ JB2Dict::JB2Codec::code_relative_mark_size(GBitmap &bm, int cw, int ch, int bord
       xdiff = bm.columns()-cw;
       ydiff = bm.rows()-ch;
     }
-  CodeNum(xdiff, BIGNEGATIVE, BIGPOSITIVE, rel_size_x);
-  CodeNum(ydiff, BIGNEGATIVE, BIGPOSITIVE, rel_size_y);
+  CodeNum(xdiff, BIGNEGATIVE, BIGPOSITIVE, relative.rel_size_x);
+  CodeNum(ydiff, BIGNEGATIVE, BIGPOSITIVE, relative.rel_size_y);
   if (! encoding)
     {
       int xsize = cw + xdiff;
@@ -876,11 +844,11 @@ JB2Dict::JB2Codec::code_bitmap_directly(
               if (encoding)
                 {
                   n = up0[dx++];
-                  zp.encoder(n, bitdist[context]);
+                  zp.encoder(n, bitmap.bitdist[context]);
                 }
               else
                 {
-                  n = zp.decoder(bitdist[context]);
+                  n = zp.decoder(bitmap.bitdist[context]);
                   up0[dx++] = n;
                 }
               context=shift_direct_context(context, n, up2, up1, up0, dx);
@@ -958,11 +926,11 @@ JB2Dict::JB2Codec::code_bitmap_by_cross_coding (GBitmap &bm, GBitmap &cbm,
               if (encoding)
                 {
                   n = up0[dx++];
-                  zp.encoder(n, cbitdist[context]);
+                  zp.encoder(n, bitmap.cbitdist[context]);
                 }
               else
                 {
-                  n = zp.decoder(cbitdist[context]);
+                  n = zp.decoder(bitmap.cbitdist[context]);
                   up0[dx++] = n;
                 }
               context=shift_cross_context(context, n,  
@@ -1065,7 +1033,7 @@ JB2Dict::JB2Codec::code_record(
       }
     case REQUIRED_DICT_OR_RESET:
       {
-        if (! gotstartrecordp)
+        if (! record.gotstartrecordp)
         {
 	  // Indicates need for a shape dictionary
           if(!gjim)
@@ -1176,7 +1144,7 @@ JB2Dict::JB2Codec::code(const GP<JB2Dict> &gjim)
       do {
         code_record(rectype, gjim, &tmpshape);        
       } while(rectype != END_OF_DATA);
-      if (!gotstartrecordp)
+      if (!record.gotstartrecordp)
         G_THROW( ERR_MSG("JB2Image.no_start") );
       // cache bounding boxes
       int nshapes = jim.get_shape_count();
@@ -1361,7 +1329,7 @@ JB2Dict::JB2Codec::code_record(
            G_THROW( ERR_MSG("JB2Image.bad_number") );
         }
         JB2Image &jim=*gjim;
-        if (! gotstartrecordp)
+        if (! record.gotstartrecordp)
 	  // Indicates need for a shape dictionary
 	  code_inherited_shape_count(jim);
 	else
@@ -1576,7 +1544,7 @@ JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
           code_record(rectype, gjim, &tmpshape, &tmpblit);        
         } 
       while(rectype!=END_OF_DATA);
-      if (!gotstartrecordp)
+      if (!record.gotstartrecordp)
         G_THROW( ERR_MSG("JB2Image.no_start") );
       jim.compress();
     }

@@ -5,6 +5,8 @@
 #include "DataPool.h"
 #include "ByteStream.h"
 #include "ZPCodec.h"
+#include "JB2Image.h"
+#include "GBitmap.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -108,6 +110,39 @@ static void zp_roundtrip()
   puts("PASS ZP context adaptation in both compatibility modes");
 }
 
+static void jb2_roundtrip()
+{
+  GP<JB2Image> image = JB2Image::create();
+  image->set_dimension(60, 32);
+  JB2Shape shape;
+  shape.parent = -1;
+  shape.userdata = 0;
+  shape.bits = GBitmap::create(7, 5);
+  for (int y = 0; y < 7; ++y)
+    for (int x = 0; x < 5; ++x)
+      (*shape.bits)[y][x] = (x == 0 || y == 0 || (x == 4 && y == 6));
+  JB2Blit blit;
+  blit.shapeno = image->add_shape(shape);
+  for (int i = 0; i < 12; ++i)
+    {
+      blit.left = 2 + 9 * (i % 6);
+      blit.bottom = 20 - 14 * (i / 6) + (i % 3);
+      image->add_blit(blit);
+    }
+  GP<ByteStream> data = ByteStream::create();
+  image->encode(data);
+  data->seek(0);
+  GP<JB2Image> copy = JB2Image::create();
+  copy->decode(data);
+  check(copy->get_blit_count() == 12 && copy->get_shape_count() == 1,
+        "JB2 dictionary reuse");
+  GP<GBitmap> a = image->get_bitmap(), b = copy->get_bitmap();
+  check(a->rows() == b->rows() && a->columns() == b->columns(), "JB2 page size");
+  for (unsigned int y = 0; y < a->rows(); ++y)
+    check(!memcmp((*a)[y], (*b)[y], a->columns()), "JB2 glyph placement");
+  puts("PASS JB2 repeated glyph and row transitions");
+}
+
 int main()
 {
   G_TRY
@@ -115,6 +150,7 @@ int main()
       booklet();
       pool_ranges();
       zp_roundtrip();
+      jb2_roundtrip();
     }
   G_CATCH(ex)
     {

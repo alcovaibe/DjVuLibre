@@ -678,72 +678,109 @@ protected:
   bool encoding;
 
 protected:
-  // NumCoder
+  // Keep the cell count before the pointer-aligned storage for ABI compatibility.
   int cur_ncell;
-  BitContext *bitcells;
-  GPBuffer<BitContext> gbitcells;
-  NumContext *leftcell;
-  GPBuffer<NumContext> gleftcell;
-  NumContext *rightcell;
-  GPBuffer<NumContext> grightcell;
-  // Info
-  bool refinementp;
-  char gotstartrecordp;
-  // Code comment
-  NumContext dist_comment_byte;
-  NumContext dist_comment_length;
-  // Code values
-  NumContext dist_record_type;
-  NumContext dist_match_index;
-  BitContext dist_refinement_flag;
+  struct NumberCells
+  {
+    BitContext *bitcells;
+    GPBuffer<BitContext> gbitcells;
+    NumContext *leftcell;
+    GPBuffer<NumContext> gleftcell;
+    NumContext *rightcell;
+    GPBuffer<NumContext> grightcell;
+
+    explicit NumberCells(int size)
+      : gbitcells(bitcells, size), gleftcell(leftcell, size),
+        grightcell(rightcell, size) {}
+
+    void clear()
+    {
+      gbitcells.clear();
+      gleftcell.clear();
+      grightcell.clear();
+    }
+
+    void resize(int size)
+    {
+      gbitcells.resize(size);
+      gleftcell.resize(size);
+      grightcell.resize(size);
+    }
+  } cells;
+
+  struct RecordState
+  {
+    bool refinementp;
+    char gotstartrecordp;
+    NumContext dist_comment_byte;
+    NumContext dist_comment_length;
+    NumContext dist_record_type;
+    NumContext dist_match_index;
+    BitContext dist_refinement_flag;
+  } record;
+
   // Library
   GTArray<int> shape2lib;
   GTArray<int> lib2shape;
   GTArray<LibRect> libinfo;
-  // Code pairs
-  NumContext abs_loc_x;
-  NumContext abs_loc_y;
-  NumContext abs_size_x;
-  NumContext abs_size_y;
-  NumContext image_size_dist;
-  NumContext inherited_shape_count_dist;
+
+  // Reset the number contexts independently of the adaptive offset bit.
+  struct AbsoluteContexts
+  {
+    NumContext abs_loc_x;
+    NumContext abs_loc_y;
+    NumContext abs_size_x;
+    NumContext abs_size_y;
+    NumContext image_size_dist;
+    NumContext inherited_shape_count_dist;
+  } absolute;
   BitContext offset_type_dist;
-  NumContext rel_loc_x_current;
-  NumContext rel_loc_x_last;
-  NumContext rel_loc_y_current;
-  NumContext rel_loc_y_last;
-  NumContext rel_size_x;
-  NumContext rel_size_y;
-  int last_bottom;
-  int last_left;
-  int last_right;
-  int last_row_bottom;
-  int last_row_left;
-  int image_columns;
-  int image_rows;
-  int short_list[3];
-  int short_list_pos;
+  struct RelativeContexts
+  {
+    NumContext rel_loc_x_current;
+    NumContext rel_loc_x_last;
+    NumContext rel_loc_y_current;
+    NumContext rel_loc_y_last;
+    NumContext rel_size_x;
+    NumContext rel_size_y;
+  } relative;
+
+  struct Placement
+  {
+    int last_bottom;
+    int last_left;
+    int last_right;
+    int last_row_bottom;
+    int last_row_left;
+    int image_columns;
+    int image_rows;
+    int short_list[3];
+    int short_list_pos;
+  } placement;
   inline void fill_short_list(const int v);
   int update_short_list(const int v);
-  // Code bitmaps
-  BitContext bitdist[1024];
-  BitContext cbitdist[2048];
+
+  struct BitmapContexts
+  {
+    BitContext bitdist[1024];
+    BitContext cbitdist[2048];
+  } bitmap;
 };
 
 inline void
 JB2Dict::JB2Codec::code_eventual_lossless_refinement(void)
 {
   int bit = 0;
-  CodeBit(bit, dist_refinement_flag);
+  CodeBit(bit, record.dist_refinement_flag);
   if (! encoding)
-    refinementp = bit;
+    record.refinementp = bit;
 }
 
 inline void
 JB2Dict::JB2Codec::fill_short_list(const int v)
 {
-  short_list[0] = short_list[1] = short_list[2] = v;
-  short_list_pos = 0;
+  placement.short_list[0] = placement.short_list[1] = placement.short_list[2] = v;
+  placement.short_list_pos = 0;
 }
 
 inline int
