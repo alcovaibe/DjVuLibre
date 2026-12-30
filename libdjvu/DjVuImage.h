@@ -428,6 +428,10 @@ private:
   bool			relayout_sent;
   
   // HELPERS
+  friend class DjVuDocument;
+  void writeXMLPage(ByteStream &out, const GURL &doc_url, int flags,
+                    const GP<DjVuInfo> &info, int rotation,
+                    const GUTF8String &mime) const;
   int stencil(GPixmap *pm, const GRect &rect, int s, double g, GPixel w) const;
   GP<DjVuInfo>		get_info(const GP<DjVuFile> & file) const;
   GP<IW44Image>		get_bg44(const GP<DjVuFile> & file) const;

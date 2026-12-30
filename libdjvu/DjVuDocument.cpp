@@ -1854,6 +1854,47 @@ static const char prolog[]="<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYP
 static const char start_xml[]="</HEAD>\n<BODY>\n";
 static const char end_xml[]="</BODY>\n</DjVuXML>\n";
 
+// The text, annotation and metadata readers can already read their chunks
+// directly, including annotations from INCL files. Read the geometry without
+// populating file->info, which belongs to the image decoder and may be shared.
+static GP<DjVuInfo>
+xml_page_info(const GP<DjVuFile> &file)
+{
+  const long ready=DjVuFile::DATA_PRESENT | DjVuFile::ALL_DATA_PRESENT |
+                   DjVuFile::INCL_FILES_CREATED;
+  const long compression=DjVuFile::CAN_COMPRESS | DjVuFile::NEEDS_COMPRESSION;
+  if (!file || (file->get_flags() & ~compression) != ready)
+    return 0;
+
+  // Keep the normal decoder's recovery policy for nonstandard pages.
+  G_TRY
+  {
+    const GP<IFFByteStream> iff=IFFByteStream::create(file->get_init_data_pool()->get_stream());
+    GUTF8String id;
+    if (!iff->get_chunk(id) || id != "FORM:DJVU" ||
+        !iff->get_chunk(id) || id != "INFO")
+      return 0;
+    GP<DjVuInfo> info=DjVuInfo::create();
+    info->decode(*iff->get_bytestream());
+    if (info->width<=0 || info->height<=0 ||
+        info->version<=DJVUVERSION_TOO_OLD || info->version>=DJVUVERSION_TOO_NEW)
+      return 0;
+    iff->close_chunk();
+    while (iff->get_chunk(id))
+      {
+        if (id=="INFO" || id=="SINF" || id=="CELX")
+          return 0;
+        iff->close_chunk();
+      }
+    return info;
+  }
+  G_CATCH(ex)
+  {
+    return 0;
+  }
+  G_ENDCATCH;
+}
+
 void
 DjVuDocument::writeDjVuXML(const GP<ByteStream> &gstr_out,
                            int flags, int page) const
@@ -1866,12 +1907,20 @@ DjVuDocument::writeDjVuXML(const GP<ByteStream> &gstr_out,
   int pend = (page < 0) ? pages : page+1;
   for(int page_num=pstart; page_num<pend; ++page_num)
   {
-    const GP<DjVuImage> dimg(get_page(page_num,true));
-    if(!dimg)
+    const GP<DjVuFile> file(get_djvu_file(page_num));
+    const GP<DjVuInfo> info(xml_page_info(file));
+    if (info)
     {
-      G_THROW( ERR_MSG("DjVuToText.decode_failed") );
+      const GP<DjVuImage> image(DjVuImage::create(file));
+      image->writeXMLPage(str_out,get_init_url(),flags,info,info->orientation,"image/x.djvu");
     }
-    dimg->writeXML(str_out,get_init_url(),flags);
+    else
+    {
+      const GP<DjVuImage> image(get_page(page_num,true));
+      if (!image)
+        G_THROW( ERR_MSG("DjVuToText.decode_failed") );
+      image->writeXML(str_out,get_init_url(),flags);
+    }
   }
   str_out.writestring(GUTF8String(end_xml));
 }

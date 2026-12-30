@@ -1417,8 +1417,18 @@ DjVuImage::wait_for_complete_decode(void)
 void
 DjVuImage::writeXML(ByteStream &str_out,const GURL &doc_url,const int flags) const
 {
-  const int height=get_height();
-  
+  const GP<DjVuInfo> info(get_info());
+  writeXMLPage(str_out,doc_url,flags,info,get_rotate(),get_mimetype());
+}
+
+// Both decoded images and metadata-only document exports use this writer.
+void
+DjVuImage::writeXMLPage(ByteStream &str_out, const GURL &doc_url, int flags,
+                        const GP<DjVuInfo> &info, int rotation,
+                        const GUTF8String &mime) const
+{
+  const int width=info ? ((rotation&1) ? info->height : info->width) : 0;
+  const int height=info ? ((rotation&1) ? info->width : info->height) : 0;
   static const char *Object="<OBJECT data=\"";
   const GURL url(get_djvu_file()->get_url());
   const GUTF8String pagename(url.fname());
@@ -1434,17 +1444,11 @@ DjVuImage::writeXML(ByteStream &str_out,const GURL &doc_url,const int flags) con
   GUTF8String usemap;
   if(!(flags & NOMAP))
     usemap=" usemap=\""+pagename.toEscaped()+"\"";
-  str_out.writestring("\" type=\""+get_mimetype()+"\" height=\""
-    +GUTF8String(height)+"\" width=\""+GUTF8String(get_width())
+  str_out.writestring("\" type=\""+mime+"\" height=\""
+    +GUTF8String(height)+"\" width=\""+GUTF8String(width)
     +"\""+usemap+" >\n");
-  if(!(flags & NOINFO))
-  {
-    const GP<DjVuInfo> info(get_info());
-    if(info)
-    {
-      info->writeParam(str_out);
-    }
-  }
+  if(info && !(flags & NOINFO))
+    info->writeParam(str_out);
   str_out.writestring(page_param);
   const GP<DjVuAnno> anno(DjVuAnno::create());
   if(!(flags & NOMAP))

@@ -41,6 +41,8 @@ EXTRA_DIST += tests/master2/dash-paths.py
 
 EXTRA_DIST += tests/master2/context-languages.py
 
+EXTRA_DIST += tests/master2/xml-performance.py tests/master2/xml-decode.cpp docs/master2/xml-performance.md
+
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)
