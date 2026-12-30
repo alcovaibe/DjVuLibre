@@ -156,3 +156,16 @@ python3 tests/master2/switch-tiff.py "$BUILD" --baseline "$BASE" --strict-pixels
 
 This format-preserving change leaves the separate scan concatenation
 path unchanged. It does not claim successful multi-strip pixel recovery.
+
+## Resolve Group 4 image dimensions before writing the PDF filter
+
+[tiff2pdf.c, line 5376](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/tiff2pdf.c#L5376)
+had a 49-line CCITT Group 4 branch. Resolve columns and rows once for
+the page or tile before serializing the filter parameters. Tile zero
+is the whole page. The remaining one-based numbers map to zero-based
+edge checks. The converter test compares both page polarities and all
+six tiles of a 39×25 bitonal input, including a 7×9 corner.
+
+The eleven refactorings preserve output bytes against the original
+converter on the TIFF fixtures. The separate pixel issue recorded in
+the preceding section is independent of the switch layout.

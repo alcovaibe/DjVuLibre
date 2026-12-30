@@ -105,6 +105,26 @@ def jpeg_frame():
             print("PASS JPEG strip boundary pixels")
 
 
+def ccitt_dimensions():
+    def check(obj, size, black):
+        assert obj["/Filter"] == "/CCITTFaxDecode"
+        parms = obj["/DecodeParms"]
+        assert parms["/K"] == -1
+        assert (parms["/Columns"], parms["/Rows"]) == size
+        assert bool(parms.get("/BlackIs1", False)) == black
+
+    Image.new("1", (39, 25), 1).save("mono.tif")
+    for options in ([], ["-i"]):
+        obj, = convert("mono.tif", *options)
+        check(obj, (39, 25), not options)
+    subprocess.run(["./current", "--mono-tiles", "bits.tif"], check=True)
+    objects = convert("bits.tif")
+    assert len(objects) == 6
+    for i, obj in enumerate(objects):
+        check(obj, (7 if i % 3 == 2 else 16, 9 if i >= 3 else 16), True)
+    print("PASS CCITT Group 4 whole page, inverted polarity and all six tile rectangles")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path, help="directory containing config.h")
@@ -122,3 +142,4 @@ if __name__ == "__main__":
         jpeg_strips()
         jpeg_tiles()
         jpeg_frame()
+        ccitt_dimensions()

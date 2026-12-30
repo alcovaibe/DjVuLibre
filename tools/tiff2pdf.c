@@ -5256,6 +5256,42 @@ tsize_t t2p_write_pdf_xobject_decode(T2P* t2p, TIFF* output){
 	return(written);
 }
 
+#ifdef CCITT_SUPPORT
+/* Tile zero describes the whole page. PDF tile numbers start at one. */
+static tsize_t
+t2p_write_g4_filter(ttile_t tile, T2P *t2p, TIFF *output)
+{
+	uint32 columns = t2p->tiff_width, rows = t2p->tiff_length;
+	char buffer[32];
+	int buflen;
+	tsize_t written = 0;
+
+	if (tile != 0) {
+		const T2P_TILES *tiles = &t2p->tiff_tiles[t2p->pdf_page];
+		columns = t2p_tile_is_right_edge(*tiles, tile - 1)
+			? tiles->tiles_edgetilewidth : tiles->tiles_tilewidth;
+		rows = t2p_tile_is_bottom_edge(*tiles, tile - 1)
+			? tiles->tiles_edgetilelength : tiles->tiles_tilelength;
+	}
+
+	written += t2pWriteFile(output, (tdata_t) "/CCITTFaxDecode ", 16);
+	written += t2pWriteFile(output, (tdata_t) "/DecodeParms ", 13);
+	written += t2pWriteFile(output, (tdata_t) "<< /K -1 ", 9);
+	written += t2pWriteFile(output, (tdata_t) "/Columns ", 9);
+	buflen = snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)columns);
+	check_snprintf_ret(t2p, buflen, buffer);
+	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
+	written += t2pWriteFile(output, (tdata_t) " /Rows ", 7);
+	buflen = snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)rows);
+	check_snprintf_ret(t2p, buflen, buffer);
+	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
+	if (t2p->pdf_switchdecode == 0)
+		written += t2pWriteFile(output, (tdata_t) " /BlackIs1 true ", 16);
+	written += t2pWriteFile(output, (tdata_t) ">>\n", 3);
+	return written;
+}
+#endif
+
 /*
 	This function writes a PDF Image XObject stream filter name and parameters to 
 	output.
@@ -5265,8 +5301,10 @@ static
 tsize_t t2p_write_pdf_xobject_stream_filter(ttile_t tile, T2P* t2p, TIFF* output){
 
 	tsize_t written=0;
+#ifdef ZIP_SUPPORT
 	char buffer[32];
 	int buflen=0;
+#endif
 
 	if(t2p->pdf_compression==T2P_COMPRESS_NONE){
 		return(written);
@@ -5275,52 +5313,7 @@ tsize_t t2p_write_pdf_xobject_stream_filter(ttile_t tile, T2P* t2p, TIFF* output
 	switch(t2p->pdf_compression){
 #ifdef CCITT_SUPPORT
 		case T2P_COMPRESS_G4:
-			written += t2pWriteFile(output, (tdata_t) "/CCITTFaxDecode ", 16);
-			written += t2pWriteFile(output, (tdata_t) "/DecodeParms ", 13);
-			written += t2pWriteFile(output, (tdata_t) "<< /K -1 ", 9);
-			if(tile==0){
-				written += t2pWriteFile(output, (tdata_t) "/Columns ", 9);
-				buflen=snprintf(buffer, sizeof(buffer), "%lu",
-					       (unsigned long)t2p->tiff_width);
-				check_snprintf_ret(t2p, buflen, buffer);
-				written += t2pWriteFile(output, (tdata_t) buffer, buflen);
-				written += t2pWriteFile(output, (tdata_t) " /Rows ", 7);
-				buflen=snprintf(buffer, sizeof(buffer), "%lu",
-					       (unsigned long)t2p->tiff_length);
-				check_snprintf_ret(t2p, buflen, buffer);
-				written += t2pWriteFile(output, (tdata_t) buffer, buflen);
-			} else {
-				if(t2p_tile_is_right_edge(t2p->tiff_tiles[t2p->pdf_page], tile-1)==0){
-					written += t2pWriteFile(output, (tdata_t) "/Columns ", 9);
-					buflen=snprintf(buffer, sizeof(buffer), "%lu",
-						(unsigned long)t2p->tiff_tiles[t2p->pdf_page].tiles_tilewidth);
-					check_snprintf_ret(t2p, buflen, buffer);
-					written += t2pWriteFile(output, (tdata_t) buffer, buflen);
-				} else {
-					written += t2pWriteFile(output, (tdata_t) "/Columns ", 9);
-					buflen=snprintf(buffer, sizeof(buffer), "%lu",
-						(unsigned long)t2p->tiff_tiles[t2p->pdf_page].tiles_edgetilewidth);
-					check_snprintf_ret(t2p, buflen, buffer);
-					written += t2pWriteFile(output, (tdata_t) buffer, buflen);
-				}
-				if(t2p_tile_is_bottom_edge(t2p->tiff_tiles[t2p->pdf_page], tile-1)==0){
-					written += t2pWriteFile(output, (tdata_t) " /Rows ", 7);
-					buflen=snprintf(buffer, sizeof(buffer), "%lu",
-						(unsigned long)t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength);
-					check_snprintf_ret(t2p, buflen, buffer);
-					written += t2pWriteFile(output, (tdata_t) buffer, buflen);
-				} else {
-					written += t2pWriteFile(output, (tdata_t) " /Rows ", 7);
-					buflen=snprintf(buffer, sizeof(buffer), "%lu",
-						(unsigned long)t2p->tiff_tiles[t2p->pdf_page].tiles_edgetilelength);
-					check_snprintf_ret(t2p, buflen, buffer);
-					written += t2pWriteFile(output, (tdata_t) buffer, buflen);
-				}
-			}
-			if(t2p->pdf_switchdecode == 0){
-				written += t2pWriteFile(output, (tdata_t) " /BlackIs1 true ", 16);
-			}
-			written += t2pWriteFile(output, (tdata_t) ">>\n", 3);
+			written += t2p_write_g4_filter(tile, t2p, output);
 			break;
 #endif
 #ifdef JPEG_SUPPORT

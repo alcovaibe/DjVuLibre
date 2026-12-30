@@ -23,7 +23,7 @@ static int associate_alpha(const char *file)
 }
 
 /* Six tiles include a partial column, row and corner. */
-static int rgb_tiles(const char *file)
+static int tiles(const char *file, int mono)
 {
     unsigned char pixels[16 * 16 * 3];
     int i, ok = 1;
@@ -34,9 +34,9 @@ static int rgb_tiles(const char *file)
     TIFFSetField(image, TIFFTAG_IMAGELENGTH, 25);
     TIFFSetField(image, TIFFTAG_TILEWIDTH, 16);
     TIFFSetField(image, TIFFTAG_TILELENGTH, 16);
-    TIFFSetField(image, TIFFTAG_BITSPERSAMPLE, 8);
-    TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, 3);
-    TIFFSetField(image, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+    TIFFSetField(image, TIFFTAG_BITSPERSAMPLE, mono ? 1 : 8);
+    TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, mono ? 1 : 3);
+    TIFFSetField(image, TIFFTAG_PHOTOMETRIC, mono ? PHOTOMETRIC_MINISBLACK : PHOTOMETRIC_RGB);
     TIFFSetField(image, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
     for (i = 0; i < 6; ++i) {
         int j;
@@ -85,7 +85,9 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "--associate") == 0)
         return associate_alpha(argv[2]);
     if (strcmp(argv[1], "--rgb-tiles") == 0)
-        return rgb_tiles(argv[2]);
+        return tiles(argv[2], 0);
+    if (strcmp(argv[1], "--mono-tiles") == 0)
+        return tiles(argv[2], 1);
     if (strcmp(argv[1], "--jpeg-strips") == 0)
         return jpeg_strips(argv[2]);
     input = TIFFOpen(argv[1], "r");
