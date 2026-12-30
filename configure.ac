@@ -191,17 +191,45 @@ AC_CHECK_FUNCS(gethostname strftime getpwuid)
 AC_CHECK_FUNCS(sigaction mkstemp sched_yield)
 
 # iconv function might be defined as libiconv in iconv.h
-AC_MSG_CHECKING([for iconv])
+# We require more than a linkable symbol: a working iconv must actually
+# transcode.  Some libcs (minimal glibc, musl stubs) expose iconv() but
+# fail iconv_open() for real codec pairs.  We first check that iconv()
+# links, then run a small latin1->UTF-8 round-trip.  When cross-compiling
+# we cannot run the probe, so we fall back to the link-only result.
+AC_MSG_CHECKING([for working iconv])
 ac_has_iconv=no
+ac_iconv_links=no
 AC_LANG_PUSH(C)
-AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include "iconv.h"]], 
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include "iconv.h"]],
   [[iconv((iconv_t)0, (char**)0, (size_t*)0, (char**)0, (size_t*)0);]])],
-  [ac_has_iconv=yes],[])
+  [ac_iconv_links=yes],[])
+if test x$ac_iconv_links = xyes ; then
+  AC_RUN_IFELSE([AC_LANG_PROGRAM([[
+#include <iconv.h>
+#include <string.h>
+]], [[
+  iconv_t cv = iconv_open("UTF-8", "ISO-8859-1");
+  if (cv == (iconv_t)(-1)) return 1;
+  char inbuf[2]; char outbuf[8];
+  inbuf[0] = (char)0xE9; inbuf[1] = 0;      /* e-acute in latin1 */
+  char *in = inbuf;  char *out = outbuf;
+  size_t inl = 1, outl = sizeof(outbuf);
+  size_t r = iconv(cv, &in, &inl, &out, &outl);
+  iconv_close(cv);
+  if (r == (size_t)(-1)) return 2;
+  /* e-acute is U+00E9 -> 0xC3 0xA9 in UTF-8 */
+  if (!(outbuf[0]==(char)0xC3 && outbuf[1]==(char)0xA9)) return 3;
+  return 0;
+]])],
+    [ac_has_iconv=yes],
+    [ac_has_iconv=no],
+    [ac_has_iconv=yes])dnl cross-compiling: trust the link test
+fi
 AC_MSG_RESULT($ac_has_iconv)
 AC_LANG_POP(C)
 if test x$ac_has_iconv = xyes ; then
     AC_DEFINE(HAVE_ICONV,1,
-        [Define to 1 if you have the iconv function.])
+        [Define to 1 if you have a working iconv function.])
 fi
 
 
