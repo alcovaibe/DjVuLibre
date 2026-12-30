@@ -68,6 +68,7 @@
 // with their re-implementation of ByteStreams.
 
 #include <assert.h>
+#include <memory>
 #include "IFFByteStream.h"
 
 
@@ -499,7 +500,8 @@ IFFByteStream::tell() const
 bool
 IFFByteStream::compare(IFFByteStream &iff)
 {
-  bool retval=(&iff == this);
+  // Wrapper::operator& returns the underlying stream, not this wrapper.
+  bool retval=(std::addressof(iff) == this);
   if(!retval)
   {
     GUTF8String chkid1, chkid2;

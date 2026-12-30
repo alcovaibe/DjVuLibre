@@ -87,6 +87,28 @@ static void iff_chunks()
   puts("PASS IFF composite boundaries, magic, deferred seek and padding");
 }
 
+static void compare_chunks()
+{
+  // Exercise a payload spanning the comparison buffer and a short final read.
+  char bytes[8+4099] = {'T','E','S','T', 0,0,16,3};
+  const auto stream = [&]() {
+    return IFFByteStream::create(ByteStream::create(bytes, sizeof(bytes)));
+  };
+  GP<IFFByteStream> original = stream();
+  check(original->compare(*original) && !original->tell(), "IFF self comparison");
+  check(original->compare(*stream()), "IFF complete payload");
+  original = stream();
+  bytes[sizeof(bytes)-1] = 'x';
+  check(!original->compare(*stream()), "IFF differing tail");
+  original = stream();
+  bytes[0] = 'B';
+  check(!original->compare(*stream()), "IFF differing ID");
+  original = stream();
+  bytes[7] = 2;
+  check(!original->compare(*stream()), "IFF differing size");
+  puts("PASS IFF identity, header and payload comparisons");
+}
+
 static void native_exceptions()
 {
   bool caught = false;
@@ -220,6 +242,7 @@ int main(int argc, char **argv)
         {
           unicode();
           iff_chunks();
+          compare_chunks();
           native_exceptions();
           descriptors();
           for (int format = 0; format < 4; ++format)
