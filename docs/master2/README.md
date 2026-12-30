@@ -155,6 +155,11 @@ grayscale output with and without these limits. Large legitimate pages may
 exceed them. CPU time does not limit wall time. This wrapper provides no
 sandbox. Its limits apply independently of the [library checks](p0.md).
 
+## Local sanitizer builds
+
+Use the [ASan, UBSan and LSan driver](sanitizers.md) in a separate Linux build.
+It executes the existing native regression checks without changing the shipped library.
+
 ## Local static analysis
 
 The [fourth Lizard pass](complexity.md#fourth-pass-at-6dcaf9e) brought

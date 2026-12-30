@@ -233,3 +233,5 @@ endif
 	else \
 	  echo "Skipping build-tree execution for $(host) on $(build)"; \
 	fi
+
+EXTRA_DIST += docs/master2/sanitizers.md tests/master2/sanitizers.py
