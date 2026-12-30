@@ -652,13 +652,13 @@ ZPCodec::ZPCodec(GP<ByteStream> xgbs, const bool xencoding, const bool djvucompa
     {
       for (int j=0; j<256; j++)
         {
-          unsigned short a = 0x10000-p[j];
+          unsigned short a = 0x10000-adaptation.p[j];
           while (a>=0x8000)  a=(unsigned short)(a<<1);
-          if (m[j]>0 && a+p[j]>=0x8000 && a>=m[j])
+          if (adaptation.m[j]>0 && a+adaptation.p[j]>=0x8000 && a>=adaptation.m[j])
             {
               BitContext x = default_ztable[j].dn;
               BitContext y = default_ztable[x].dn;
-              dn[j] = y;
+              adaptation.dn[j] = y;
             }
         }
     }
@@ -785,7 +785,7 @@ ZPCodec::decode_sub(BitContext &ctx, unsigned int z)
       a = a + z;
       code = code + z;
       /* LPS adaptation */
-      ctx = dn[ctx];
+      ctx = adaptation.dn[ctx];
       /* LPS renormalization */
       int shift = ffz(a);
       scount -= shift;
@@ -804,8 +804,8 @@ ZPCodec::decode_sub(BitContext &ctx, unsigned int z)
   else
     {
       /* MPS adaptation */
-      if (a >= m[ctx])
-        ctx = up[ctx];
+      if (a >= adaptation.m[ctx])
+        ctx = adaptation.up[ctx];
       /* MPS renormalization */
       scount -= 1;
       a = (unsigned short)(z<<1);
@@ -1051,8 +1051,8 @@ ZPCodec::encode_mps(BitContext &ctx, unsigned int z)
     z = 0x4000 + (z>>1);
 #endif
   /* Adaptation */
-  if (a >= m[ctx])
-    ctx = up[ctx];
+  if (a >= adaptation.m[ctx])
+    ctx = adaptation.up[ctx];
   /* Code MPS */
   a = z;
   /* Export bits */
@@ -1079,7 +1079,7 @@ ZPCodec::encode_lps(BitContext &ctx, unsigned int z)
     z = 0x4000 + (z>>1);
 #endif
   /* Adaptation */
-  ctx = dn[ctx];
+  ctx = adaptation.dn[ctx];
   /* Code LPS */
   z = 0x10000 - z;
   subend += z;
@@ -1191,10 +1191,10 @@ ZPCodec::newtable(ZPCodec::Table *table)
 {
   for (int i=0; i<256; i++)
     {
-      p[i]  = table[i].p;
-      m[i]  = table[i].m;
-      up[i] = table[i].up;
-      dn[i] = table[i].dn;
+      adaptation.p[i]  = table[i].p;
+      adaptation.m[i]  = table[i].m;
+      adaptation.up[i] = table[i].up;
+      adaptation.dn[i] = table[i].dn;
     }
 }
 
@@ -1227,20 +1227,20 @@ ZPCodec::state(float prob1)
   // Locate steady chain (ordered, decreasing)
   int sz = 0;
   int lo = (mps ? 1 : 2);
-  while (p[lo+sz+sz+2] < p[lo+sz+sz]) sz+=1;
+  while (adaptation.p[lo+sz+sz+2] < adaptation.p[lo+sz+sz]) sz+=1;
   // Bisection
   while (sz > 1)
     {
       int nsz = sz >> 1;
-      float nplps = p_to_plps( p[lo+nsz+nsz] );
+      float nplps = p_to_plps( adaptation.p[lo+nsz+nsz] );
       if (nplps < plps)
         { sz=nsz; }
       else
         { lo=lo+nsz+nsz; sz=sz-nsz; }
     }
   // Choose closest one
-  float f1 = p_to_plps(p[lo])-plps;
-  float f2 = plps-p_to_plps(p[lo+2]);
+  float f1 = p_to_plps(adaptation.p[lo])-plps;
+  float f2 = plps-p_to_plps(adaptation.p[lo+2]);
   return (f1<f2) ? lo : lo+2;
 }
 

@@ -314,11 +314,15 @@ protected:
   unsigned int  subend;
   unsigned int  buffer;
   unsigned int  nrun;
-  // table
-  unsigned int  p[256];
-  unsigned int  m[256];
-  BitContext    up[256];
-  BitContext    dn[256];
+  // The four columns describe the same 256 adaptive probability states.
+  // Keep the arrays contiguous for the inline coder and existing binaries.
+  struct AdaptationTable
+  {
+    unsigned int  p[256];
+    unsigned int  m[256];
+    BitContext    up[256];
+    BitContext    dn[256];
+  } adaptation;
   // machine independent ffz
   char          ffzt[256];
   // encoder private
@@ -358,7 +362,7 @@ private:
 inline void 
 ZPCodec::encoder(int bit, BitContext &ctx) 
 {
-  unsigned int z = a + p[ctx];
+  unsigned int z = a + adaptation.p[ctx];
   if (bit != (ctx & 1))
   {
     encode_lps(ctx, z);
@@ -380,7 +384,7 @@ ZPCodec::IWdecoder(void)
 inline int
 ZPCodec::decoder(BitContext &ctx) 
 {
-  unsigned int z = a + p[ctx];
+  unsigned int z = a + adaptation.p[ctx];
   if (z <= fence) 
     { a = z; return (ctx&1); } 
   return decode_sub(ctx, z);
@@ -389,7 +393,7 @@ ZPCodec::decoder(BitContext &ctx)
 inline void 
 ZPCodec::encoder_nolearn(int bit, BitContext &ctx) 
 {
-  unsigned int z = a + p[ctx];
+  unsigned int z = a + adaptation.p[ctx];
   if (bit != (ctx & 1))
     encode_lps_nolearn(z);
   else if (z >= 0x8000)
@@ -401,7 +405,7 @@ ZPCodec::encoder_nolearn(int bit, BitContext &ctx)
 inline int
 ZPCodec::decoder_nolearn(BitContext &ctx) 
 {
-  unsigned int z = a + p[ctx];
+  unsigned int z = a + adaptation.p[ctx];
   if (z <= fence) 
     { a = z; return (ctx&1); } 
   return decode_sub_nolearn( (ctx&1), z);

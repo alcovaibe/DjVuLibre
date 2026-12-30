@@ -35,3 +35,11 @@ The existing reader and trigger locks retain their scopes.
 
 The test overwrites one byte, appends sequentially, counts a range
 callback, reads a bounded view after EOF and exercises both stop modes.
+
+## ZPCodec · 17 to 14
+
+The four arrays `p`, `m`, `up` and `dn` are columns of the same
+256-state adaptation table. They keep their types and order under
+`adaptation`. The optional bit counter adds one direct field. Inline
+and out-of-line coding paths use the same table. The test round-trips
+8,192 adaptive bits in each compatibility mode.

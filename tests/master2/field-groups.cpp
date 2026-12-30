@@ -3,6 +3,8 @@
 #include "config.h"
 #include "DjVuToPS.h"
 #include "DataPool.h"
+#include "ByteStream.h"
+#include "ZPCodec.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -82,12 +84,37 @@ static void pool_ranges()
   puts("PASS data pool ranges, trigger and stop modes");
 }
 
+static void zp_roundtrip()
+{
+  for (int compat = 0; compat <= 1; ++compat)
+    {
+      GP<ByteStream> stream = ByteStream::create();
+      for (int pass = 0; pass <= 1; ++pass)
+        {
+          stream->seek(0);
+          GP<ZPCodec> coder = ZPCodec::create(stream, pass == 0, compat != 0);
+          BitContext context[5] = {0};
+          for (int i = 0; i < 8192; ++i)
+            {
+              int bit = ((i * 13 + i / 7) >> (i % 5)) & 1;
+              BitContext &ctx = context[i % 5];
+              if (pass == 0)
+                coder->encoder(bit, ctx);
+              else
+                check(coder->decoder(ctx) == bit, "ZP adaptive bit");
+            }
+        }
+    }
+  puts("PASS ZP context adaptation in both compatibility modes");
+}
+
 int main()
 {
   G_TRY
     {
       booklet();
       pool_ranges();
+      zp_roundtrip();
     }
   G_CATCH(ex)
     {
