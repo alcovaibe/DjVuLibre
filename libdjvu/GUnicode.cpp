@@ -270,7 +270,30 @@ iconv_adaptor(size_t(*iconv_func)(iconv_t, _T, size_t *, char**, size_t*),
 {
   return iconv_func (cd, (_T)inbuf, inbytesleft, outbuf, outbytesleft);
 }
+
+static const unsigned char *
+encoded_end(const unsigned char *data, unsigned int size)
+{
+  const unsigned char *end = data + size;
+  while (data < end && *data)
+    ++data;
+  return data;
+}
 #endif
+
+// Keep built-in aliases independent of the host iconv implementation.
+static GStringRep::EncodeType
+named_encoding(const GStringRep &name)
+{
+  if (!name.cmp("UTF8") || !name.cmp("UTF-8"))
+    return GStringRep::XUTF8;
+  if (!name.cmp("UTF16") || !name.cmp("UTF-16") ||
+      !name.cmp("UCS2") || !name.cmp("UCS-2"))
+    return GStringRep::XUTF16;
+  if (!name.cmp("UCS4") || !name.cmp("UCS-4"))
+    return GStringRep::XUCS4;
+  return GStringRep::XOTHER;
+}
 
 GP<GStringRep>
 GStringRep::Unicode::create(
@@ -284,75 +307,58 @@ GStringRep::Unicode::create(
   {
     e=(encoding=e->upcase());
   }
-  if(!e || !e->size)
-  {
-    retval=create(xbuf,bufsize,XOTHER);
-  }else if(!e->cmp("UTF8") || !e->cmp("UTF-8"))
-  {
-    retval=create(xbuf,bufsize,XUTF8);
-  }else if(!e->cmp("UTF16")|| !e->cmp("UTF-16")
-        || !e->cmp("UCS2") || !e->cmp("UCS-2"))
-  {
-    retval=create(xbuf,bufsize,XUTF16);
-  }else if(!e->cmp("UCS4") || !e->cmp("UCS-4"))
-  {
-    retval=create(xbuf,bufsize,XUCS4);
-  }else
-  {
+  if (!e || !e->size)
+    return create(xbuf, bufsize, XOTHER);
+  const EncodeType type = named_encoding(*e);
+  if (type != XOTHER)
+    return create(xbuf, bufsize, type);
 #if HAS_ICONV
-    EncodeType t=XOTHER;
-    void const * const buf=checkmarks(xbuf,bufsize,t); 
-    if(t != XOTHER)
+  EncodeType t=XOTHER;
+  void const * const buf=checkmarks(xbuf,bufsize,t);
+  if(t != XOTHER)
+  {
+    retval=create(xbuf,bufsize,t);
+  }else if(buf && bufsize)
+  {
+    const unsigned char *ptr = static_cast<const unsigned char *>(buf);
+    const unsigned char *eptr = encoded_end(ptr, bufsize);
+    if (ptr != eptr)
     {
-      retval=create(xbuf,bufsize,t);
-    }else if(buf && bufsize)
-    {
-      unsigned char const *eptr=(unsigned char *)buf;
-      unsigned int j=0;
-      for(j=0;(j<bufsize)&&*eptr;j++,eptr++)
-        EMPTY_LOOP;
-      if (j)
+      iconv_t cv=iconv_open("UTF-8",(const char *)e);
+      if(cv == (iconv_t)(-1))
       {
-        unsigned char const *ptr=(unsigned char *)buf;
-        if(e)
+        const int i=e->search('-');
+        if(i>=0)
         {
-          iconv_t cv=iconv_open("UTF-8",(const char *)e);
-          if(cv == (iconv_t)(-1))
-          { 
-            const int i=e->search('-');
-            if(i>=0)
-            {
-              cv=iconv_open("UTF-8",e->data+i+1);
-            }
-          }
-          if(cv == (iconv_t)(-1))
-          { 
-            retval=create(0,0,XOTHER);
-          }else
-          {
-            size_t ptrleft=(eptr-ptr); 
-            char *utf8buf;
-            size_t pleft=6*ptrleft+1;
-            GPBuffer<char> gutf8buf(utf8buf,pleft);
-            char *p=utf8buf;
-            char *nptr = (char*)ptr;
-            while(iconv_adaptor(iconv, cv, &nptr, &ptrleft, &p, &pleft)) 
-              ptr = (unsigned char*)nptr;
-            iconv_close(cv);
-            retval=create(utf8buf,(size_t)ptr-(size_t)buf,t);
-            retval->set_remainder(ptr,(size_t)eptr-(size_t)ptr,e);
-          }
+          cv=iconv_open("UTF-8",e->data+i+1);
         }
-      }else
+      }
+      if(cv == (iconv_t)(-1))
       {
         retval=create(0,0,XOTHER);
-        retval->set_remainder(0,0,e);
+      }else
+      {
+        size_t ptrleft=(eptr-ptr);
+        char *utf8buf;
+        size_t pleft=6*ptrleft+1;
+        GPBuffer<char> gutf8buf(utf8buf,pleft);
+        char *p=utf8buf;
+        char *nptr = (char*)ptr;
+        while(iconv_adaptor(iconv, cv, &nptr, &ptrleft, &p, &pleft))
+          ptr = (unsigned char*)nptr;
+        iconv_close(cv);
+        retval=create(utf8buf,(size_t)ptr-(size_t)buf,t);
+        retval->set_remainder(ptr,(size_t)eptr-(size_t)ptr,e);
       }
+    }else
+    {
+      retval=create(0,0,XOTHER);
+      retval->set_remainder(0,0,e);
     }
-#else
-    retval=create(xbuf,bufsize,XOTHER);
-#endif
   }
+#else
+  retval=create(xbuf,bufsize,XOTHER);
+#endif
   return retval;
 }
 

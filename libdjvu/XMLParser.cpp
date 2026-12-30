@@ -316,6 +316,31 @@ area_coordinates(const XMLAttributes &args, GList<int> &coords,
 }
 
 static GP<GMapArea>
+area_polygon(const GList<int> &coords)
+{
+  GP<GMapPoly> polygon = GMapPoly::create();
+  for (GPosition pos=coords; pos; ++pos)
+    {
+      const int x = coords[pos];
+      if (!++pos)
+        break;
+      polygon->add_vertex(x, coords[pos]);
+    }
+  polygon->close_poly();
+  return GP<GMapArea>(polygon);
+}
+
+static GRect
+area_bounds(const int (&xx)[4])
+{
+  const int xmin=xx[0]>xx[2] ? xx[2] : xx[0];
+  const int xmax=xx[0]>xx[2] ? xx[0] : xx[2];
+  const int ymin=xx[1]>xx[3] ? xx[3] : xx[1];
+  const int ymax=xx[1]>xx[3] ? xx[1] : xx[3];
+  return GRect(xmin,ymin,xmax-xmin,ymax-ymin);
+}
+
+static GP<GMapArea>
 area_shape(const XMLAttributes &args, const GList<int> &coords, int w, int h)
 {
   GPosition pos=args.contains("shape");
@@ -325,19 +350,7 @@ area_shape(const XMLAttributes &args, const GList<int> &coords, int w, int h)
   if (shape == "default")
     return GP<GMapArea>(GMapRect::create(GRect(0,0,w,h)));
   if (shape == "poly")
-  {
-    GP<GMapPoly> p=GMapPoly::create();
-    for(GPosition poly_pos=coords;poly_pos;++poly_pos)
-    {
-      int x=coords[poly_pos];
-      if(! ++poly_pos)
-        break;
-      int y=coords[poly_pos];
-      p->add_vertex(x,y);
-    }
-    p->close_poly();
-    return GP<GMapArea>(p);
-  }
+    return area_polygon(coords);
   int xx[4], i=0;
   for (GPosition p=coords; p && i<4; ++p)
     xx[i++]=coords[p];
@@ -357,11 +370,7 @@ area_shape(const XMLAttributes &args, const GList<int> &coords, int w, int h)
       G_THROW(ERR_MSG("XMLAnno.bad_oval"));
     G_THROW(ERR_MSG("XMLAnno.bad_rect"));
   }
-  const int xmin=xx[0]>xx[2] ? xx[2] : xx[0];
-  const int xmax=xx[0]>xx[2] ? xx[0] : xx[2];
-  const int ymin=xx[1]>xx[3] ? xx[3] : xx[1];
-  const int ymax=xx[1]>xx[3] ? xx[1] : xx[3];
-  GRect rect(xmin,ymin,xmax-xmin,ymax-ymin);
+  const GRect rect = area_bounds(xx);
   if (oval)
     return GP<GMapArea>(GMapOval::create(rect));
   return GP<GMapArea>(GMapRect::create(rect));
@@ -631,202 +640,141 @@ static inline TYPE max(TYPE a,TYPE b) { return (a>b)?a:b; }
 template<class TYPE>
 static inline TYPE min(TYPE a,TYPE b) { return (a<b)?a:b; }
 
-// used to build the zone tree
-// true is returned if the GRect is known for this object,
-// and false, if the rectangle's size is just the parent size.
-static bool
-make_child_layer(
-  DjVuTXT::Zone &parent,
-  const lt_XMLTags &tag, ByteStream &bs,
-  const int height, const double ws, const double hs)
+// A page uses the existing root. All smaller units own a zone and
+// contribute their separator to its byte length.
+static DjVuTXT::Zone &
+text_zone(DjVuTXT::Zone &parent, const GUTF8String &name, char &separator)
 {
-  bool retval=true;
-  // the plugin thinks there are only Pages, Lines and Words
-  // so we don't make Paragraphs, Regions and Columns zones
-  // if we did the plugin is not able to search the text but 
-  // DjVuToText writes out all the text anyway
-  DjVuTXT::Zone *self_ptr;
-  char sepchar;
-  const GUTF8String name(tag.get_name());
-  if(name == charactertag)
-  {
-    self_ptr=parent.append_child();
-    self_ptr->ztype = DjVuTXT::CHARACTER;
-    sepchar=0;  
-  }else if(name == wordtag)
-  {
-    self_ptr=parent.append_child();
-    self_ptr->ztype = DjVuTXT::WORD;
-    sepchar=' ';
-  }else if(name == linetag)
-  {
-    self_ptr=parent.append_child();
-    self_ptr->ztype = DjVuTXT::LINE;
-    sepchar=DjVuTXT::end_of_line;
-  }else if(name == paragraphtag)
-  {
-    self_ptr=parent.append_child();
-    self_ptr->ztype = DjVuTXT::PARAGRAPH;
-    sepchar=DjVuTXT::end_of_paragraph;
-  }else if(name == regiontag)
-  {
-    self_ptr=parent.append_child();
-    self_ptr->ztype = DjVuTXT::REGION;
-    sepchar=DjVuTXT::end_of_region;
-  }else if(name == pagecolumntag)
-  {
-    self_ptr=parent.append_child();
-    self_ptr->ztype = DjVuTXT::COLUMN;
-    sepchar=DjVuTXT::end_of_column;
-  }else
-  {
-    self_ptr = &parent;
-    self_ptr->ztype = DjVuTXT::PAGE;
-    sepchar=0;
-  }
-  DjVuTXT::Zone &self = *self_ptr;
+  static const struct {
+    const char *tag;
+    DjVuTXT::ZoneType type;
+    char separator;
+  } kinds[] = {
+    {charactertag, DjVuTXT::CHARACTER, 0},
+    {wordtag, DjVuTXT::WORD, ' '},
+    {linetag, DjVuTXT::LINE, DjVuTXT::end_of_line},
+    {paragraphtag, DjVuTXT::PARAGRAPH, DjVuTXT::end_of_paragraph},
+    {regiontag, DjVuTXT::REGION, DjVuTXT::end_of_region},
+    {pagecolumntag, DjVuTXT::COLUMN, DjVuTXT::end_of_column}
+  };
+  for (const auto &kind : kinds)
+    if (name == kind.tag)
+      {
+        DjVuTXT::Zone &child = *parent.append_child();
+        child.ztype = kind.type;
+        separator = kind.separator;
+        return child;
+      }
+  parent.ztype = DjVuTXT::PAGE;
+  separator = 0;
+  return parent;
+}
+
+static void
+order_zone_edges(GRect &rect)
+{
+  if (rect.xmin > rect.xmax)
+    {
+      const int x = rect.xmin;
+      rect.xmin = rect.xmax;
+      rect.xmax = x;
+    }
+  if (rect.ymin > rect.ymax)
+    {
+      const int y = rect.ymin;
+      rect.ymin = rect.ymax;
+      rect.ymax = y;
+    }
+}
+
+// Hidden-text coordinates truncate after scaling, unlike AREA coordinates.
+static bool
+zone_coordinates(const XMLAttributes &args, GRect &rect,
+                 int height, double ws, double hs)
+{
+  GPosition pos = args.contains("coords");
+  if (!pos)
+    return false;
+  GList<int> coords;
+  intList(args[pos], coords);
+  if (coords.size() < 4)
+    return false;
+  pos = coords;
+  rect.xmin = (int)(ws * coords[pos]);
+  rect.ymin = height - 1 - (int)(hs * coords[++pos]);
+  rect.xmax = (int)(ws * coords[++pos]);
+  rect.ymax = height - 1 - (int)(hs * coords[++pos]);
+  order_zone_edges(rect);
+  return true;
+}
+
+static void
+expand_zone(GRect &bounds, const GRect &rect)
+{
+  bounds.xmin = min(bounds.xmin, rect.xmin);
+  bounds.ymin = min(bounds.ymin, rect.ymin);
+  bounds.xmax = max(bounds.xmax, rect.xmax);
+  bounds.ymax = max(bounds.ymax, rect.ymax);
+}
+
+// Return false when a character has no coordinates and its parent must
+// fall back to the full inherited rectangle.
+static bool
+make_child_layer(DjVuTXT::Zone &parent, const lt_XMLTags &tag, ByteStream &bs,
+                 int height, double ws, double hs)
+{
+  char separator;
+  DjVuTXT::Zone &self = text_zone(parent, tag.get_name(), separator);
   self.text_start = bs.tell();
-  int &xmin=self.rect.xmin, &ymin=self.rect.ymin, 
-    &xmax=self.rect.xmax, &ymax=self.rect.ymax;
-  GRect default_rect;
-  default_rect.xmin=max(parent.rect.xmax,parent.rect.xmin);
-  default_rect.xmax=min(parent.rect.xmax,parent.rect.xmin);
-  default_rect.ymin=max(parent.rect.ymax,parent.rect.ymin);
-  default_rect.ymax=min(parent.rect.ymax,parent.rect.ymin);
-  // Now if there are coordinates, use those.
-  GPosition pos(tag.get_args().contains("coords"));
-  if(pos)
-  {
-    GList<int> rectArgs;
-    intList(tag.get_args()[pos], rectArgs);
-    if((pos=rectArgs))
+
+  // Inverted bounds let the first positioned child establish each edge.
+  GRect initial;
+  initial.xmin = max(parent.rect.xmax, parent.rect.xmin);
+  initial.xmax = min(parent.rect.xmax, parent.rect.xmin);
+  initial.ymin = max(parent.rect.ymax, parent.rect.ymin);
+  initial.ymax = min(parent.rect.ymax, parent.rect.ymin);
+  const bool positioned = zone_coordinates(tag.get_args(), self.rect, height, ws, hs);
+  if (!positioned)
+    self.rect = initial;
+
+  const GList<lt_XMLContents> &content = tag.get_content();
+  GPosition pos = content;
+  bool known = true;
+  if (self.ztype == DjVuTXT::CHARACTER || !pos)
     {
-      xmin=(int)(ws*(double)rectArgs[pos]);
-      if(++pos)
-      {
-        ymin=(height-1)-(int)(hs*(double)rectArgs[pos]);
-        if(++pos)
-        {
-          xmax=(int)(ws*(double)rectArgs[pos]);
-          if(++pos)
-          {
-            ymax=(height-1)-(int)(hs*(double)rectArgs[pos]);
-            if(xmin>xmax) // Make sure xmin is really minimum
-            {
-              const int t=xmin;
-              xmin=xmax;
-              xmax=t;
-            }
-            if(ymin>ymax) // Make sure ymin is really minimum
-            {
-              const int t=ymin;
-              ymin=ymax;
-              ymax=t;
-            }
-          }
-        }
-      }
-    }
-  }
-  if(self.ztype == DjVuTXT::CHARACTER)
-  {
-    if(! pos)
-    {
-      self.rect=default_rect;
-      retval=false;
-    }
-    const GUTF8String raw(tag.get_raw().fromEscaped());
-    const int i=raw.nextNonSpace(0);
-    bs.writestring(raw.substr(i,raw.firstEndSpace(i)-i));
-    if(sepchar)
-      bs.write8(sepchar);
-    self.text_length = bs.tell() - self.text_start;
-  }else if(pos)
-  {
-    pos=tag.get_content();
-    if(pos)
-    {
-      for(pos=tag.get_content(); pos; ++pos)
-      {
-        const GP<lt_XMLTags> t(tag.get_content()[pos].tag);
-        make_child_layer(self, *t, bs, height,ws,hs);
-      }
-      if(sepchar)
-        bs.write8(sepchar);
-      self.text_length = bs.tell() - self.text_start;
-    }else
-    {
+      known = positioned || self.ztype != DjVuTXT::CHARACTER;
       const GUTF8String raw(tag.get_raw().fromEscaped());
-      const int i=raw.nextNonSpace(0);
-      bs.writestring(raw.substr(i,raw.firstEndSpace(i)-i));
-      if(sepchar)
-        bs.write8(sepchar);
-      self.text_length = bs.tell() - self.text_start;
+      const int i = raw.nextNonSpace(0);
+      bs.writestring(raw.substr(i, raw.firstEndSpace(i)-i));
     }
-  }else
-  {
-    self.rect=default_rect;
-    if((pos=tag.get_content()))
+  else
     {
-      do
-      {
-        const GP<lt_XMLTags> t(tag.get_content()[pos].tag);
-        const GRect save_rect(self.rect);
-        self.rect=default_rect;
-	if ((retval = make_child_layer(self, *t, bs, height, ws, hs)))
-        {
-          xmin=min(save_rect.xmin,xmin);
-          xmax=max(save_rect.xmax,xmax);
-          ymin=min(save_rect.ymin,ymin);
-          ymax=max(save_rect.ymax,ymax);
-        }else
-        {
-          // If the child doesn't have coordinates, we need to use a box
-          // at least as big as the parent's coordinates.
-          xmin=min(save_rect.xmin,default_rect.xmax);
-          xmax=max(save_rect.xmax,default_rect.xmin);
-          ymin=min(save_rect.ymin,default_rect.ymax);
-          ymax=max(save_rect.ymax,default_rect.ymin);
-          for(; pos; ++pos)
+      if (!positioned)
+        for (; pos; ++pos)
           {
-            const GP<lt_XMLTags> t(tag.get_content()[pos].tag);
-            make_child_layer(self, *t, bs, height,ws,hs);
+            const GRect saved = self.rect;
+            self.rect = initial;
+            known = make_child_layer(self, *content[pos].tag, bs, height, ws, hs);
+            if (!known)
+              {
+                // Preserve the original retry of this child with the
+                // inherited bounds before advancing to subsequent siblings.
+                self.rect = initial;
+                order_zone_edges(self.rect);
+                expand_zone(self.rect, saved);
+                break;
+              }
+            expand_zone(self.rect, saved);
           }
-          break;
-        }
-      } while(++pos);
-      if(sepchar)
-        bs.write8(sepchar);
-      self.text_length = bs.tell() - self.text_start;
-    }else
-    {
-      const GUTF8String raw(tag.get_raw().fromEscaped());
-      const int i=raw.nextNonSpace(0);
-      bs.writestring(raw.substr(i,raw.firstEndSpace(i)-i));
-      if(sepchar)
-        bs.write8(sepchar);
-      self.text_length = bs.tell() - self.text_start;
+      for (; pos; ++pos)
+        make_child_layer(self, *content[pos].tag, bs, height, ws, hs);
     }
-  }
-  parent.rect.xmin=min(xmin,parent.rect.xmin);
-  parent.rect.ymin=min(ymin,parent.rect.ymin);
-  parent.rect.xmax=max(xmax,parent.rect.xmax);
-  parent.rect.ymax=max(ymax,parent.rect.ymax);
-  if(xmin>xmax)
-  {
-    const int t=xmin;
-    xmin=xmax;
-    xmax=t;
-  }
-  if(ymin>ymax)
-  {
-    const int t=ymin;
-    ymin=ymax;
-    ymax=t;
-  }
-//  DjVuPrintMessage("(%d,%d)(%d,%d)<<<\\%o>>>\n",
-//    xmin,ymin,xmax,ymax, sepchar);
-  return retval;
+  if (separator)
+    bs.write8(separator);
+  self.text_length = bs.tell() - self.text_start;
+  expand_zone(parent.rect, self.rect);
+  order_zone_edges(self.rect);
+  return known;
 }
 
 static GP<lt_XMLTags>

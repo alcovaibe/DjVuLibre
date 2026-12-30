@@ -245,6 +245,23 @@ DjVuMessageLite::LookUp( const GUTF8String & MessageList ) const
 
 #define MSG_MAX_FIELD 512   /* largest accepted width or precision */
 
+// Consume all digits even after the bound is reached. The following
+// character still has to be checked as part of the conversion.
+static int
+field_size(const GUTF8String &body, int &i)
+{
+  const int len = body.length();
+  int value = 0;
+  while (i < len && isdigit((unsigned char)body[i])) {
+    if (value < MSG_MAX_FIELD)
+      value = value * 10 + (body[i] - '0');
+    if (value > MSG_MAX_FIELD)
+      value = MSG_MAX_FIELD;
+    ++i;
+  }
+  return value;
+}
+
 //  Checks that 'body' is a well formed conversion specification.
 //  Returns the conversion character, or 0 when the body must not be
 //  given to snprintf.  Argument 'format' receives the corresponding
@@ -258,29 +275,13 @@ check_body(const GUTF8String &body, GUTF8String &format)
   while (i < len && body[i] && strchr("-+ #0", (unsigned char)body[i]))
     i += 1;
   const GUTF8String flags = body.substr(0, i);
-  //  Width
-  int width = 0;
-  int nwidth = 0;
-  while (i < len && isdigit((unsigned char)body[i])) {
-    if (width < MSG_MAX_FIELD)
-      width = width * 10 + (body[i] - '0');
-    if (width > MSG_MAX_FIELD)
-      width = MSG_MAX_FIELD;
-    nwidth += 1;
-    i += 1;
-  }
-  //  Precision
+  const int width_start = i;
+  const int width = field_size(body, i);
+  const bool has_width = i != width_start;
   int precision = -1;
   if (i < len && body[i] == '.') {
-    i += 1;
-    precision = 0;
-    while (i < len && isdigit((unsigned char)body[i])) {
-      if (precision < MSG_MAX_FIELD)
-        precision = precision * 10 + (body[i] - '0');
-      if (precision > MSG_MAX_FIELD)
-        precision = MSG_MAX_FIELD;
-      i += 1;
-    }
+    ++i;
+    precision = field_size(body, i);
   }
   //  Exactly one conversion character, taken from the accepted set.
   //  Anything else -- a length modifier, a second conversion
@@ -288,18 +289,12 @@ check_body(const GUTF8String &body, GUTF8String &format)
   if (i != len - 1)
     return 0;
   const char conv = body[i];
-  switch (conv) {
-    case 'd': case 'i': case 'u': case 'o':
-    case 'x': case 'X': case 'f': case 'g':
-    case 'e': case 's':
-      break;
-    default:
-      return 0;
-  }
+  if (!conv || !strchr("diuoxXfges", conv))
+    return 0;
   //  Rebuild the format string from the parsed elements so that the
   //  bounds applied above cannot be bypassed.
   format = "%" + flags;
-  if (nwidth)
+  if (has_width)
     format += GUTF8String(width);
   if (precision >= 0)
     format += "." + GUTF8String(precision);

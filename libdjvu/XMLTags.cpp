@@ -182,6 +182,67 @@ lt_XMLTags::init(const GURL &url)
   init(bs);
 }
 
+// '>' may occur inside a processing instruction or comment. Continue
+// through the complete terminator before treating text as element content.
+static void
+read_instruction(XMLByteStream &xmlbs, GUTF8String &tag, GUTF8String &encoding,
+                 GMap<GUTF8String,GUTF8String> &args)
+{
+  int len = tag.length();
+  while (len < 4 || tag.substr(len-2, len) != "?>")
+    {
+      const GUTF8String cont(xmlbs.gets(0, '>', true));
+      if (!cont.length())
+        G_THROW((ERR_MSG("XMLTags.bad_PI") "\t") + tag);
+      len = (tag += cont).length();
+    }
+  const char *attributes;
+  const GUTF8String instruction = tag.substr(2, -1);
+  if (tagtoname(instruction, attributes).downcase() != "xml")
+    return;
+  lt_XMLTags::ParseValues(attributes, args);
+  GPosition pos = args.contains("encoding");
+  if (pos)
+    {
+      const GUTF8String name = args[pos].upcase();
+      if (name != encoding)
+        xmlbs.set_encoding(encoding = name);
+    }
+}
+
+static void
+skip_comment(XMLByteStream &xmlbs, GUTF8String &tag)
+{
+  if (tag[2] != '-' || tag[3] != '-')
+    return;
+  int len = tag.length();
+  while (len < 7 || tag.substr(len-3, -1) != "-->")
+    {
+      const GUTF8String cont(xmlbs.gets(0, '>', true));
+      if (!cont.length())
+        {
+          GUTF8String mesg;
+          mesg.format(ERR_MSG("XMLTags.bad_comment") "\t%s", (const char *)tag);
+          G_THROW(mesg);
+        }
+      len = (tag += cont).length();
+    }
+}
+
+static void
+close_element(GPList<lt_XMLTags> &level, const GUTF8String &tag, int line)
+{
+  const GUTF8String name = tagtoname(tag.substr(2, -1));
+  GPosition last = level.lastpos();
+  if (!last)
+    G_THROW(ERR_MSG("XMLTags.bad_form"));
+  if (level[last]->get_name() != name)
+    G_THROW((ERR_MSG("XMLTags.unmatched_end") "\t")
+            + level[last]->get_name() + ("\t" + GUTF8String(level[last]->get_Line()))
+            + ("\t" + name) + ("\t" + GUTF8String(line)));
+  level.del(last);
+}
+
 void
 lt_XMLTags::init(XMLByteStream &xmlbs)
 {
@@ -206,74 +267,14 @@ lt_XMLTags::init(XMLByteStream &xmlbs)
     switch(tag[1])
     {
       case '?':
-      {
-        while(len < 4 || tag.substr(len-2,len) != "?>")
-        {
-          GUTF8String cont(xmlbs.gets(0,'>',true));
-          if(!cont.length())
-          { 
-            G_THROW( (ERR_MSG("XMLTags.bad_PI") "\t")+tag);
-          }
-          len=((tag+=cont).length());
-        }
-        char const *n;
-        GUTF8String xtag = tag.substr(2,-1);
-        GUTF8String xname = tagtoname(xtag,n);
-        if(xname.downcase() == "xml")
-        {
-          ParseValues(n,args);
-          for(GPosition pos=args;pos;++pos)
-          {
-            if(args.key(pos) == "encoding")
-            {
-              const GUTF8String e=args[pos].upcase();
-              if(e != encoding)
-              {
-                xmlbs.set_encoding((encoding=e));
-              }
-            }
-          }
-        }
+        read_instruction(xmlbs, tag, encoding, args);
         break;
-      }
       case '!':
-      {
-        if(tag[2] == '-' && tag[3] == '-')
-        {
-          while((len < 7) ||
-            (tag.substr(len-3,-1) != "-->"))
-          {
-            GUTF8String cont(xmlbs.gets(0,'>',true));
-            if(!cont.length())
-            { 
-              GUTF8String mesg;
-              mesg.format( ERR_MSG("XMLTags.bad_comment") "\t%s",(const char *)tag);
-              G_THROW(mesg);
-            }
-            len=((tag+=cont).length());
-          }
-        }
+        skip_comment(xmlbs, tag);
         break;
-      }
       case '/':
-      {
-        GUTF8String xname=tagtoname(tag.substr(2,-1));
-        GPosition last=level.lastpos();
-        if(last)
-        {
-          if(level[last]->name != xname)
-          {
-            G_THROW( (ERR_MSG("XMLTags.unmatched_end") "\t")
-              +level[last]->name+("\t"+GUTF8String(level[last]->get_Line()))
-              +("\t"+xname)+("\t"+GUTF8String(linesread+1)));
-          }
-          level.del(last);
-        }else
-        {
-          G_THROW( ERR_MSG("XMLTags.bad_form") );
-        }
+        close_element(level, tag, linesread+1);
         break;
-      }
       default:
       {
         GPosition last=level.lastpos();

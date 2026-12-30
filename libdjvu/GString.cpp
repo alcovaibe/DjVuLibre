@@ -1907,109 +1907,47 @@ add_char(uint32_t const U, unsigned char const * const r)
   return ((C|0x3f) == 0xbf)?((U<<6)|(C&0x3f)):0;
 }
 
+// The original DjVu string representation also supports five and six
+// bytes. Each additional byte contributes five more payload bits overall.
+static unsigned int
+utf8_width(unsigned char lead)
+{
+  if (lead < 0xe0) return 2;
+  if (lead < 0xf0) return 3;
+  if (lead < 0xf8) return 4;
+  if (lead < 0xfc) return 5;
+  return 6;
+}
+
 uint32_t
 GStringRep::UTF8toUCS4(
   unsigned char const *&s,void const * const eptr)
 {
-  uint32_t U=0;
-  unsigned char const *r=s;
-  if(r < eptr)
-  {
-    uint32_t const C1=r++[0];
-    if(C1&0x80)
+  if (s >= eptr || !*s)
+    return 0;
+  const unsigned char lead = *s;
+  if (lead < 0x80)
+    return *s++;
+
+  // Commit the cursor only after decoding the full character. A malformed
+  // sequence consumes its lead byte, but an incomplete one consumes nothing.
+  const unsigned char *r = s + 1;
+  const unsigned int width = utf8_width(lead);
+  uint32_t value = lead;
+  for (unsigned int i = 1; i < width; ++i)
     {
-      if(r < eptr)
-      {
-        U=C1;
-        if((U=((C1&0x40)?add_char(U,r++):0)))
-        {
-          if(C1&0x20)
-          {
-            if(r < eptr)
-            {
-              if((U=add_char(U,r++)))
-              {
-                if(C1&0x10)
-                {
-                  if(r < eptr)
-                  {
-                    if((U=add_char(U,r++)))
-                    {
-                      if(C1&0x8)
-                      {
-                        if(r < eptr)
-                        {
-                          if((U=add_char(U,r++)))
-                          {
-                            if(C1&0x4)
-                            {
-                              if(r < eptr)
-                              {
-                                if((U=((!(C1&0x2))?(add_char(U,r++)&0x7fffffff):0)))
-                                {
-                                  s=r;
-                                }else
-                                {
-                                  U=(unsigned int)(-1)-s++[0];
-                                }
-                              }else
-                              {
-                                U=0;
-                              }
-                            }else if((U=((U&0x4000000)?0:(U&0x3ffffff))))
-                            {
-                              s=r;
-                            }
-                          }else
-                          {
-                            U=(unsigned int)(-1)-s++[0];
-                          }
-                        }else
-                        {
-                          U=0;
-                        }
-                      }else if((U=((U&0x200000)?0:(U&0x1fffff))))
-                      {
-                        s=r;
-                      }
-                    }else
-                    {
-                      U=(unsigned int)(-1)-s++[0];
-                    }
-                  }else
-                  {
-                    U=0;
-                  }
-                }else if((U=((U&0x10000)?0:(U&0xffff))))
-                {
-                  s=r;
-                }
-              }else
-              {
-                U=(unsigned int)(-1)-s++[0];
-              }
-            }else
-            {
-              U=0;
-            }
-          }else if((U=((U&0x800)?0:(U&0x7ff))))
-          {
-            s=r;
-          }
-        }else
-        {
-          U=(unsigned int)(-1)-s++[0];
-        }
-      }else
-      {
-        U=0;
-      }
-    }else if((U=C1))
-    {
-      s=r;
+      if (r >= eptr)
+        return 0;
+      value = add_char(value, r++);
+      if (lead < 0xc0 || !value)
+        return ~uint32_t(*s++);
     }
-  }
-  return U;
+  value &= 0x7fffffffu >> (5 * (6 - width));
+  if (lead >= 0xfe || (width == 6 && !value))
+    return ~uint32_t(*s++);
+  if (value)
+    s = r;
+  return value;
 }
 
 unsigned char *

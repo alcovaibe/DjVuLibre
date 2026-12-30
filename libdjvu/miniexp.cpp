@@ -1060,65 +1060,79 @@ char_out(int c, char* &d, int &n)
     *d++ = c;
 }
 
+static void
+unicode_escape(int c, int flags, char (&buffer)[16])
+{
+  // Use one short escape when possible, then prefer a single long
+  // escape over a surrogate pair when the caller allows both styles.
+#if HAVE_SNPRINTF
+  if (c <= 0xffff && (flags & miniexp_io_u4escape))
+    snprintf(buffer, sizeof(buffer), "u%04X", c);
+  else if (flags & miniexp_io_u6escape)
+    snprintf(buffer, sizeof(buffer), "U%06X", c);
+  else
+    snprintf(buffer, sizeof(buffer), "u%04X\\u%04X",
+             0xd800+(((c-0x10000)>>10)&0x3ff), 0xdc00+(c&0x3ff));
+#else
+  if (c <= 0xffff && (flags & miniexp_io_u4escape))
+    sprintf(buffer, "u%04X", c);
+  else if (flags & miniexp_io_u6escape)
+    sprintf(buffer, "U%06X", c);
+  else
+    sprintf(buffer, "u%04X\\u%04X",
+            0xd800+(((c-0x10000)>>10)&0x3ff), 0xdc00+(c&0x3ff));
+#endif
+}
+
+static void
+string_escape(int c, const char *&s, size_t &len, int flags, char (&buffer)[16])
+{
+  static const char tr1[] = "\"\\tnrbf";
+  static const char tr2[] = "\"\\\t\n\r\b\f";
+  for (int i=0; tr2[i]; ++i)
+    if (c == tr2[i])
+      {
+        buffer[0] = tr1[i];
+        buffer[1] = 0;
+        return;
+      }
+  if (c >= 0x80 && (flags & (miniexp_io_u4escape | miniexp_io_u6escape))
+      && char_utf8(c, s, len))
+    unicode_escape(c, flags, buffer);
+  else if (c == 0 && (!len || *s < '0' || *s > '7'))
+    {
+      // A following octal digit would be consumed by a short zero escape.
+      buffer[0] = '0';
+      buffer[1] = 0;
+    }
+  else
+#if HAVE_SNPRINTF
+    snprintf(buffer, sizeof(buffer), "%03o", c);
+#else
+    sprintf(buffer, "%03o", c);
+#endif
+}
+
 static int
 print_c_string(const char *s, char *d, int flags, size_t len)
 {
-  int c;
   int n = 0;
-  char_out('\"', d, n);
-  while (len-- > 0) 
+  char_out('"', d, n);
+  while (len-- > 0)
     {
-      c = (unsigned char)(*s++);
+      int c = (unsigned char)(*s++);
       if (char_quoted(c, flags))
         {
-          char buffer[16]; /* 10+1 */
-          static const char *tr1 = "\"\\tnrbf";
-          static const char *tr2 = "\"\\\t\n\r\b\f";
-          buffer[0] = buffer[1] = 0;
+          char buffer[16];
           char_out('\\', d, n);
-          for (int i=0; tr2[i]; i++)
-            if (c == tr2[i])
-              buffer[0] = tr1[i];
-          if (buffer[0] == 0 && c >= 0x80 
-              && (flags & (miniexp_io_u4escape | miniexp_io_u6escape))
-              && char_utf8(c, s, len) )
-            {
-#if HAVE_SNPRINTF
-              if (c <= 0xffff && (flags & miniexp_io_u4escape))
-                snprintf(buffer,sizeof(buffer),"u%04X", c);
-              else if (flags & miniexp_io_u6escape) // c# style
-                snprintf(buffer,sizeof(buffer),"U%06X", c);
-              else if (flags & miniexp_io_u4escape) // json style
-                snprintf(buffer,sizeof(buffer),"u%04X\\u%04X", 
-                        0xd800+(((c-0x10000)>>10)&0x3ff), 
-                        0xdc00+(c&0x3ff));
-#else
-              if (c <= 0xffff && (flags & miniexp_io_u4escape))
-                sprintf(buffer,"u%04X", c);
-              else if (flags & miniexp_io_u6escape) // c# style
-                sprintf(buffer,"U%06X", c);
-              else if (flags & miniexp_io_u4escape) // json style
-                sprintf(buffer,"u%04X\\u%04X", 
-                        0xd800+(((c-0x10000)>>10)&0x3ff), 
-                        0xdc00+(c&0x3ff));
-#endif
-            }
-          if (buffer[0] == 0 && c == 0)
-            if (*s < '0' || *s > '7')
-              buffer[0] = '0';
-          if (buffer[0] == 0)
-#if HAVE_SNPRINTF
-            snprintf(buffer, sizeof(buffer), "%03o", c);
-#else
-            sprintf(buffer, "%03o", c);
-#endif
-          for (int i=0; buffer[i]; i++)
+          string_escape(c, s, len, flags, buffer);
+          for (int i=0; buffer[i]; ++i)
             char_out(buffer[i], d, n);
-          continue;
         }
-      char_out(c, d, n);
+      else
+        char_out(c, d, n);
     }
-  char_out('\"', d, n);
+  char_out('"', d, n);
   char_out(0, d, n);
   return n;
 }
@@ -1417,6 +1431,8 @@ struct printer_t
   void mlput(const char *s);
   void mltab(int n);
   void print(miniexp_t p);
+  void print_list(miniexp_t p);
+  void list_break(int skip, int indent, bool &multiline);
   bool must_quote_symbol(const char *s, int flags);
   void mlput_quoted_symbol(const char *s);
   virtual miniexp_t begin() { return miniexp_nil; }
@@ -1479,6 +1495,58 @@ printer_t::mlput_quoted_symbol(const char *s)
 }
 
 void
+printer_t::list_break(int skip, int indent, bool &multiline)
+{
+  // newline() consults the pretty printer's dry run, even while the
+  // first elements are kept together.
+  if (multiline || (newline() && skip < 0 && tab > indent))
+    {
+      mlput("\n");
+      mltab(indent);
+      multiline = true;
+    }
+}
+
+void
+printer_t::print_list(miniexp_t p)
+{
+  int skip = 1;
+  int indent = tab + 1;
+  bool multiline = false;
+  bool toggle = true;
+  miniexp_t q = p;
+  mlput("(");
+  if (miniexp_consp(p) && miniexp_symbolp(car(p)))
+    {
+      ++skip;
+      ++indent;
+    }
+  while (miniexp_consp(p))
+    {
+      list_break(--skip, indent, multiline);
+      print(car(p));
+      if ((p = cdr(p)))
+        mlput(" ");
+      // Follow the tail at half speed to detect circular lists.
+      toggle = !toggle;
+      if (toggle)
+        q = cdr(q);
+      if (p == q)
+        {
+          mlput("...");
+          p = 0;
+        }
+    }
+  if (p)
+    {
+      list_break(--skip, indent, multiline);
+      mlput(". ");
+      print(p);
+    }
+  mlput(multiline ? " )" : ")");
+}
+
+void
 printer_t::print(miniexp_t p)
 {
   int flags = (io->p_flags) ? *io->p_flags : 0;
@@ -1524,56 +1592,7 @@ printer_t::print(miniexp_t p)
       delete [] s;
     }
   else if (miniexp_listp(p))
-    {
-      // TODO - detect more circular structures
-      int skip = 1;
-      int indent = tab + 1;
-      bool multiline = false;
-      bool toggle = true;
-      miniexp_t q = p;
-      mlput("(");
-      if (miniexp_consp(p) && miniexp_symbolp(car(p)))
-        {
-          skip++;
-          indent++;
-        }
-      while (miniexp_consp(p))
-        {
-          skip -= 1;
-	  if (multiline || (newline() && skip<0 && tab>indent))
-            {
-              mlput("\n"); 
-              mltab(indent); 
-              multiline=true; 
-            }
-          print(car(p));
-          if ((p = cdr(p)))
-            mlput(" ");
-          if ((toggle = !toggle))
-            q = cdr(q);
-          if (p == q)
-            {
-              mlput("...");
-              p = 0;
-            }
-        }
-      if (p)
-        {
-          skip -= 1;
-	  if (multiline || (newline() && skip<0 && tab>indent))
-            {
-              mlput("\n"); 
-              mltab(indent); 
-              multiline=true; 
-            }
-          mlput(". ");
-          print(p);
-        }
-      if (multiline)
-        mlput(" )");
-      else
-        mlput(")");
-    }
+    print_list(p);
   end(b);
 }
 
@@ -1830,96 +1849,108 @@ read_error(miniexp_io_t *io, int &c)
   return miniexp_dummy;
 }
 
+static int
+read_unicode_digits(miniexp_io_t *io, int &c)
+{
+  const int width = isupper(c) ? 6 : 4;
+  c = io->fgetc(io);
+  return isxdigit(c) ? skip_hexadecimal(io, c, width) : -1;
+}
+
+static void
+read_unicode_escape(miniexp_io_t *io, int &c, char *&s, size_t &l, size_t &m)
+{
+  int prefix = c;
+  int x = read_unicode_digits(io, c);
+  while (x >= 0xd800 && x <= 0xdbff && c == '\\')
+    {
+      c = io->fgetc(io);
+      if (c != 'u' && c != 'U')
+        {
+          io->ungetc(io, c);
+          c = '\\';
+          break;
+        }
+      prefix = c;
+      const int z = read_unicode_digits(io, c);
+      if (z >= 0xdc00 && z <= 0xdfff)
+        {
+          x = 0x10000 + ((x & 0x3ff) << 10) + (z & 0x3ff);
+          break;
+        }
+      append_utf8(x, s, l, m);
+      x = z;
+    }
+  if (x >= 0)
+    append_utf8(x, s, l, m);
+  else
+    {
+      io->ungetc(io, c);
+      append(prefix, s, l, m);
+      c = io->fgetc(io);
+    }
+}
+
+// Each escape leaves c on the first input byte after it.
+static void
+read_string_escape(miniexp_io_t *io, int &c, char *&s, size_t &l, size_t &m)
+{
+  c = io->fgetc(io);
+  if (c == '\n' || c == '\r')
+    skip_newline(io, c);
+  else if (c >= '0' && c <= '7')
+    append((char)skip_octal(io, c, 3), s, l, m);
+  else if (c == 'u' || c == 'U')
+    read_unicode_escape(io, c, s, l, m);
+  else
+    {
+      if (c == 'x' || c == 'X')
+        {
+          int prefix = c;
+          c = io->fgetc(io);
+          if (isxdigit(c))
+            {
+              append((char)skip_hexadecimal(io, c, 2), s, l, m);
+              return;
+            }
+          io->ungetc(io, c);
+          c = prefix;
+        }
+      static const char tr1[] = "tnrbfvae?";
+      static const char tr2[] = "\t\n\r\b\f\013\007\033?";
+      for (int i=0; tr1[i]; i++)
+        if (c == tr1[i])
+          c = tr2[i];
+      append(c, s, l, m);
+      c = io->fgetc(io);
+    }
+}
+
 static miniexp_t
 read_c_string(miniexp_io_t *io, int &c)
 {
-  miniexp_t r;
   char *s = 0;
   size_t l = 0;
   size_t m = 0;
-  ASSERT(c == '\"');
+  ASSERT(c == '"');
   c = io->fgetc(io);
-  for(;;)
+  while (c != '"')
     {
-      if (c==EOF || (isascii(c) && !isprint(c)))
-        return read_error(io, c);
-      else if (c=='\"')
-        break;
-      else if (c=='\\')
+      if (c == EOF || (isascii(c) && !isprint(c)))
         {
-          c = io->fgetc(io);
-          if (c == '\n' || c == '\r')
-            {
-              skip_newline(io, c);
-              continue;
-            }
-          else if (c>='0' && c<='7')
-            {
-              int x = skip_octal(io, c, 3);
-              append((char)x, s, l, m);
-              continue;
-            }
-          else if (c=='x' || c=='X')
-            {
-              int d = c;
-              c = io->fgetc(io);
-              if (isxdigit(c))
-                {
-                  int x = skip_hexadecimal(io, c, 2);
-                  append((char)x, s, l, m);
-                  continue;
-                }
-              io->ungetc(io, c);
-              c = d;
-            }
-          else if (c == 'u' || c == 'U')
-            {
-              int x = -1;
-              int d = c;
-              c = io->fgetc(io);
-              if (isxdigit(c))
-                x = skip_hexadecimal(io, c, isupper(d) ? 6 : 4);
-              while (x >= 0xd800 && x <= 0xdbff && c == '\\')
-                {
-                  c = io->fgetc(io);
-                  if (c != 'u' && c != 'U') 
-                    {
-                      io->ungetc(io, c);
-                      c = '\\';
-                      break;
-                    }
-                  d = c;
-                  c = io->fgetc(io);
-                  int z = -1;
-                  if (isxdigit(c))
-                    z = skip_hexadecimal(io, c, isupper(d) ? 6 : 4);
-                  if (z >= 0xdc00 && z <= 0xdfff)
-                    {
-                      x = 0x10000 + ((x & 0x3ff) << 10) + (z & 0x3ff);
-                      break;
-                    }
-                  append_utf8(x, s, l, m);
-                  x = z;
-                }
-              if (x >= 0)
-                {
-                  append_utf8(x, s, l, m);
-                  continue;
-                }
-              io->ungetc(io, c);
-              c = d;
-            }
-          static const char *tr1 = "tnrbfvae?";
-          static const char *tr2 = "\t\n\r\b\f\013\007\033?";
-          for (int i=0; tr1[i]; i++)
-            if (c == tr1[i])
-              c = tr2[i];
+          delete [] s;
+          return read_error(io, c);
         }
-      append(c,s,l,m);
-      c = io->fgetc(io);
+      if (c == '\\')
+        read_string_escape(io, c, s, l, m);
+      else
+        {
+          append(c, s, l, m);
+          c = io->fgetc(io);
+        }
     }
   c = io->fgetc(io);
-  r = miniexp_lstring(l, s);
+  miniexp_t r = miniexp_lstring(l, s);
   delete [] s;
   return r;
 }
