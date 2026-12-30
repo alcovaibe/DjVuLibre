@@ -1288,21 +1288,27 @@ has_foreground_brush(DjVuImage &dimg)
   return !!dimg.get_fgpm();
 }
 
-void
-DjVuToPS::
-print_fg(ByteStream &str,
-         GP<DjVuImage> dimg,
-         const GRect &prn_rect )
+// The local font and its mask have the same lifetime. Keep both passes
+// on the same set of clipped blits, including when a brush is present.
+static void
+write_foreground(ByteStream &str, DjVuImage &image, const GRect &rect,
+                 const DjVuToPS::Options &options, const unsigned char *ramp)
 {
   BlitMask mask;
-  if (!write_foreground_font(str,*dimg,prn_rect,mask))
+  if (!write_foreground_font(str, image, rect, mask))
     return;
-  // Print the foreground layer
-  if (has_foreground_brush(*dimg) && !(options.get_mode()==Options::BW))
-    print_fg_3layer(str, dimg, prn_rect, mask.data);
+  if (has_foreground_brush(image) && options.get_mode() != DjVuToPS::Options::BW)
+    write_pattern_blits(str, image, rect, mask.data, options.get_color(), ramp);
   else
-    print_fg_2layer(str, dimg, prn_rect, mask.data);
+    write_palette_blits(str, image, mask.data, options, ramp);
   write(str, "/LocalDjVuFont undefinefont grestore\n");
+}
+
+void
+DjVuToPS::
+print_fg(ByteStream &str, GP<DjVuImage> dimg, const GRect &prn_rect)
+{
+  write_foreground(str, *dimg, prn_rect, options, ramp);
 }
 
 namespace {
@@ -1939,6 +1945,15 @@ print_txt(GP<DjVuTXT> txt,
     }
 }
 
+static void
+check_print_area(const GP<DjVuImage> &dimg, const GRect &prn_rect)
+{
+  if (!dimg)
+    G_THROW(ERR_MSG("DjVuToPS.empty_image"));
+  if (prn_rect.isempty())
+    G_THROW(ERR_MSG("DjVuToPS.empty_rect"));
+}
+
 void
 DjVuToPS::
 print_image(ByteStream &str, 
@@ -1954,10 +1969,7 @@ print_image(ByteStream &str,
      used carefully. */
   DEBUG_MSG("DjVuToPS::print_image(): Printing DjVuImage to a stream\n");
   DEBUG_MAKE_INDENT(3);
-  if (!dimg)
-    G_THROW(ERR_MSG("DjVuToPS.empty_image"));
-  if (prn_rect.isempty())
-    G_THROW(ERR_MSG("DjVuToPS.empty_rect"));
+  check_print_area(dimg, prn_rect);
   if (prn_progress_cb)
     prn_progress_cb(0, prn_progress_cl_data);
   // Compute information for chosen display mode
@@ -2014,6 +2026,8 @@ print_image(ByteStream &str,
 static void
 map_print_rect(GRect &prn_rect, const GRect &img_rect, DjVuImage &dimg)
 {
+  if (img_rect.isempty())
+    G_THROW(ERR_MSG("DjVuToPS.bad_scale"));
   GRectMapper mapper;
   mapper.set_input(img_rect);
   GRect full_rect(0, 0, dimg.get_width(), dimg.get_height());
@@ -2037,12 +2051,7 @@ print(ByteStream &str,
             prn_rect.width() << ", " << prn_rect.height() << ")\n");
   DEBUG_MSG("img_rect=(" << img_rect.xmin << ", " << img_rect.ymin << ", " <<
             img_rect.width() << ", " << img_rect.height() << ")\n");
-  if (!dimg)
-    G_THROW(ERR_MSG("DjVuToPS.empty_image"));
-  if (prn_rect.isempty())
-    G_THROW(ERR_MSG("DjVuToPS.empty_rect"));
-  if (img_rect.isempty())
-    G_THROW(ERR_MSG("DjVuToPS.bad_scale"));
+  check_print_area(dimg, prn_rect);
   map_print_rect(prn_rect,img_rect,*dimg);
   int image_dpi =  dimg->get_dpi();
   if (override_dpi>0) 
@@ -2417,6 +2426,12 @@ public:
     position = pages;
   }
   int size() const { return pages.size(); }
+  int eps_page()
+  {
+    if (size() != 1)
+      G_THROW(ERR_MSG("DjVuToPS.only_one_page"));
+    return next();
+  }
   void booklet(int max_sheets)
   {
     booklet_order(pages, max_sheets * 4);
@@ -2438,6 +2453,16 @@ public:
 };
 }
 
+// EPS requires actual page dimensions. An explicit blank page is valid
+// for a PostScript booklet but cannot supply an EPS bounding box.
+static GRect
+eps_bounds(const GP<DjVuImage> &image)
+{
+  if (!image)
+    G_THROW(ERR_MSG("DjVuToPS.no_image") + GUTF8String("\t1"));
+  return GRect(0, 0, image->get_width(), image->get_height());
+}
+
 // ***********************************************************************
 // ******* PUBLIC FUNCTIONS FOR PRINTING MULTIPLE PAGES ******************
 // ***********************************************************************
@@ -2457,13 +2482,9 @@ print(ByteStream &str,
   if (options.get_format()==Options::EPS)
     {
       /* Encapsulated Postscript mode */
-      if (todo != 1)
-        G_THROW(ERR_MSG("DjVuToPS.only_one_page"));
-      const int page_num = pages.next();
+      const int page_num = pages.eps_page();
       GP<DjVuImage> dimg = decode_page(doc,page_num,0,todo);
-      if (! dimg)
-        G_THROW(ERR_MSG("DjVuToPS.no_image") + GUTF8String("\t1"));
-      GRect bbox(0, 0, dimg->get_width(), dimg->get_height());
+      GRect bbox = eps_bounds(dimg);
       store_doc_prolog(str, 1, dimg->get_dpi(), &bbox);
       store_doc_setup(str);
       process_single_page(str, doc, page_num, 0, todo, 0);

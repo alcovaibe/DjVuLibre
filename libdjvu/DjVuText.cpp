@@ -423,137 +423,132 @@ DjVuTXT::Zone::get_text_with_rect(const GRect &box,
   }
 }
 
-void
-DjVuTXT::Zone::find_zones(GList<Zone *> &list, 
-                          const int string_start, const int string_end) const
+// A fully covered zone represents its entire subtree. For a partial
+// overlap descend to the first level whose text cannot be divided further.
+static void
+collect_range(const DjVuTXT::Zone &zone, int start, int end,
+              GList<DjVuTXT::Zone *> &result)
 {
-  const int text_end=text_start+text_length;
-  if(text_start >= string_start)
+  const int limit = zone.text_start + zone.text_length;
+  const bool covered = zone.text_start >= start && limit <= end;
+  if (!covered)
     {
-      if(text_end <= string_end)
+      const bool overlap = zone.text_start >= start ? zone.text_start < end : limit > start;
+      if (!overlap)
+        return;
+      if (zone.children.size())
         {
-          list.append(const_cast<Zone *>(this));
-        }
-      else if(text_start < string_end)
-        {
-          if (children.size())
-            for (GPosition pos=children; pos; ++pos)
-              children[pos].find_zones(list,string_start,string_end);
-          else
-            list.append(const_cast<Zone *>(this));
+          for (GPosition pos=zone.children; pos; ++pos)
+            collect_range(zone.children[pos], start, end, result);
+          return;
         }
     }
-  else if( text_end > string_start)
+  result.append(const_cast<DjVuTXT::Zone *>(&zone));
+}
+
+void
+DjVuTXT::Zone::find_zones(GList<Zone *> &list, int start, int end) const
+{
+  collect_range(*this, start, end, list);
+}
+
+// Passing zero padding still expands a word to the height or width of
+// the enclosing line. The overload without padding uses exact bounds.
+static GRect
+line_box(const DjVuTXT::Zone &zone, int padding)
+{
+  GRect box = zone.rect;
+  const DjVuTXT::Zone *parent = zone.get_parent();
+  if (parent && parent->ztype >= DjVuTXT::PARAGRAPH)
     {
-      if (children.size())
-        for (GPosition pos=children; pos; ++pos)
-          children[pos].find_zones(list,string_start,string_end);
+      const GRect &line = parent->rect;
+      if (line.height() < line.width())
+        {
+          box.ymin = line.ymin;
+          box.ymax = line.ymax;
+        }
       else
-        list.append(const_cast<Zone *>(this));
+        {
+          box.xmin = line.xmin;
+          box.xmax = line.xmax;
+        }
     }
+  return GRect(box.xmin-padding, box.ymin-padding,
+               box.width()+2*padding, box.height()+2*padding);
+}
+
+static void
+collect_boxes(const DjVuTXT::Zone &zone, GList<GRect> &boxes, const int *padding)
+{
+  if (zone.children.isempty())
+    boxes.append(padding ? line_box(zone, *padding) : zone.rect);
+  else
+    for (GPosition pos=zone.children; pos; ++pos)
+      collect_boxes(zone.children[pos], boxes, padding);
 }
 
 void
 DjVuTXT::Zone::get_smallest(GList<GRect> &list) const
 {
-  GPosition pos=children;
-  if(pos)
+  collect_boxes(*this, list, 0);
+}
+
+void
+DjVuTXT::Zone::get_smallest(GList<GRect> &list, int padding) const
+{
+  collect_boxes(*this, list, &padding);
+}
+
+// Some files omit intermediate levels. Visit each child in document
+// order and retain entries the caller has already added to the list.
+static void
+collect_level(const DjVuTXT::Zone &parent, int type, GList<DjVuTXT::Zone *> &zones)
+{
+  if (parent.ztype >= type)
+    return;
+  for (GPosition pos=parent.children; pos; ++pos)
     {
-      do {
-        children[pos].get_smallest(list);
-      } while (++pos);
-    }
-  else
-    {
-      list.append(rect);
+      const DjVuTXT::Zone &child = parent.children[pos];
+      if (child.ztype == type)
+        {
+          DjVuTXT::Zone *match = const_cast<DjVuTXT::Zone *>(&child);
+          GPosition found = zones;
+          if (!zones.search(match, found))
+            zones.append(match);
+        }
+      else if (child.ztype < type)
+        collect_level(child, type, zones);
     }
 }
 
 void
-DjVuTXT::Zone::get_smallest(GList<GRect> &list, const int padding) const
+DjVuTXT::get_zones(int type, const Zone *parent, GList<Zone *> &zones) const
 {
-  GPosition pos=children;
-  if(pos)
-    {
-      do {
-        children[pos].get_smallest(list,padding);
-      } while (++pos);
-    }
-  else if(zone_parent && zone_parent->ztype >= PARAGRAPH)
-    {
-      const GRect &xrect=zone_parent->rect;
-      if(xrect.height() < xrect.width())
-        {
-          list.append(GRect(rect.xmin-padding,xrect.ymin-padding,rect.width()
-                            +2*padding,xrect.height()+2*padding));
-        }
-      else
-        {
-          list.append(GRect(xrect.xmin-padding,rect.ymin-padding,xrect.width()
-                            +2*padding,rect.height()+2*padding));
-        }
-    }
-  else
-    {
-      list.append(GRect(rect.xmin-padding,rect.ymin-padding,rect.width()
-                        +2*padding,rect.height()+2*padding));
-    }
+  collect_level(*parent, type, zones);
 }
 
-void
-DjVuTXT::get_zones(int zone_type, const Zone *parent, 
-                   GList<Zone *> & zone_list) const 
-   // get all the zones of  type zone_type under zone node parent
+static GList<GRect>
+range_boxes(const DjVuTXT::Zone &root, int start, int end, int padding)
 {
-   // search all branches under parent
-   const Zone *zone=parent;
-   for( int cur_ztype=zone->ztype; cur_ztype<zone_type; ++cur_ztype )
-   {
-      GPosition pos;
-      for(pos=zone->children; pos; ++pos)
-      {
-	 Zone *zcur=(Zone *)&zone->children[pos];
-	 if ( zcur->ztype == zone_type )
-	 {
-	    GPosition zpos=zone_list;
-	    if ( !zone_list.search(zcur,zpos) )
-	       zone_list.append(zcur);
-	 }
-	 else if ( zone->children[pos].ztype < zone_type )
-	    get_zones(zone_type, &zone->children[pos], zone_list);
-      }
-   }
+  GList<GRect> boxes;
+  if (start != end)
+    {
+      GList<DjVuTXT::Zone *> zones;
+      collect_range(root, start, end, zones);
+      for (GPosition pos=zones; pos; ++pos)
+        collect_boxes(*zones[pos], boxes, padding >= 0 ? &padding : 0);
+    }
+  return boxes;
 }
 
 GList<GRect>
-DjVuTXT::find_text_with_rect(const GRect &box, GUTF8String &text, 
-                             const int padding) const
+DjVuTXT::find_text_with_rect(const GRect &box, GUTF8String &text, int padding) const
 {
-  GList<GRect> retval;
-  int text_start=0;
-  int text_end=0;
-  page_zone.get_text_with_rect(box,text_start,text_end);
-  if(text_start != text_end)
-  {
-    GList<Zone *> zones;
-    page_zone.find_zones(zones,text_start,text_end);
-    GPosition pos=zones;
-    if(pos)
-    {
-      do
-      {
-        if(padding >= 0)
-        {
-          zones[pos]->get_smallest(retval,padding);
-        }else
-        {
-          zones[pos]->get_smallest(retval);
-        }
-      } while(++pos);
-    }
-  }
-  text=textUTF8.substr(text_start,text_end-text_start);
-  return retval;
+  int start = 0, end = 0;
+  page_zone.get_text_with_rect(box, start, end);
+  GList<GRect> result = range_boxes(page_zone, start, end, padding);
+  text = textUTF8.substr(start, end-start);
+  return result;
 }
 
 
@@ -626,27 +621,34 @@ append_line_edge(const GList<DjVuTXT::Zone *> &words, const GRect &box,
     }
 }
 
+static void
+selected_words(const GList<DjVuTXT::Zone *> &lines, const GRect &box,
+               GList<DjVuTXT::Zone *> &result)
+{
+  const int count = lines.size();
+  int index = 0;
+  for (GPosition line = lines; line; ++line, ++index)
+    {
+      GList<DjVuTXT::Zone *> words;
+      collect_level(*lines[line], DjVuTXT::WORD, words);
+      if (count > 1 && (index == 0 || index == count - 1))
+        append_line_edge(words, box, index == count - 1, result);
+      else
+        for (GPosition word = words; word; ++word)
+          {
+            GRect rect = words[word]->rect;
+            if (count > 1 || rect.intersect(rect, box))
+              result.append(words[word]);
+          }
+    }
+}
+
 GList<DjVuTXT::Zone *>
 DjVuTXT::find_text_in_rect(GRect target_rect, GUTF8String &text) const
 {
   GList<Zone *> result, lines;
   selected_lines(*this, target_rect, lines);
-  const int count = lines.size();
-  int index = 0;
-  for (GPosition line = lines; line; ++line, ++index)
-    {
-      GList<Zone *> words;
-      get_zones(WORD, lines[line], words);
-      if (count > 1 && (index == 0 || index == count - 1))
-        append_line_edge(words, target_rect, index == count - 1, result);
-      else
-        for (GPosition word = words; word; ++word)
-          {
-            GRect rect = words[word]->rect;
-            if (count > 1 || rect.intersect(rect, target_rect))
-              result.append(words[word]);
-          }
-    }
+  selected_words(lines, target_rect, result);
   return result;
 }
 

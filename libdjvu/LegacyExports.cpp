@@ -25,6 +25,13 @@ template void retain_destructor(decltype(DjVuFile::state.includes) *);
 template void retain_destructor(decltype(DjVuFile::state.decoder) *);
 template void retain_destructor(decltype(DjVuFile::state.source) *);
 template void retain_destructor(JB2Dict::JB2Codec::NumberCells *);
+
+// GCC can devirtualize the last DArray<char> used by the message formatter.
+// Returning a complete object preserves its existing vtable and typeinfo.
+__attribute__((used)) static DArray<char> retain_message_flags()
+{
+  return DArray<char>();
+}
 #ifdef HAVE_NAMESPACES
 }
 #endif
@@ -64,6 +71,9 @@ __attribute__((used, optnone)) static T *retain_constructor(Arg arg)
 }
 template JB2Dict::JB2Codec::NumberCells *retain_constructor(int);
 template GMapPoly *retain_constructor(const GMapPoly &);
+
+// Bucket lookup now inlines every call to the checked URL accessor.
+template GCONT HNode *GSetImpl<GURL>::get_or_throw(const GURL &) const;
 
 template<class T, T Method> __attribute__((used)) static T retain_method()
 {

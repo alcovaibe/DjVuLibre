@@ -753,16 +753,11 @@ GMapPoly::close_poly()
 GUTF8String
 GMapPoly::gma_print(void)
 {
-   static const GUTF8String space(' ');
-   GUTF8String res=GUTF8String('(')+POLY_TAG+space;
-   for(int i=0;i<points;i++)
-   {
-      GUTF8String buffer;
-      res+=buffer.format("%d %d ", xx[i], yy[i]);
-   }
-   res.setat(res.length()-1, ')');
-   res+=space;
-   return res;
+  GUTF8String result = GUTF8String('(') + POLY_TAG;
+  for (int i = 0; i < points; ++i)
+    result += GUTF8String().format(" %d %d", xx[i], yy[i]);
+  result += ") ";
+  return result;
 }
 
 /// Virtual function generating a list of defining coordinates
@@ -1054,28 +1049,32 @@ GMapOval::get_xmltag(const int height) const
 #endif
 }
 
+// Use the virtual coordinate list so a derived polygon can supply its
+// own vertices. XML uses the top left origin, with x and y alternating.
+static GUTF8String
+polygon_xml(const GMapArea &area, int height)
+{
+  GList<int> vertices;
+  area.get_coords(vertices);
+  GPosition pos = vertices;
+  if (!pos)
+    return GUTF8String();
+  GUTF8String coords(vertices[pos]);
+  bool vertical = true;
+  while (++pos)
+    {
+      const int value = vertices[pos];
+      coords += "," + GUTF8String(vertical ? height - 1 - value : value);
+      vertical = !vertical;
+    }
+  return GMapArea2xmltag(area, coords);
+}
+
 GUTF8String
 GMapPoly::get_xmltag(const int height) const
 {
-  GList<int> CoordList;
-  get_coords(CoordList);
-  GPosition pos=CoordList;
-  GUTF8String retval;
-  if(pos)
-  {
-    GUTF8String coords(CoordList[pos]);
-    while(++pos)
-    {
-      coords+=","+GUTF8String(height-1-CoordList[pos]);
-      if(! ++pos)
-        break;
-      coords+=","+GUTF8String(CoordList[pos]);
-    }
-    retval=GMapArea2xmltag( *this, coords);
-  }
-  return retval;
+  return polygon_xml(*this, height);
 }
-
 
 #ifdef HAVE_NAMESPACES
 }

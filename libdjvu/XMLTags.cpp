@@ -243,13 +243,12 @@ close_element(GPList<lt_XMLTags> &level, const GUTF8String &tag, int line)
   level.del(last);
 }
 
-void
-lt_XMLTags::init(XMLByteStream &xmlbs)
+// Parse one XML stream into an existing root. Child elements use the
+// same factory as callers constructing a tag from an attribute string.
+static void
+read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
+              GMap<GUTF8String,GUTF8String> &args)
 {
-  if(!get_count())
-  {
-    G_THROW( ERR_MSG("XMLTags.no_GP") );
-  }
   GPList<lt_XMLTags> level;
   GUTF8String tag,raw(xmlbs.gets(0,'<',false));
   int linesread=xmlbs.get_lines_read();
@@ -281,7 +280,7 @@ lt_XMLTags::init(XMLByteStream &xmlbs)
         GP<lt_XMLTags> t;
         if(last)
         {
-          t=new lt_XMLTags(tag.substr(1,len-1));
+          t=lt_XMLTags::create(tag.substr(1,len-1));
           level[last]->addtag(t);
           if(tag[len-2] != '/')
           {
@@ -292,8 +291,8 @@ lt_XMLTags::init(XMLByteStream &xmlbs)
           char const *n;
           GUTF8String xtag = tag.substr(1,-1); 
           name=tagtoname(xtag, n);
-          ParseValues(n,args);
-          t=this;
+          lt_XMLTags::ParseValues(n,args);
+          t=&root;
           level.append(t);
         }else
         {
@@ -318,6 +317,14 @@ lt_XMLTags::init(XMLByteStream &xmlbs)
   }
 }
 
+void
+lt_XMLTags::init(XMLByteStream &xmlbs)
+{
+  if (!get_count())
+    G_THROW(ERR_MSG("XMLTags.no_GP"));
+  read_elements(xmlbs, *this, name, args);
+}
+
 GPList<lt_XMLTags>
 lt_XMLTags::get_Tags(char const tagname[]) const
 {
@@ -326,37 +333,49 @@ lt_XMLTags::get_Tags(char const tagname[]) const
   return (pos?allTags[pos]:retval);
 }
 
+// Only direct children participate. Traversal order makes the last
+// occurrence of a key win, including duplicates in a later parent.
+static void
+index_children(const GPList<lt_XMLTags> &children, const char *attribute,
+               GMap<GUTF8String, GP<lt_XMLTags> > &index)
+{
+  for (GPosition pos=children; pos; ++pos)
+    {
+      const GP<lt_XMLTags> &child = children[pos];
+      if (!child)
+        continue;
+      const auto &args = child->get_args();
+      GPosition key = args.contains(attribute);
+      if (key)
+        index[args[key]] = child;
+    }
+}
+
 void
-lt_XMLTags::get_Maps(char const tagname[],
-                     char const argn[],
+lt_XMLTags::get_Maps(char const tagname[], char const argn[],
                      GPList<lt_XMLTags> list,
                      GMap<GUTF8String, GP<lt_XMLTags> > &map)
 {
-  for(GPosition pos=list;pos;++pos)
-  {
-    GP<lt_XMLTags> &tag=list[pos];
-    if(tag)
+  for (GPosition pos=list; pos; ++pos)
     {
-      GPosition loc;
-      if((loc=tag->contains(tagname)))
-      {
-        GPList<lt_XMLTags> maps=(GPList<lt_XMLTags> &)((*tag)[loc]);
-        for(GPosition mloc=maps;mloc;++mloc)
+      const GP<lt_XMLTags> &parent = list[pos];
+      if (parent)
         {
-          GP<lt_XMLTags> gtag=maps[mloc];
-          if(gtag)
-          {
-            GMap<GUTF8String,GUTF8String> &args=gtag->args;
-            GPosition gpos;
-            if((gpos=args.contains(argn)))
-            {
-              map[args[gpos]]=gtag;
-            }
-          }
+          GPosition children = parent->contains(tagname);
+          if (children)
+            index_children((*parent)[children], argn, map);
         }
-      }
     }
-  }
+}
+
+static GUTF8String
+opening_tag(const GUTF8String &name, const GMap<GUTF8String,GUTF8String> &args)
+{
+  GUTF8String tag = "<" + name;
+  for (GPosition pos=args; pos; ++pos)
+    tag += GUTF8String(' ') + args.key(pos) + GUTF8String("=\42")
+           + args[pos].toEscaped() + GUTF8String("\42");
+  return tag;
 }
 
 void
@@ -364,11 +383,7 @@ lt_XMLTags::write(ByteStream &bs,bool const top) const
 {
   if(name.length())
   {
-    GUTF8String tag="<"+name;
-    for(GPosition pos=args;pos;++pos)
-    {
-      tag+=GUTF8String(' ')+args.key(pos)+GUTF8String("=\42")+args[pos].toEscaped()+GUTF8String("\42");
-    }
+    GUTF8String tag = opening_tag(name, args);
     GPosition tags=content;
     if(tags||raw.length()) 
     {

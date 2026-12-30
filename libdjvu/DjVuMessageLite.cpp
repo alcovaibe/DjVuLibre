@@ -426,6 +426,101 @@ substitute_fields(const GUTF8String &text,
 }
 
 
+typedef GMap<GUTF8String,GP<lt_XMLTags> > MessageCatalogue;
+
+// The inline value takes precedence over text in the body of the tag.
+static GUTF8String
+message_value(const lt_XMLTags &tag)
+{
+  const auto &args = tag.get_args();
+  GPosition value = args.contains(valuestring);
+  if (value)
+    return args[value];
+
+  const GUTF8String &raw = tag.get_raw();
+  const int newline = raw.search((unsigned long)'\n', 0);
+  const int first = raw.nextNonSpace(0);
+  const int end = raw.firstEndSpace(0);
+  if (newline < 0 || first < 0 || first < newline)
+    return raw.substr(0, end).fromEscaped();
+  return raw.substr(newline+1, end-newline-1).fromEscaped();
+}
+
+static void
+lookup_entry(const MessageCatalogue &catalogue, GUTF8String msgID,
+             GUTF8String &text, GUTF8String &number)
+{
+  if (catalogue.isempty())
+    return;
+#if HAS_CTRL_C_IN_ERR_MSG
+    int start = 0;
+    while (msgID[start] == '\003')
+      start ++;
+    if (start > 0)
+      msgID = msgID.substr(start, msgID.length() - start);
+#endif
+  GPosition pos = catalogue.contains(msgID);
+  if (!pos)
+    return;
+  const GP<lt_XMLTags> tag = catalogue[pos];
+  text = message_value(*tag);
+  const auto &args = tag->get_args();
+  GPosition index = args.contains(numberstring);
+  if (index)
+    number = args[index];
+}
+
+static GUTF8String
+format_message(const MessageCatalogue &catalogue, const GUTF8String &Single_Message,
+               int ending_posn, const GUTF8String &msg_text, const GUTF8String &msg_number)
+{
+  //  Split the parameters.  A tab introduces a plain argument, which
+  //  extends to the next tab or to the end of the string.
+  const unsigned int total = Single_Message.length();
+  DArray<GUTF8String> args;
+  int count = 0;
+  while( (unsigned int)ending_posn < total )
+  {
+    const int start_posn = ending_posn+1;
+    ending_posn = Single_Message.search('\t',start_posn);
+    if( ending_posn < 0 )
+      ending_posn = total;
+    args.touch(count);
+    args[count] = Single_Message.substr(start_posn, ending_posn-start_posn);
+    count += 1;
+  }
+
+  //  Substitute the arguments and the message number in a single pass.
+  GUTF8String result;
+  DArray<char> used;
+  substitute_fields(msg_text, args, count, msg_number, result, used);
+
+  //  Report the arguments that the message did not mention, so that
+  //  information will not be lost.  The argument is substituted into
+  //  the parameter line and is never parsed, so that an argument
+  //  cannot select another message name.
+  for (int i = 1; i < count; i++)
+  {
+    if (used[i])
+      continue;
+    GUTF8String ptext;
+    GUTF8String pnumber;
+    lookup_entry(catalogue, uparameter, ptext, pnumber);
+    if (! ptext.length())
+      ptext = uparameter_default;
+    DArray<GUTF8String> one;
+    one.touch(0);
+    one[0] = args[i];
+    GUTF8String line;
+    DArray<char> dummy;
+    substitute_fields(ptext, one, 1, pnumber, line, dummy);
+    result += "\n" + line;
+  }
+
+  return result;
+}
+
+
 // Expands a single message and inserts the arguments. Single_Message
 // contains no separators (newlines), but includes all the parameters
 // separated by tabs.
@@ -463,101 +558,14 @@ DjVuMessageLite::LookUpSingle( const GUTF8String &Single_Message ) const
     }
   }
 
-  //  Split the parameters.  A tab introduces a plain argument, which
-  //  extends to the next tab or to the end of the string.
-  const unsigned int total = Single_Message.length();
-  DArray<GUTF8String> args;
-  int count = 0;
-  while( (unsigned int)ending_posn < total )
-  {
-    const int start_posn = ending_posn+1;
-    ending_posn = Single_Message.search('\t',start_posn);
-    if( ending_posn < 0 )
-      ending_posn = total;
-    args.touch(count);
-    args[count] = Single_Message.substr(start_posn, ending_posn-start_posn);
-    count += 1;
-  }
-
-  //  Substitute the arguments and the message number in a single pass.
-  GUTF8String result;
-  DArray<char> used;
-  substitute_fields(msg_text, args, count, msg_number, result, used);
-
-  //  Report the arguments that the message did not mention, so that
-  //  information will not be lost.  The argument is substituted into
-  //  the parameter line and is never parsed, so that an argument
-  //  cannot select another message name.
-  for (int i = 1; i < count; i++)
-  {
-    if (used[i])
-      continue;
-    GUTF8String ptext;
-    GUTF8String pnumber;
-    LookUpID(uparameter, ptext, pnumber);
-    if (! ptext.length())
-      ptext = uparameter_default;
-    DArray<GUTF8String> one;
-    one.touch(0);
-    one[0] = args[i];
-    GUTF8String line;
-    DArray<char> dummy;
-    substitute_fields(ptext, one, 1, pnumber, line, dummy);
-    result += "\n" + line;
-  }
-
-  return result;
+  return format_message(Map, Single_Message, ending_posn, msg_text, msg_number);
 }
 
-
-// Looks up the msgID in the file of messages and returns a pointer to
-// the beginning of the translated message, if found; and an empty string
-// otherwise.
 void
-DjVuMessageLite::LookUpID( const GUTF8String &xmsgID,
-                       GUTF8String &message_text,
-                       GUTF8String &message_number ) const
+DjVuMessageLite::LookUpID(const GUTF8String &id, GUTF8String &text,
+                          GUTF8String &number) const
 {
-  if(!Map.isempty())
-  {
-    GUTF8String msgID = xmsgID;
-#if HAS_CTRL_C_IN_ERR_MSG
-    int start = 0;
-    while (msgID[start] == '\003') 
-      start ++;
-    if (start > 0)
-      msgID = msgID.substr(start, msgID.length() - start);
-#endif
-    GPosition pos=Map.contains(msgID);
-    if(pos)
-    {
-      const GP<lt_XMLTags> tag=Map[pos];
-      GPosition valuepos=tag->get_args().contains(valuestring);
-      if(valuepos)
-      {
-        message_text=tag->get_args()[valuepos];
-      }else
-      {
-        const GUTF8String raw(tag->get_raw());
-        const int start_line=raw.search((unsigned long)'\n',0);
-      
-        const int start_text=raw.nextNonSpace(0);
-        const int end_text=raw.firstEndSpace(0);
-        if(start_line<0 || start_text<0 || start_text < start_line)
-        {
-          message_text=raw.substr(0,end_text).fromEscaped();
-        }else
-        {
-          message_text=raw.substr(start_line+1,end_text-start_line-1).fromEscaped();
-        }
-      }
-      GPosition numberpos=tag->get_args().contains(numberstring);
-      if(numberpos)
-      {
-        message_number=tag->get_args()[numberpos];
-      }
-    }
-  }
+  lookup_entry(Map, id, text, number);
 }
 
 
@@ -575,18 +583,20 @@ DjVuMessageLite_LookUp( char *msg_buffer, const unsigned int buffer_size, const 
     strcpy( msg_buffer, converted );
 }
 
+static void
+load_catalogue(const GP<ByteStream> &bs, MessageCatalogue &catalogue)
+{
+  const GP<lt_XMLTags> root = lt_XMLTags::create(bs);
+  const GPList<lt_XMLTags> bodies = root->get_Tags(bodystring);
+  if (!bodies.isempty())
+    lt_XMLTags::get_Maps(messagestring, namestring, bodies, catalogue);
+}
+
 void
 DjVuMessageLite::AddByteStream(const GP<ByteStream> &bs)
 {
-  const GP<lt_XMLTags> gtags(lt_XMLTags::create(bs));
-  lt_XMLTags &tags=*gtags;
-  GPList<lt_XMLTags> Bodies=tags.get_Tags(bodystring);
-  if(! Bodies.isempty())
-  {
-    lt_XMLTags::get_Maps(messagestring,namestring,Bodies,Map);
-  }
+  load_catalogue(bs, Map);
 }
-
 
 
 #ifdef HAVE_NAMESPACES

@@ -632,6 +632,12 @@ GLParser::print(ByteStream &str, int compact)
   print_annotation_list(list, str, compact);
 }
 
+static bool
+named_annotation(const GLObject &item, const char *name)
+{
+  return item.get_type() == GLObject::LIST && item.get_name() == name;
+}
+
 static GP<GLObject>
 find_annotation(const GPList<GLObject> &items, const char *name, bool last)
 {
@@ -639,7 +645,7 @@ find_annotation(const GPList<GLObject> &items, const char *name, bool last)
   for (GPosition pos = items; pos; ++pos)
     {
       const GP<GLObject> &item = items[pos];
-      if (item->get_type() == GLObject::LIST && item->get_name() == name)
+      if (named_annotation(*item, name))
         {
           result = item;
           if (!last)
@@ -731,27 +737,35 @@ DjVuANT::writeParam(ByteStream &str_out) const
   str_out.writestring(get_paramtags());
 }
 
-GUTF8String
-DjVuANT::get_xmlmap(const GUTF8String &name,const int height) const
+// Keep the stream writer incremental, using the same fragments as the
+// in-memory version, including the escaped name and trailing newline.
+template<class Emit>
+static void
+emit_annotation_map(const GPList<GMapArea> &areas, const GUTF8String &name,
+                    int height, Emit emit)
 {
-  GUTF8String retval("<MAP name=\""+name.toEscaped()+"\" >\n");
-  for(GPosition pos(map_areas);pos;++pos)
-  {
-    retval+=map_areas[pos]->get_xmltag(height);
-  }
-  return retval+"</MAP>\n";
+  emit("<MAP name=\""+name.toEscaped()+"\" >\n");
+  for (GPosition pos = areas; pos; ++pos)
+    emit(areas[pos]->get_xmltag(height));
+  emit(GUTF8String("</MAP>\n"));
+}
+
+GUTF8String
+DjVuANT::get_xmlmap(const GUTF8String &name, const int height) const
+{
+  GUTF8String result;
+  emit_annotation_map(map_areas, name, height, [&](const GUTF8String &part) {
+    result += part;
+  });
+  return result;
 }
 
 void
-DjVuANT::writeMap(
-  ByteStream &str_out,const GUTF8String &name,const int height) const
+DjVuANT::writeMap(ByteStream &out, const GUTF8String &name, const int height) const
 {
-  str_out.writestring("<MAP name=\""+name.toEscaped()+"\" >\n");
-  for(GPosition pos(map_areas);pos;++pos)
-  {
-    str_out.writestring(GUTF8String(map_areas[pos]->get_xmltag(height)));
-  }
-  str_out.writestring(GUTF8String("</MAP>\n"));
+  emit_annotation_map(map_areas, name, height, [&](const GUTF8String &part) {
+    out.writestring(part);
+  });
 }
 
 GUTF8String
@@ -867,126 +881,64 @@ DjVuANT::cvt_color(const char * color, unsigned long int def)
    return color_rgb;
 }
 
+// A scalar option uses the last matching list. A malformed value only
+// resets that option, including a single axis of an alignment pair.
+template<class Value, class Convert>
+static Value
+read_option(GLParser &parser, const char *tag, int arity, int index,
+            Value fallback, Convert convert)
+{
+  G_TRY {
+    GP<GLObject> obj = parser.get_object(tag);
+    if (obj && obj->get_list().size() == arity)
+      {
+        const GUTF8String value = (*obj)[index]->get_symbol();
+        DEBUG_MSG(tag << "='" << value << "'\n");
+        return convert(value);
+      }
+  } G_CATCH_ALL {} G_ENDCATCH;
+  return fallback;
+}
+
+static int
+option_index(const GUTF8String &value, const char *const *names, int count)
+{
+  for (int i = 0; i < count; ++i)
+    if (value == names[i])
+      return i;
+  return 0;
+}
+
+static int
+parse_zoom(const GUTF8String &zoom)
+{
+  const int preset = option_index(zoom, zoom_strings, zoom_strings_size);
+  if (preset)
+    return -preset;
+  if (zoom[0] != 'd')
+    G_THROW(ERR_MSG("DjVuAnno.bad_zoom"));
+  return zoom.substr(1, zoom.length()).toInt();
+}
+
 unsigned long int
-DjVuANT::get_bg_color(GLParser & parser)
+DjVuANT::get_bg_color(GLParser &parser)
 {
-  unsigned long retval=default_bg_color;
-  DEBUG_MSG("DjVuANT::get_bg_color(): getting background color ...\n");
-  DEBUG_MAKE_INDENT(3);
-  G_TRY
-  {
-    GP<GLObject> obj=parser.get_object(BACKGROUND_TAG);
-    if (obj && obj->get_list().size()==1)
-    {
-      GUTF8String color=(*obj)[0]->get_symbol();
-      DEBUG_MSG("color='" << color << "'\n");
-      retval=cvt_color(color, 0xffffff);
-    }
-#ifndef NDEBUG
-    if(retval == default_bg_color)
-    {
-      DEBUG_MSG("can't find any.\n");
-    }
-#endif // NDEBUG
-  } G_CATCH_ALL {} G_ENDCATCH;
-#ifndef NDEBUG
-  if(retval == default_bg_color)
-  {
-    DEBUG_MSG("resetting color to 0xffffffff (UNSPEC)\n");
-  }
-#endif // NDEBUG
-  return retval;
+  return read_option(parser, BACKGROUND_TAG, 1, 0, default_bg_color,
+                     [](const GUTF8String &color) { return cvt_color(color, 0xffffff); });
 }
 
 int
-DjVuANT::get_zoom(GLParser & parser)
-      // Returns:
-      //   <0 - special zoom (like ZOOM_STRETCH)
-      //   =0 - not set
-      //   >0 - numeric zoom (%%)
+DjVuANT::get_zoom(GLParser &parser)
 {
-  int retval=ZOOM_UNSPEC;
-  DEBUG_MSG("DjVuANT::get_zoom(): getting zoom factor ...\n");
-  DEBUG_MAKE_INDENT(3);
-  G_TRY
-  {
-    GP<GLObject> obj=parser.get_object(ZOOM_TAG);
-    if (obj && obj->get_list().size()==1)
-    {
-      const GUTF8String zoom((*obj)[0]->get_symbol());
-      DEBUG_MSG("zoom='" << zoom << "'\n");
-     
-      for(int i=0;(i<zoom_strings_size);++i)
-      {
-        if(zoom == zoom_strings[i])
-        {
-          retval=(-i);
-          break;
-        }
-      }
-      if(retval == ZOOM_UNSPEC)
-      {
-        if (zoom[0]!='d')
-        {
-          G_THROW( ERR_MSG("DjVuAnno.bad_zoom") );
-        }else
-        {
-          retval=zoom.substr(1, zoom.length()).toInt(); //atoi((const char *) zoom+1);
-        }
-      }
-    }
-#ifndef NDEBUG
-    if(retval == ZOOM_UNSPEC)
-    {
-      DEBUG_MSG("can't find any.\n");
-    }
-#endif // NDEBUG
-  } G_CATCH_ALL {} G_ENDCATCH;
-#ifndef NDEBUG
-  if(retval == ZOOM_UNSPEC)
-  {
-    DEBUG_MSG("resetting zoom to 0 (UNSPEC)\n");
-  }
-#endif // NDEBUG
-  return retval;
+  return read_option(parser, ZOOM_TAG, 1, 0, int(ZOOM_UNSPEC), parse_zoom);
 }
 
 int
-DjVuANT::get_mode(GLParser & parser)
+DjVuANT::get_mode(GLParser &parser)
 {
-  int retval=MODE_UNSPEC;
-  DEBUG_MSG("DjVuAnt::get_mode(): getting default mode ...\n");
-  DEBUG_MAKE_INDENT(3);
-  G_TRY
-  {
-    GP<GLObject> obj=parser.get_object(MODE_TAG);
-    if (obj && obj->get_list().size()==1)
-    {
-      const GUTF8String mode((*obj)[0]->get_symbol());
-      DEBUG_MSG("mode='" << mode << "'\n");
-      for(int i=0;(i<mode_strings_size);++i)
-      {
-        if(mode == mode_strings[i])
-        {
-          retval=i;
-          break;
-        }
-      }
-    }
-#ifndef NDEBUG
-    if(retval == MODE_UNSPEC)
-    {
-      DEBUG_MSG("can't find any.\n");
-    }
-#endif // NDEBUG
-  } G_CATCH_ALL {} G_ENDCATCH;
-#ifndef NDEBUG
-  if(retval == MODE_UNSPEC)
-  {
-    DEBUG_MSG("resetting mode to MODE_UNSPEC\n");
-  }
-#endif // NDEBUG
-  return retval;
+  return read_option(parser, MODE_TAG, 1, 0, int(MODE_UNSPEC), [](const GUTF8String &mode) {
+    return option_index(mode, mode_strings, mode_strings_size);
+  });
 }
 
 static inline DjVuANT::alignment
@@ -1026,145 +978,72 @@ legal_valign(const int i)
 }
 
 DjVuANT::alignment
-DjVuANT::get_hor_align(GLParser & parser)
+DjVuANT::get_hor_align(GLParser &parser)
 {
-  DEBUG_MSG("DjVuAnt::get_hor_align(): getting hor page alignemnt ...\n");
-  DEBUG_MAKE_INDENT(3);
-  alignment retval=ALIGN_UNSPEC;
-  G_TRY
-  {
-    GP<GLObject> obj=parser.get_object(ALIGN_TAG);
-    if (obj && obj->get_list().size()==2)
-    {
-      const GUTF8String align((*obj)[0]->get_symbol());
-      DEBUG_MSG("hor_align='" << align << "'\n");
-      
-      for(int i=(int)ALIGN_UNSPEC;(i<align_strings_size);++i)
-      {
-        const alignment j=legal_halign(i);
-        if((i == (int)j)&&(align == align_strings[i]))
-        {
-          retval=j;
-          break;
-        }
-      }
-    }
-#ifndef NDEBUG
-    if(retval == ALIGN_UNSPEC)
-    {
-      DEBUG_MSG("can't find any.\n");
-    }
-#endif // NDEBUG
-  } G_CATCH_ALL {} G_ENDCATCH;
-#ifndef NDEBUG
-  if(retval == ALIGN_UNSPEC)
-  {
-    DEBUG_MSG("resetting alignment to ALIGN_UNSPEC\n");
-  }
-#endif // NDEBUG
-  return retval;
+  return read_option(parser, ALIGN_TAG, 2, 0, ALIGN_UNSPEC, [](const GUTF8String &align) {
+    return legal_halign(option_index(align, align_strings, align_strings_size));
+  });
 }
 
 DjVuANT::alignment
-DjVuANT::get_ver_align(GLParser & parser)
+DjVuANT::get_ver_align(GLParser &parser)
 {
-  DEBUG_MSG("DjVuAnt::get_ver_align(): getting vert page alignemnt ...\n");
-  DEBUG_MAKE_INDENT(3);
-  alignment retval=ALIGN_UNSPEC;
-  G_TRY
-  {
-    GP<GLObject> obj=parser.get_object(ALIGN_TAG);
-    if (obj && obj->get_list().size()==2)
+  return read_option(parser, ALIGN_TAG, 2, 1, ALIGN_UNSPEC, [](const GUTF8String &align) {
+    return legal_valign(option_index(align, align_strings, align_strings_size));
+  });
+}
+
+// Repeated records are processed in file order. A bad record ends only
+// its own processing. Returning true stops after the first usable record.
+template<class Visit>
+static void
+visit_annotations(GLParser &parser, const char *name, Visit visit)
+{
+  const GPList<GLObject> &list = parser.get_list();
+  for (GPosition pos = list; pos; ++pos)
     {
-      const GUTF8String align((*obj)[1]->get_symbol());
-      DEBUG_MSG("ver_align='" << align << "'\n");
-      for(int i=(int)ALIGN_UNSPEC;(i<align_strings_size);++i)
-      {
-        const alignment j=legal_valign(i);
-        if((i == (int)j)&&(align == align_strings[i]))
+      GLObject &record = *list[pos];
+      if (named_annotation(record, name))
         {
-          retval=j;
-          break;
+          G_TRY {
+            if (visit(record))
+              break;
+          } G_CATCH_ALL {} G_ENDCATCH;
         }
-      }
     }
-#ifndef NDEBUG
-    if(retval == ALIGN_UNSPEC)
-    {
-      DEBUG_MSG("can't find any.\n");
-    }
-#endif // NDEBUG
-  } G_CATCH_ALL {} G_ENDCATCH;
-#ifndef NDEBUG
-  if(retval == ALIGN_UNSPEC)
-  {
-    DEBUG_MSG("resetting alignment to ALIGN_UNSPEC\n");
-  }
-#endif // NDEBUG
-  return retval;
 }
 
 GMap<GUTF8String, GUTF8String>
-DjVuANT::get_metadata(GLParser & parser)
+DjVuANT::get_metadata(GLParser &parser)
 {
-  DEBUG_MSG("DjVuANT::get_metadata(): forming and returning metadata table\n");
-  DEBUG_MAKE_INDENT(3);
-  
-  GMap<GUTF8String, GUTF8String> mdata;
-  
-  GPList<GLObject> list=parser.get_list();
-  for(GPosition pos=list;pos;++pos)
-    {
-      GLObject & obj=*list[pos];
-      if (obj.get_type()==GLObject::LIST && obj.get_name()==METADATA_TAG)  
-        { 
-          G_TRY 
-            {
-              for(int obj_num=0;obj_num<obj.get_list().size();obj_num++)
-                {
-                  GLObject & el=*obj[obj_num];
-                  const int type = el.get_type();
-                  if (type == GLObject::LIST)
-                    { 
-                      const GUTF8String & name=el.get_name();  
-                      mdata[name]=(el[0])->get_string();
-                    }
-                }
-            } 
-          G_CATCH_ALL { } G_ENDCATCH;
-        }
-    }
-  return mdata;
+  GMap<GUTF8String, GUTF8String> result;
+  visit_annotations(parser, METADATA_TAG, [&](GLObject &record) {
+    for (int i = 0; i < record.get_list().size(); ++i)
+      {
+        GLObject &item = *record[i];
+        if (item.get_type() == GLObject::LIST)
+          {
+            const GUTF8String name = item.get_name();
+            result[name] = item[0]->get_string();
+          }
+      }
+    return false;
+  });
+  return result;
 }
 
 GUTF8String
-DjVuANT::get_xmpmetadata(GLParser & parser)
+DjVuANT::get_xmpmetadata(GLParser &parser)
 {
-  DEBUG_MSG("DjVuANT::get_xmpmetadata(): returning xmp metadata string\n");
-  DEBUG_MAKE_INDENT(3);
-  
   GUTF8String xmp;
-  GPList<GLObject> list=parser.get_list();
-  for(GPosition pos=list;pos;++pos)
-    {
-      GLObject &obj = *list[pos];
-      if (obj.get_type()==GLObject::LIST && obj.get_name()==XMP_TAG)  
-        { 
-          G_TRY 
-            {
-              if (obj.get_list().size() >= 1)
-                {
-                  GLObject &el = *obj[0];
-                  xmp = el.get_string();
-                  break;
-                }
-            } 
-          G_CATCH_ALL { } G_ENDCATCH;
-        }
-    }
+  visit_annotations(parser, XMP_TAG, [&](GLObject &record) {
+    if (!record.get_list().size())
+      return false;
+    xmp = record[0]->get_string();
+    return true;
+  });
   return xmp;
 }
-
 
 static GP<GMapArea>
 annotation_shape(GLObject &shape)
@@ -1277,43 +1156,33 @@ annotation_link(GLObject &obj)
 GPList<GMapArea>
 DjVuANT::get_map_areas(GLParser &parser)
 {
-  DEBUG_MSG("DjVuANT::get_map_areas(): forming and returning back list of map areas\n");
-  DEBUG_MAKE_INDENT(3);
-  GPList<GMapArea> map_areas;
-  GPList<GLObject> list = parser.get_list();
-  for (GPosition pos=list; pos; ++pos)
+  GPList<GMapArea> areas;
+  visit_annotations(parser, GMapArea::MAPAREA_TAG, [&](GLObject &record) {
+    GP<GMapArea> area = annotation_link(record);
+    if (area)
+      areas.append(area);
+    return false;
+  });
+  return areas;
+}
+
+static void
+erase_annotations(GPList<GLObject> &items, const char *name)
+{
+  GPosition next = items;
+  while (next)
     {
-      GLObject &obj = *list[pos];
-      if (obj.get_type() == GLObject::LIST && obj.get_name() == GMapArea::MAPAREA_TAG)
-        {
-          // A malformed map area must not discard other links on the page.
-          G_TRY {
-            GP<GMapArea> area = annotation_link(obj);
-            if (area)
-              map_areas.append(area);
-          } G_CATCH_ALL {} G_ENDCATCH;
-        }
+      GPosition current = next;
+      ++next;
+      if (named_annotation(*items[current], name))
+        items.del(current);
     }
-  DEBUG_MSG("map area list size = " << list.size() << "\n");
-  return map_areas;
 }
 
 void
-DjVuANT::del_all_items(const char * name, GLParser & parser)
+DjVuANT::del_all_items(const char *name, GLParser &parser)
 {
-   GPList<GLObject> & list=parser.get_list();
-   GPosition pos=list;
-   while(pos)
-   {
-      GLObject & obj=*list[pos];
-      if (obj.get_type()==GLObject::LIST &&
-	  obj.get_name()==name)
-      {
-	 GPosition this_pos=pos;
-	 ++pos;
-	 list.del(this_pos);
-      } else ++pos;
-   }
+  erase_annotations(parser.get_list(), name);
 }
 
 static const char *
@@ -1322,6 +1191,18 @@ alignment_name(DjVuANT::alignment value)
   if (value < DjVuANT::ALIGN_UNSPEC || value >= align_strings_size)
     return align_strings[DjVuANT::ALIGN_UNSPEC];
   return align_strings[value];
+}
+
+static GUTF8String
+print_annotations(GLParser &parser)
+{
+  GP<ByteStream> stream = ByteStream::create();
+  parser.print(*stream, 1);
+  GUTF8String text;
+  const int size = stream->size();
+  stream->seek(0);
+  stream->read(text.getbuf(size), size);
+  return text;
 }
 
 GUTF8String
@@ -1401,14 +1282,7 @@ DjVuANT::encode_raw(void) const
        GUTF8String mapareabuffer = map_areas[pos]->print();
        parser.parse(mapareabuffer);
      }
-   GP<ByteStream> gstr=ByteStream::create();
-   ByteStream &str=*gstr;
-   parser.print(str, 1);
-   GUTF8String ans;
-   int size = str.size();
-   str.seek(0);
-   str.read(ans.getbuf(size), size);
-   return ans;
+   return print_annotations(parser);
 }
 
 bool
