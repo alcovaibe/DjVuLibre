@@ -81,7 +81,12 @@ EXTRA_DIST += tests/master2/save-job.c
 EXTRA_DIST += tests/master2/xml-session.cpp
 
 check_PROGRAMS = tests/master2/decoder-limits tests/master2/field-groups \
- tests/master2/page-operations tests/master2/override-dispatch
+ tests/master2/page-operations tests/master2/override-dispatch \
+ tests/master2/header-dispatch
+
+tests_master2_header_dispatch_SOURCES = tests/master2/header-dispatch.cpp
+tests_master2_header_dispatch_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_header_dispatch_LDADD = libdjvu/libdjvulibre.la
 
 tests_master2_override_dispatch_SOURCES = tests/master2/override-dispatch.cpp
 tests_master2_override_dispatch_CPPFLAGS = -I$(top_srcdir)/libdjvu
@@ -105,6 +110,7 @@ check-local: $(check_PROGRAMS)
 	  ./tests/master2/field-groups$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  ./tests/master2/page-operations$(EXEEXT) "$(abs_top_srcdir)/doc/lizard2002.djvu" || exit 1; \
 	  ./tests/master2/override-dispatch$(EXEEXT) || exit 1; \
+	  ./tests/master2/header-dispatch$(EXEEXT) || exit 1; \
 	  $(SHELL) "$(top_srcdir)/tests/master2/build-check.sh" \
 	    "$(abs_top_builddir)" "$(abs_top_srcdir)" "$(EXEEXT)"; \
 	else \
