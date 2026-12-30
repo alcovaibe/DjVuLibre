@@ -1255,6 +1255,26 @@ DDJVUAPI void
 ddjvu_format_set_y_direction(ddjvu_format_t *format, int top_to_bottom);
 
 
+/* ddjvu_format_set_subpixel --- master2 extension
+   Selects the physical stripe order from left to right on the display,
+   independently of byte order and page rotation. Default is NONE.
+   Applies to bitmap layers rendered by ddjvu_page_render into RGB24 or
+   BGR24. Color pixmaps and thumbnails keep their ordinary rendering.
+   Use only at the final display resolution. Returns FALSE for unsupported
+   settings and leaves the previous setting unchanged. */
+
+#define DDJVUAPI_HAS_SUBPIXEL 1
+
+typedef enum {
+  DDJVU_SUBPIXEL_NONE = 0,
+  DDJVU_SUBPIXEL_RGB,
+  DDJVU_SUBPIXEL_BGR
+} ddjvu_subpixel_t;
+
+DDJVUAPI int
+ddjvu_format_set_subpixel(ddjvu_format_t *format, ddjvu_subpixel_t order);
+
+
 /* ddjvu_format_set_ditherbits ---
    Specifies the final depth of the image on the screen.
    This is used to decide which dithering algorithm should be used.

@@ -61,6 +61,7 @@
 #endif
 
 #include <stddef.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -2053,6 +2054,7 @@ struct DJVUNS ddjvu_format_s
   char ditherbits;
   bool rtoptobottom;
   bool ytoptobottom;
+  ddjvu_subpixel_t subpixel;
 };
 
 static ddjvu_format_t *
@@ -2071,6 +2073,7 @@ ddjvu_format_create(ddjvu_format_style_t style,
   fmt->style = style;  
   fmt->rtoptobottom = false;
   fmt->ytoptobottom = false;
+  fmt->subpixel = DDJVU_SUBPIXEL_NONE;
   fmt->gamma = 2.2;
   fmt->white = GPixel::WHITE;
   // Ditherbits
@@ -2152,6 +2155,22 @@ void
 ddjvu_format_set_y_direction(ddjvu_format_t *format, int top_to_bottom)
 {
   format->ytoptobottom = !! top_to_bottom;
+}
+
+int
+ddjvu_format_set_subpixel(ddjvu_format_t *format, ddjvu_subpixel_t order)
+{
+  if (!format)
+    return FALSE;
+  if (order != DDJVU_SUBPIXEL_NONE)
+    {
+      if (order != DDJVU_SUBPIXEL_RGB && order != DDJVU_SUBPIXEL_BGR)
+        return FALSE;
+      if (format->style != DDJVU_FORMAT_RGB24 && format->style != DDJVU_FORMAT_BGR24)
+        return FALSE;
+    }
+  format->subpixel = order;
+  return TRUE;
 }
 
 void
@@ -2416,6 +2435,63 @@ fmt_convert(GBitmap *bm, const ddjvu_format_t *fmt, char *buffer, int rowsize)
     }
 }
 
+// Work in display coordinates. DjVuImage maps the sampling grid back
+// through the page rotation. Test the whole page limit, not the tile
+// size, so a change of tile boundaries cannot change the render path.
+static GP<GBitmap>
+render_mask(DjVuImage *img, const GRect &rect, const GRect &all,
+            const ddjvu_format_t *fmt, int &offset)
+{
+  const int w = all.width(), h = all.height();
+  if (fmt->subpixel == DDJVU_SUBPIXEL_NONE ||
+      w <= 0 || w > 65535/3 || h <= 0 || h > 65535 || h > INT_MAX/(3*w) ||
+      rect.isempty() || !all.contains(rect))
+    return img->get_bitmap(rect, all);
+
+  // Fetch two extra samples at each interior tile edge for the filter.
+  offset = rect.xmin == all.xmin ? 0 : 2;
+  const int right = rect.xmax == all.xmax ? 0 : 2;
+  const GRect samples(3*(rect.xmin-all.xmin)-offset, rect.ymin-all.ymin,
+                      3*rect.width()+offset+right, rect.height());
+  return img->get_bitmap(samples, GRect(0, 0, 3*w, h));
+}
+
+static void
+fmt_subpixel(const GBitmap &bm, int offset, int width, const ddjvu_format_t *fmt,
+             char *buffer, unsigned long rowsize)
+{
+  const int h = bm.rows(), last = bm.columns()-1;
+  // Overlapping JB2 shapes can add more ink than one full sample.
+  const int maxink = bm.get_grays()-1;
+  const int scale = 9*maxink;
+  unsigned char coverage[256];
+  for (int i=0; i<256; ++i)
+    coverage[i] = i < maxink ? i : maxink;
+  const bool rgb = fmt->style == DDJVU_FORMAT_RGB24;
+  const bool reverse = rgb != (fmt->subpixel == DDJVU_SUBPIXEL_RGB);
+  const GPixel &white = fmt->white;
+  const int paper[3] = { rgb ? white.r : white.b, white.g, rgb ? white.b : white.r };
+  for (int y=0; y<h; ++y)
+    {
+      const unsigned char *p = bm[fmt->rtoptobottom ? h-1-y : y];
+      unsigned char *dst = (unsigned char *)buffer + (size_t)y*rowsize;
+      // Two cascaded three-sample boxes give each color equal
+      // weight over the footprint. Replicate the outer page samples.
+      int a = coverage[p[0]], b = coverage[p[offset ? 1 : 0]];
+      int c = coverage[p[offset]], d = coverage[p[offset+1]];
+      for (int x=0; x<3*width; ++x)
+        {
+          const int i = x+offset+2;
+          const int e = coverage[p[i < last ? i : last]];
+          const int ink = a + 2*b + 3*c + 2*d + e;
+          const int channel = reverse ? 2-x%3 : x%3;
+          const int v = paper[channel];
+          dst[x-x%3+channel] = v - (ink*v + scale/2)/scale;
+          a = b; b = c; c = d; d = e;
+        }
+    }
+}
+
 static void
 fmt_dither(GPixmap *pm, const ddjvu_format_t *fmt, int x, int y)
 {
@@ -2443,6 +2519,7 @@ ddjvu_page_render(ddjvu_page_t *page,
     {
       GP<GPixmap> pm;
       GP<GBitmap> bm;
+      int subpixel_offset = -1;
       GRect prect, rrect;
       rect2grect(pagerect, prect);
       rect2grect(renderrect, rrect);
@@ -2462,15 +2539,15 @@ ddjvu_page_render(ddjvu_page_t *page,
             case DDJVU_RENDER_COLOR:
               pm = img->get_pixmap(rrect,prect, format->gamma,format->white);
               if (! pm) 
-                bm = img->get_bitmap(rrect,prect);
+                bm = render_mask(img, rrect, prect, format, subpixel_offset);
               break;
             case DDJVU_RENDER_BLACK:
-              bm = img->get_bitmap(rrect,prect);
+              bm = render_mask(img, rrect, prect, format, subpixel_offset);
               if (! bm)
                 pm = img->get_pixmap(rrect,prect, format->gamma,format->white);
               break;
             case DDJVU_RENDER_MASKONLY:
-              bm = img->get_bitmap(rrect,prect);
+              bm = render_mask(img, rrect, prect, format, subpixel_offset);
               break;
             case DDJVU_RENDER_COLORONLY:
               pm = img->get_pixmap(rrect,prect, format->gamma,format->white);
@@ -2481,7 +2558,7 @@ ddjvu_page_render(ddjvu_page_t *page,
             case DDJVU_RENDER_FOREGROUND:
               pm = img->get_fg_pixmap(rrect,prect, format->gamma,format->white);
               if (! pm) 
-                bm = img->get_bitmap(rrect,prect);
+                bm = render_mask(img, rrect, prect, format, subpixel_offset);
               break;
             }
         }
@@ -2495,7 +2572,10 @@ ddjvu_page_render(ddjvu_page_t *page,
         }
       else if (bm)
         {
-          fmt_convert(bm, format, imagebuffer, rowsize);
+          if (subpixel_offset >= 0)
+            fmt_subpixel(*bm, subpixel_offset, rrect.width(), format, imagebuffer, rowsize);
+          else
+            fmt_convert(bm, format, imagebuffer, rowsize);
           return 1;
         }
     }
