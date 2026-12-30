@@ -170,8 +170,10 @@ decode_child_name(const GUTF8String &name, int &number)
   if (colon>=0)
     short_name=short_name.substr(colon+1,(unsigned int)-1);
 
-  for(int i=short_name.length();i<4;i++)
-    short_name.setat(i, ' ');
+  // Match the space padding used by store_chunk_id without truncating queries.
+  const unsigned int length = short_name.length();
+  if (length < 4)
+    short_name += GUTF8String("    ", 4 - length);
 
   DEBUG_MSG("short_name='" << short_name << "'\n");
   DEBUG_MSG("number=" << number << "\n");

@@ -115,6 +115,38 @@ void child_deletion()
         "unrelated sibling survives first and last deletion");
 }
 
+void short_ids()
+{
+  GP<GIFFManager> tree = GIFFManager::create("FORM:TEST");
+  tree->add_chunk("", leaf("X", 'a'));
+  GP<GIFFChunk> root = tree->get_chunk(".TEST");
+  check(root->get_chunk("X") && root->get_chunk("X")->get_name() == "X   " &&
+        root->get_chunks_number("X") == 1, "one-byte child ID");
+  tree->add_chunk("FORM:AB", leaf("XYZ", 'b'));
+  tree->add_chunk("AB  ", leaf("X", 'c'));
+  tree->add_chunk("AB", leaf("X   ", 'd'));
+  check(tree->get_chunks_number(".TEST.AB") == 1 &&
+        tree->get_chunks_number("AB.X") == 2 &&
+        tree->get_chunks_number("AB  .X   ") == 2, "padded and unpadded paths");
+
+  TArray<char> bytes;
+  tree->save_file(bytes);
+  GP<GIFFManager> loaded = GIFFManager::create();
+  loaded->load_file(bytes);
+  int position = -1;
+  GP<GIFFChunk> second = loaded->get_chunk(".TEST.FORM:AB.X[1]", &position);
+  check(second && position == 2 && second->get_data()[0] == 'd',
+        "short indexed ID after reload");
+  loaded->del_chunk("AB.X[1]");
+  check(loaded->get_chunks_number("AB.X   ") == 1 &&
+        !loaded->get_chunk("AB.X[1]") && !loaded->get_chunk("AB.Y"),
+        "missing short IDs");
+  expect_error([&] { loaded->del_chunk("AB.X[1]"); }, "GIFFManager.no_chunk");
+  GP<GIFFChunk> other = loaded->get_chunk("AB.XYZ");
+  check(other && other->get_name() == "XYZ " && !loaded->get_chunk("AB.XYZ Z"),
+        "pad short IDs without truncating longer selectors");
+}
+
 void property_order()
 {
   GP<GIFFManager> tree = GIFFManager::create("FORM:TEST");
@@ -142,12 +174,13 @@ int main()
 {
   G_TRY {
     paths_and_io();
+    short_ids();
     child_deletion();
     property_order();
   } G_CATCH(ex) {
     std::fprintf(stderr, "%s\n", ex.get_cause());
     return 1;
   } G_ENDCATCH;
-  std::puts("PASS IFF paths, repeated chunks, property order and binary data");
+  std::puts("PASS IFF paths, short IDs, deletion, property order and binary data");
   return 0;
 }
