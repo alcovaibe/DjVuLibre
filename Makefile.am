@@ -237,3 +237,5 @@ endif
 EXTRA_DIST += docs/master2/sanitizers.md tests/master2/sanitizers.py
 
 EXTRA_DIST += docs/master2/sbom.md tests/master2/sbom.py
+
+EXTRA_DIST += docs/master2/sandboxing.md tests/master2/sandbox-read.py

@@ -155,6 +155,9 @@ grayscale output with and without these limits. Large legitimate pages may
 exceed them. CPU time does not limit wall time. This wrapper provides no
 sandbox. Its limits apply independently of the [library checks](p0.md).
 
+For optional namespace isolation, see [the Linux sandbox reader](sandboxing.md).
+It fails closed when the host does not support the required namespaces.
+
 ## Local sanitizer builds
 
 Use the [ASan, UBSan and LSan driver](sanitizers.md) in a separate Linux build.
