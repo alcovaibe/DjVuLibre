@@ -1436,7 +1436,7 @@ DjVuImage::writeXMLPage(ByteStream &str_out, const GURL &doc_url, int flags,
   if(doc_url.is_valid() && !doc_url.is_empty() && (doc_url != url))
   {
     str_out.writestring(Object+doc_url.get_string());
-    page_param="<PARAM name=\"PAGE\" value=\""+pagename+"\" />\n";
+    page_param="<PARAM name=\"PAGE\" value=\""+pagename.toEscaped()+"\" />\n";
   }else
   {
     str_out.writestring(Object+doc_url.get_string());

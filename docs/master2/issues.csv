@@ -22,7 +22,7 @@ github,sourceforge,status_at_source,source_updated_utc,area,master2_state,priori
 22,feature-requests/84,open,2015-12-04,viewer,external,,
 23,feature-requests/85,open,2015-12-04,viewer,external,,
 24,feature-requests/91,open,2016-07-16,annotations,partial,P2,
-25,bugs/279,open,2017-04-26,xml,not-reproduced,P2,
+25,bugs/279,open,2017-04-26,xml,tested,P2,
 26,feature-requests/92,open,2017-10-09,viewer,external,,
 27,feature-requests/94,open,2018-09-29,annotations,partial,P3,
 28,feature-requests/95,open,2018-10-10,cli,partial,P3,

@@ -227,6 +227,15 @@ for specifying the gamma correction factor (normally 2.2), and
 .B DPI
 for specifying the page resolution.
 
+.PP
+The PAGE value is the exact page component ID, as listed by
+.BR "djvused -e ls" .
+An exact ID takes precedence even if it consists only of digits.
+Otherwise a positive page number counts from one.
+Omitting PAGE selects the first page.
+The MAP name associates a hyperlink map with an object and never
+selects a document page.
+Use XML escaping for special characters in IDs.
 .SS HIDDENTEXT Elements
 The 
 .B HIDDENTEXT

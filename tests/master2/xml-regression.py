@@ -119,6 +119,39 @@ class XMLRoundTrip(unittest.TestCase):
         self.assertEqual([(node.text, node.get("coords")) for node in restored.iter("WORD")],
                          expected)
 
+    def test_page_parameter(self):
+        """#25. An exported numeric ID takes precedence over a positional number."""
+        names = ["200", "1", "a & b.djvu", "Тест.djvu"]
+        for name in names:
+            self.blank(name)
+        self.tool("djvm", "-c", "pages.djvu", *names)
+        self.set_text("pages.djvu", "".join(
+            f'select {i}\nset-txt\n(page 0 0 16 16 (line 1 1 15 15 "text-{i}"))\n.\n'
+            for i in range(1, 5)))
+        xml = self.export("pages.djvu", "--with-text")
+        body = xml.find("BODY")
+        objects = body.findall("OBJECT")
+        params = [obj.find("PARAM[@name='PAGE']") for obj in objects]
+        self.assertEqual([p.get("value") for p in params], names)
+        for fallback in (False, True):
+            if fallback:
+                params[2].set("value", "3")
+                params[3].set("value", "4")
+            body[:] = objects[::-1]
+            xml.write(self.work / "edited.xml", encoding="utf-8", xml_declaration=True)
+            self.tool("djvused", "-s", "-e", "remove-txt", "pages.djvu")
+            self.tool("djvuxmlparser", "edited.xml")
+            for number in range(1, 5):
+                self.assertEqual(self.tool("djvutxt", f"--page={number}", "pages.djvu").decode().strip(),
+                                 f"text-{number}")
+        for invalid in ("0", "999", "missing.djvu"):
+            params[3].set("value", invalid)
+            xml.write(self.work / "edited.xml", encoding="utf-8", xml_declaration=True)
+            result = subprocess.run([prefix / "bin/djvuxmlparser", "edited.xml"], cwd=self.work,
+                                    env=self.env, stderr=subprocess.PIPE, timeout=30)
+            self.assertGreater(result.returncode, 0)
+            self.assertTrue(result.stderr)
+
     def test_word_and_page_identity(self):
         """#12 and #25. Match hyphenated words to page IDs independently of map names."""
         pages = ["web1990gard_p173.djvu", "web1990gard_p174.djvu"]

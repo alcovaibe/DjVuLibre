@@ -68,6 +68,7 @@
 #include "ByteStream.h"
 #include "GOS.h"
 #include "DjVuDocument.h"
+#include "DjVmDir.h"
 #include "DjVuText.h"
 #include "DjVuAnno.h"
 #include "DjVuFile.h"
@@ -562,24 +563,37 @@ lt_XMLParser::Impl::get_file(const GURL &url,GUTF8String id)
       }
       m_docs[url.get_string()]=doc;
     }
-    if(id.is_int())
+    // PAGE is the component ID emitted by djvutoxml. A decimal ID
+    // can also be a valid position, so try exact page IDs first.
+    GP<DjVmDir> dir;
+    if(doc->get_doc_type()==DjVuDocument::BUNDLED ||
+       doc->get_doc_type()==DjVuDocument::INDIRECT)
+      dir=doc->get_djvm_dir();
+    GP<DjVmDir::File> entry;
+    if(dir && id.length())
+      entry=dir->id_to_file(id);
+    if(entry)
     {
-      const int xpage=id.toInt(); //atoi((char const *)page); 
-      if(xpage>0)
-        id=doc->page_to_id(xpage-1);
-    }else if(!id.length())
-    { 
+      if(!entry->is_page())
+        G_THROW( ERR_MSG("XMLAnno.bad_page") );
+    }
+    else if(!id.length())
       id=doc->page_to_id(0);
+    else if(dir || !doc->get_id_list().contains(id))
+    {
+      if(!id.is_int())
+        G_THROW( ERR_MSG("XMLAnno.bad_page") );
+      int end=0;
+      const long number=id.toLong(0,end,10);
+      if(number<1 || number>doc->get_pages_num())
+        G_THROW( ERR_MSG("XMLAnno.bad_page") );
+      id=doc->page_to_id((int)number-1);
     }
   }
   const GURL fileurl(doc->id_to_url(id));
   GPosition dpos(m_files.contains(fileurl.get_string()));
   if(!dpos)
   {
-    if(!doc->get_id_list().contains(id))
-    {
-      G_THROW( ERR_MSG("XMLAnno.bad_page") );
-    }
     dfile=doc->get_djvu_file(id,false);
     if(!dfile)
     {
