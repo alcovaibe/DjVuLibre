@@ -72,6 +72,7 @@
 #include "IW44Image.h"
 #include "DecodeLimits.h"
 #include "ZPCodec.h"
+#include "IW44CodecHelpers.h"
 #include "GBitmap.h"
 #include "GPixmap.h"
 #include "IFFByteStream.h"
@@ -265,55 +266,12 @@ filter_bv(short *p, int w, int h, int rowsize, int scale)
             if (scale==1 && MMXControl::mmxflag>0)
               mmx_bv_1(q, e, s, s3);
 #endif
-            while (q<e)
-              {
-                int a = (int)q[-s] + (int)q[s];
-                int b = (int)q[-s3] + (int)q[s3];
-                *q -= (((a<<3)+a-b+16)>>5);
-                q += scale;
-              }
+            lift_vertical<-1>(q, e, s, scale);
           }
         else if (y<h)
           {
             // Special cases
-            short *q1 = (y+1<h ? q+s : 0);
-            short *q3 = (y+3<h ? q+s3 : 0);
-            if (y>=3)
-              {
-                while (q<e)
-                  {
-                    int a = (int)q[-s] + (q1 ? (int)(*q1) : 0);
-                    int b = (int)q[-s3] + (q3 ? (int)(*q3) : 0);
-                    *q -= (((a<<3)+a-b+16)>>5);
-                    q += scale;
-                    if (q1) q1 += scale;
-                    if (q3) q3 += scale;
-                  }
-              }
-            else if (y>=1)
-              {
-                while (q<e)
-                  {
-                    int a = (int)q[-s] + (q1 ? (int)(*q1) : 0);
-                    int b = (q3 ? (int)(*q3) : 0);
-                    *q -= (((a<<3)+a-b+16)>>5);
-                    q += scale;
-                    if (q1) q1 += scale;
-                    if (q3) q3 += scale;
-                  }
-              }
-            else
-              {
-                while (q<e)
-                  {
-                    int a = (q1 ? (int)(*q1) : 0);
-                    int b = (q3 ? (int)(*q3) : 0);
-                    *q -= (((a<<3)+a-b+16)>>5);
-                    q += scale;
-                    if (q1) q1 += scale;
-                    if (q3) q3 += scale;
-                  }
-              }
+            lift_vertical_edge<-1>(q, w, y, h, s, scale);
           }
       }
       // 2-Interpolation
@@ -327,25 +285,12 @@ filter_bv(short *p, int w, int h, int rowsize, int scale)
             if (scale==1 && MMXControl::mmxflag>0)
               mmx_bv_2(q, e, s, s3);
 #endif
-            while (q<e)
-              {
-                int a = (int)q[-s] + (int)q[s];
-                int b = (int)q[-s3] + (int)q[s3];
-                *q += (((a<<3)+a-b+8)>>4);
-                q += scale;
-              }
+            interpolate_vertical<1>(q, e, s, scale);
           }
         else if (y>=3)
           {
             // Special cases
-            short *q1 = (y-2<h ? q+s : q-s);
-            while (q<e)
-              {
-                int a = (int)q[-s] + (int)(*q1);
-                *q += ((a+1)>>1);
-                q += scale;
-                q1 += scale;
-              }
+            interpolate_vertical_edge<1>(q, w, y-3, h, s, scale);
           }
       }
       y += 2;
@@ -1087,193 +1032,84 @@ IW44Image::Codec::decode_prepare(int fbucket, int nbucket, IW44Image::Block &blk
 }
 
 
-// decode_buckets
-// -- code a sequence of buckets in a given block
+static short *
+decode_bucket_storage(const IW44Band &group, int bucket)
+{
+  const int index = group.first + bucket;
+  short *values = const_cast<short *>(group.reconstructed.data(index));
+  if (!values)
+    {
+      values = group.reconstructed.data(index, &group.codec.map);
+      // Band zero can have coefficients permanently quantized to zero.
+      char *states = group.codec.coeffstate + 16*bucket;
+      for (int i=0; i<16; ++i)
+        if (group.first != 0 || states[i] != IW44Image::Codec::ZERO)
+          states[i] = IW44Image::Codec::UNK;
+    }
+  return values;
+}
+
+static void
+decode_mantissas(ZPCodec &zp, const IW44Band &group)
+{
+  IW44Image::Codec &codec = group.codec;
+  for (int b=0; b<group.count; ++b)
+    if (codec.bucketstate[b] & IW44Image::Codec::ACTIVE)
+      {
+        short *values = const_cast<short *>(group.reconstructed.data(group.first+b));
+        for (int i=0; i<16; ++i)
+          if (codec.coeffstate[16*b+i] & IW44Image::Codec::ACTIVE)
+            {
+              const int threshold = group.threshold(i);
+              int magnitude = values[i] < 0 ? -values[i] : values[i];
+              // Only the second mantissa bit uses an adaptive context.
+              const bool second = magnitude <= 3*threshold;
+              if (second)
+                magnitude += threshold >> 2;
+              const bool high = second ? zp.decoder(codec.ctxMant) : zp.IWdecoder();
+              magnitude += (threshold >> 1) - (high ? 0 : threshold);
+              values[i] = values[i] > 0 ? magnitude : -magnitude;
+            }
+      }
+}
 
 void
-IW44Image::Codec::decode_buckets(ZPCodec &zp, int bit, int band, 
-                         IW44Image::Block &blk,
-                         int fbucket, int nbucket)
+IW44Image::Codec::decode_buckets(ZPCodec &zp, int bit, int band,
+                                 IW44Image::Block &blk, int fbucket, int nbucket)
 {
-  // compute state of all coefficients in all buckets
-  int bbstate = decode_prepare(fbucket, nbucket, blk);
-  // code root bit
-  if ((nbucket<16) || (bbstate&ACTIVE))
-    {
-      bbstate |= NEW;
-    }
-  else if (bbstate & UNK)
+  const IW44Band group = { *this, blk, bit, band, fbucket, nbucket };
+  int state = decode_prepare(fbucket, nbucket, blk);
+  if (nbucket < 16 || (state & ACTIVE))
+    state |= NEW;
+  else if (state & UNK)
     {
       if (zp.decoder(ctxRoot))
-        bbstate |= NEW;
+        state |= NEW;
 #ifdef TRACE
-      DjVuPrintMessage("bbstate[bit=%d,band=%d] = %d\n", bit, band, bbstate);
+      DjVuPrintMessage("bbstate[bit=%d,band=%d] = %d\n", bit, band, state);
 #endif
     }
-  
-  // code bucket bits
-  if (bbstate & NEW)
-    for (int buckno=0; buckno<nbucket; buckno++)
-      {
-        // Code bucket bit
-        if (bucketstate[buckno] & UNK)
-          {
-            // Context
-            int ctx = 0;
-#ifndef NOCTX_BUCKET_UPPER
-            if (band>0)
-              {
-                int k = (fbucket+buckno)<<2;
-                const short *b = blk.data(k>>4);
-                if (b)
-                  {
-                    k = k & 0xf;
-                    if (b[k])
-                      ctx += 1;
-                    if (b[k+1])
-                      ctx += 1;
-                    if (b[k+2])
-                      ctx += 1;
-                    if (ctx<3 && b[k+3])
-                      ctx += 1;
-                  }
-              }
-#endif // NOCTX_BUCKET_UPPER
-#ifndef NOCTX_BUCKET_ACTIVE
-            if (bbstate & ACTIVE)
-              ctx |= 4; 
-#endif
-            // Code
-            if (zp.decoder( ctxBucket[band][ctx] ))
-              bucketstate[buckno] |= NEW;
-#ifdef TRACE
-            DjVuPrintMessage("  bucketstate[bit=%d,band=%d,buck=%d] = %d\n", 
-                   bit, band, buckno, bucketstate[buckno]);
-#endif
-          }
-      }
-
-  // code new active coefficient (with their sign)
-  if (bbstate & NEW)
+  if (state & NEW)
     {
-      int thres = quant_hi[band];
-      char *cstate = coeffstate;
-      for (int buckno=0; buckno<nbucket; buckno++, cstate+=16)
-        if (bucketstate[buckno] & NEW)
+      group.flags<false>(zp, state);
+      for (int b=0; b<nbucket; ++b)
+        if (bucketstate[b] & NEW)
           {
-            int i;
-            short *pcoeff = (short*)blk.data(fbucket+buckno);
-            if (!pcoeff)
-              {
-                pcoeff = blk.data(fbucket+buckno, &map);
-                // time to fill cstate[0..15]
-                if (fbucket == 0) // band zero
-                  {
-                    for (i=0; i<16; i++)
-                      if (cstate[i] != ZERO)
-                        cstate[i] = UNK;
-                  }
-                else
-                  {
-                    for (i=0; i<16; i++)
-                      cstate[i] = UNK;
-                  }
-              }
-#ifndef NOCTX_EXPECT
-            int gotcha = 0;
-            const int maxgotcha = 7;
-            for (i=0; i<16; i++)
-              if (cstate[i] & UNK)
-                gotcha += 1;
-#endif
-            for (i=0; i<16; i++)
-              {
-                if (cstate[i] & UNK)
-                  {
-                    // find lores threshold
-                    if (band == 0)
-                      thres = quant_lo[i];
-                    // prepare context
-                    int ctx = 0;
-#ifndef NOCTX_EXPECT
-                    if (gotcha>=maxgotcha)
-                      ctx = maxgotcha;
-                    else
-                      ctx = gotcha;
-#endif
-#ifndef NOCTX_ACTIVE
-                    if (bucketstate[buckno] & ACTIVE)
-                      ctx |= 8;
-#endif
-                    // code difference bit
-                    if (zp.decoder( ctxStart[ctx] ))
-                      {
-                        cstate[i] |= NEW;
-                        int halfthres = thres>>1;
-                        int coeff = thres+halfthres-(halfthres>>2);
-                        if (zp.IWdecoder())
-                          pcoeff[i] = -coeff;
-                        else
-                          pcoeff[i] = coeff;
-                      }
-#ifndef NOCTX_EXPECT
-                    if (cstate[i] & NEW)
-                      gotcha = 0;
-                    else if (gotcha > 0)
-                      gotcha -= 1;
-#endif
-#ifdef TRACE
-                    DjVuPrintMessage("    coeffstate[bit=%d,band=%d,buck=%d,c=%d] = %d\n", 
-                           bit, band, buckno, i, cstate[i]);
-#endif
-                  }
-              }
-          }
-    }
-  
-  // code mantissa bits
-  if (bbstate & ACTIVE)
-    {
-      int thres = quant_hi[band];
-      char *cstate = coeffstate;
-      for (int buckno=0; buckno<nbucket; buckno++, cstate+=16)
-        if (bucketstate[buckno] & ACTIVE)
-          {
-            short *pcoeff = (short*)blk.data(fbucket+buckno);
-            for (int i=0; i<16; i++)
-              if (cstate[i] & ACTIVE)
+            short *values = decode_bucket_storage(group, b);
+            group.starts(b, [&](int i, char &flag, BitContext &ctx) {
+              if (zp.decoder(ctx))
                 {
-                  int coeff = pcoeff[i];
-                  if (coeff < 0)
-                    coeff = -coeff;
-                  // find lores threshold
-                  if (band == 0)
-                    thres = quant_lo[i];
-                  // adjust coefficient
-                  if (coeff <= 3*thres)
-                    {
-                      // second mantissa bit
-                      coeff = coeff + (thres>>2);
-                      if (zp.decoder(ctxMant))
-                        coeff = coeff + (thres>>1);
-                      else
-                        coeff = coeff - thres + (thres>>1);
-                    }
-                  else
-                    {
-                      if (zp.IWdecoder())
-                        coeff = coeff + (thres>>1);
-                      else
-                        coeff = coeff - thres + (thres>>1);
-                    }
-                  // store coefficient
-                  if (pcoeff[i] > 0)
-                    pcoeff[i] = coeff;
-                  else
-                    pcoeff[i] = -coeff;
+                  flag |= NEW;
+                  const int threshold = group.threshold(i);
+                  const int half = threshold >> 1;
+                  const int magnitude = threshold + half - (half >> 2);
+                  values[i] = zp.IWdecoder() ? -magnitude : magnitude;
                 }
+            });
           }
     }
+  if (state & ACTIVE)
+    decode_mantissas(zp, group);
 }
 
 

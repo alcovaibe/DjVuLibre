@@ -42,6 +42,7 @@ template void retain_destructor(JB2Dict::JB2Codec::NumberCells *);
 #include "GIFFManager.h"
 #include "IFFByteStream.h"
 #include "XMLTags.h"
+#include "ZPCodec.h"
 #ifdef HAVE_NAMESPACES
 namespace DJVU {
 #endif
@@ -67,6 +68,7 @@ template<class T, T Method> __attribute__((used)) static T retain_method()
   return Method;
 }
 using Init = void (GIFFManager::*)(const GUTF8String &);
+using DecodeBit = int (ZPCodec::*)(BitContext &);
 using CodeDict = void (JB2Dict::JB2Codec::*)(JB2Dict *);
 using CodeImage = void (JB2Dict::JB2Codec::*)(JB2Image *);
 using NavDir = GP<DjVuNavDir> (*)(const GURL &);
@@ -75,6 +77,8 @@ using List = GListTemplate<lt_XMLContents, lt_XMLContents>;
 using Append = void (List::*)(const lt_XMLContents &);
 using Copy = size_t (IFFByteStream::*)(ByteStream &, size_t);
 template Init retain_method<Init, &GIFFManager::init>();
+// The reorganized codec loops can inline every call to the context decoder.
+template DecodeBit retain_method<DecodeBit, &ZPCodec::decoder>();
 template CodeDict retain_method<CodeDict, &JB2Dict::JB2Codec::code>();
 template CodeImage retain_method<CodeImage, &JB2Dict::JB2Codec::code>();
 // The page decoder may now inline both uses of this factory.

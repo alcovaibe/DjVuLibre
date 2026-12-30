@@ -192,6 +192,7 @@
     <ClInclude Include="..\..\..\libdjvu\GThreads.h" />
     <ClInclude Include="..\..\..\libdjvu\GURL.h" />
     <ClInclude Include="..\..\..\libdjvu\IFFByteStream.h" />
+    <ClInclude Include="..\..\..\libdjvu\IW44CodecHelpers.h" />
     <ClInclude Include="..\..\..\libdjvu\IW44Image.h" />
     <ClInclude Include="..\..\..\libdjvu\JB2Image.h" />
     <ClInclude Include="..\..\..\libdjvu\JPEGDecoder.h" />

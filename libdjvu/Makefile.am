@@ -24,7 +24,7 @@ libdjvulibre_la_SOURCES = Arrays.cpp BSByteStream.cpp			\
  DjVuPort.h DjVuText.h DjVuThumbnail.h DjVuToPS.h GBitmap.h GContainer.h GException.h	\
  GIFFManager.h GMapAreas.h GOS.h GPixmap.h GRect.h GScaler.h		\
  GSmartPointer.h GString.h GThreads.h GURL.h IFFByteStream.h		\
- IW44Image.h JB2Image.h JPEGDecoder.h MMRDecoder.h MMX.h Template.h	\
+ IW44CodecHelpers.h IW44Image.h JB2Image.h JPEGDecoder.h MMRDecoder.h MMX.h Template.h	\
  UnicodeByteStream.h XMLParser.h XMLTags.h ZPCodec.h atomic.h debug.h
 
 libdjvulibre_la_CPPFLAGS = -DDIR_DATADIR=\"$(datadir)\"
