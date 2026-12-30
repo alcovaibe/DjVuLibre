@@ -177,8 +177,13 @@ GIFFChunk::get_type(void) const { return type; }
 inline GUTF8String
 GIFFChunk::get_full_name(void) const { return get_type()+":"+get_name(); }
 
+namespace giff_detail {
+// A nonempty prefix marks a container, including application-specific types.
+inline bool has_type(const GUTF8String &prefix) { return prefix.length() != 0; }
+}
+
 inline bool
-GIFFChunk::is_container(void) const { return type.length()!=0; }
+GIFFChunk::is_container(void) const { return giff_detail::has_type(type); }
 
 inline TArray<char>
 GIFFChunk::get_data(void) const { return data; }

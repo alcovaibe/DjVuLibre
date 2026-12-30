@@ -312,19 +312,16 @@ resolve_url_parents(char *start)
     }
 }
 
-GUTF8String
-GURL::beautify_path(GUTF8String xurl)
+static GUTF8String
+normalize_url_path(GUTF8String &xurl, int offset)
 {
-
-  const int protocol_length=GURL::protocol(xurl).length();
-   
   // Eats parts like ./ or ../ or ///
   char * buffer;
   GPBuffer<char> gbuffer(buffer,xurl.length()+1);
   strcpy(buffer, (const char *)xurl);
    
   // Find start point
-  char * start=buffer+pathname_start(xurl,protocol_length);
+  char * start=buffer+offset;
 
   // Find end of the url (don't touch arguments)
   char * ptr;
@@ -358,70 +355,74 @@ GURL::beautify_path(GUTF8String xurl)
 }
 
 
+GUTF8String
+GURL::beautify_path(GUTF8String xurl)
+{
+  return normalize_url_path(xurl, pathname_start(xurl, protocol(xurl).length()));
+}
+
 void
 GURL::beautify_path(void)
 {
   url=beautify_path(get_string());
 }
 
+// Local file URLs need a filename round trip. Leave the arguments out of
+// the conversion and preserve the failed state even when throwing.
+static void
+validate_url(const GURL &source, GUTF8String &url, bool &valid, bool nothrow)
+{
+  const GUTF8String proto = source.protocol();
+  if (proto.length() < 2)
+    {
+      valid = false;
+      if (!nothrow)
+        G_THROW( ERR_MSG("GURL.no_protocol") "\t"+url);
+      return;
+    }
+  if (proto != "file" || url[5] != slash ||
+      (url[6] == slash && url.cmp(localhost, sizeof(localhost))))
+    return;
+
+  const char *start = url;
+  const char *ptr = start;
+  while (*ptr && !is_argument(ptr))
+    ++ptr;
+  const GUTF8String arguments(ptr);
+  url = url.substr(0, ptr - start);
+  const GUTF8String filename = source.UTF8Filename();
+  if (!filename.length())
+    {
+      valid = false;
+      if (!nothrow)
+        G_THROW( ERR_MSG("GURL.fail_to_file") );
+      return;
+    }
+  url = GURL::Filename::UTF8(filename).get_string();
+  if (!url.length())
+    {
+      valid = false;
+      if (!nothrow)
+        G_THROW( ERR_MSG("GURL.fail_to_URL") );
+      return;
+    }
+  url += arguments;
+}
+
 void
 GURL::init(const bool nothrow)
 {
-   GCriticalSectionLock lock(&class_lock);
-   validurl=true;
-   
-   if (url.length())
-   {
-      GUTF8String proto=protocol();
-      if (proto.length()<2)
-      {
-        validurl=false;
-        if(!nothrow)
-          G_THROW( ERR_MSG("GURL.no_protocol") "\t"+url);
-        return;
-      }
-
-         // Below we have to make this complex test to detect URLs really
-         // referring to *local* files. Surprisingly, file://hostname/dir/file
-         // is also valid, but shouldn't be treated thru local FS.
-      if (proto=="file" && url[5]==slash &&
-          (url[6]!=slash || !url.cmp(localhost, sizeof(localhost))))
-      {
-            // Separate the arguments
-         GUTF8String arg;
-         {
-           const char * const url_ptr=url;
-           const char * ptr;
-           for(ptr=url_ptr;*ptr&&!is_argument(ptr);ptr++)
-           		EMPTY_LOOP;
-           arg=ptr;
-           url=url.substr(0,(size_t)(ptr-url_ptr));
-         }
-
-            // Do double conversion
-         GUTF8String tmp=UTF8Filename();
-         if (!tmp.length())
-         {
-           validurl=false;
-           if(!nothrow)
-             G_THROW( ERR_MSG("GURL.fail_to_file") );
-           return;
-         }
-         url=GURL::Filename::UTF8(tmp).get_string();
-         if (!url.length())
-         {
-           validurl=false;
-           if(!nothrow)
-             G_THROW( ERR_MSG("GURL.fail_to_URL") );
-           return;
-         }
-            // Return the argument back
-         url+=arg;
-      }
-      convert_slashes();
-      beautify_path();
-      parse_cgi_args();
-   }
+  GCriticalSectionLock lock(&class_lock);
+  // Accessors used during validation must not re-enter init().
+  validurl = true;
+  if (!url.length())
+    return;
+  validate_url(*this, url, validurl, nothrow);
+  if (!validurl)
+    return;
+  convert_slashes();
+  beautify_path();
+  parse_cgi_args();
 }
 
 GURL::GURL(void) 
@@ -543,246 +544,245 @@ GURL::set_hash_argument(const GUTF8String &arg)
    url=new_url+"#"+GURL::encode_reserved(arg)+ptr;
 }
 
+namespace {
+using Arguments = DArray<GUTF8String>;
+
+void resize_arguments(Arguments &names, Arguments &values, int count)
+{
+  names.resize(count - 1);
+  values.resize(count - 1);
+}
+
+void append_argument(Arguments &names, Arguments &values,
+                     const GUTF8String &name, const GUTF8String &value)
+{
+  const int index = names.size();
+  resize_arguments(names, values, index + 1);
+  names[index] = name;
+  values[index] = value;
+}
+
+// Locate separators before decoding so escaped '&', ';' and '=' remain data.
+void parse_arguments(const GUTF8String &url, Arguments &names, Arguments &values)
+{
+  names.empty();
+  values.empty();
+  const char *query = strchr(url, '?');
+  if (!query)
+    return;
+  const char *start = query + 1;
+  while (*start)
+    {
+      GUTF8String argument;
+      while (*start && !is_argument_sep(start))
+        argument += *start++;
+      if (*start)
+        ++start;
+      if (!argument.length())
+        continue;
+      const char *text = argument;
+      const char *equal = strchr(text, '=');
+      const GUTF8String name = equal ? GUTF8String(text, equal - text) : argument;
+      const GUTF8String value = equal ? GUTF8String(equal + 1) : GUTF8String();
+      append_argument(names, values, GURL::decode_reserved(name), GURL::decode_reserved(value));
+    }
+}
+
+GUTF8String format_arguments(const GUTF8String &url, const Arguments &names,
+                            const Arguments &values)
+{
+  const char *text = url;
+  const char *query = strchr(text, '?');
+  GUTF8String result(text, query ? query - text : strlen(text));
+  for (int i = 0; i < names.size(); ++i)
+    {
+      result += (i ? "&" : "?") + GURL::encode_reserved(names[i]);
+      const GUTF8String value = GURL::encode_reserved(values[i]);
+      if (value.length())
+        result += "=" + value;
+    }
+  return result;
+}
+
+// The first marker starts the DjVu suffix. A final marker is distinct
+// from a missing one when appending or removing options.
+int options_marker(const Arguments &names)
+{
+  for (int i = 0; i < names.size(); ++i)
+    if (names[i].upcase() == djvuopts)
+      return i;
+  return -1;
+}
+
+int argument_count(const Arguments &names)
+{
+  return names.size();
+}
+
+int option_count(const Arguments &names)
+{
+  const int marker = options_marker(names);
+  return marker < 0 ? 0 : argument_count(names) - marker - 1;
+}
+
+GUTF8String argument_at(const Arguments &items, int index)
+{
+  return index < items.size() ? items[index] : GUTF8String();
+}
+
+GUTF8String option_at(const Arguments &names, const Arguments &items, int index)
+{
+  const int count = option_count(names);
+  if (index < 0 || index >= count)
+    return GUTF8String();
+  return items[names.size() - count + index];
+}
+
+Arguments options(const Arguments &names, const Arguments &items)
+{
+  Arguments result;
+  const int count = option_count(names);
+  if (count)
+    {
+      result.resize(count - 1);
+      const int first = items.size() - count;
+      for (int i = 0; i < count; ++i)
+        result[i] = items[first + i];
+    }
+  return result;
+}
+
+void clear_query(GUTF8String &url, Arguments &names, Arguments &values)
+{
+  names.empty();
+  values.empty();
+  const char *text = url;
+  const char *query = strchr(text, '?');
+  if (query)
+    url.setat(query - text, 0);
+}
+
+void clear_options(Arguments &names, Arguments &values)
+{
+  const int marker = options_marker(names);
+  if (marker >= 0)
+    resize_arguments(names, values, marker);
+}
+
+void add_option(Arguments &names, Arguments &values,
+                const GUTF8String &name, const char *value)
+{
+  if (options_marker(names) < 0)
+    append_argument(names, values, djvuopts, GUTF8String());
+  append_argument(names, values, name, value);
+}
+} // namespace
+
 void
 GURL::parse_cgi_args(void)
-      // Will read CGI arguments from the URL into
-      // cgi_name_arr and cgi_value_arr
 {
-   if(!validurl)
-     init();
-   GCriticalSectionLock lock1(&class_lock);
-   cgi_name_arr.empty();
-   cgi_value_arr.empty();
-
-      // Search for the beginning of CGI arguments
-   const char * start=url;
-   while(*start)
-   {
-     if(*(start++)=='?')
-     {
-       break;
-     }
-   }
-
-      // Now loop until we see all of them
-   while(*start)
-   {
-      GUTF8String arg;        // Storage for another argument
-      while(*start)        // Seek for the end of it
-      {
-         if (is_argument_sep(start))
-         {
-            start++;
-            break;
-         } else
-         {
-           arg+=*start++;
-         }
-      }
-      if (arg.length())
-      {
-            // Got argument in 'arg'. Split it into 'name' and 'value'
-         const char * ptr;
-         const char * const arg_ptr=arg;
-	 for(ptr=arg_ptr;*ptr&&(*ptr != '=');ptr++)
-	   EMPTY_LOOP;
-
-         GUTF8String name, value;
-         if (*ptr)
-         {
-            name=GUTF8String(arg_ptr, (int)((ptr++)-arg_ptr));
-            value=GUTF8String(ptr, arg.length()-name.length()-1);
-         } else
-         {
-           name=arg;
-         }
-            
-         int args=cgi_name_arr.size();
-         cgi_name_arr.resize(args);
-         cgi_value_arr.resize(args);
-         cgi_name_arr[args]=decode_reserved(name);
-         cgi_value_arr[args]=decode_reserved(value);
-      }
-   }
+  if (!validurl)
+    init();
+  GCriticalSectionLock lock(&class_lock);
+  parse_arguments(url, cgi_name_arr, cgi_value_arr);
 }
 
 void
 GURL::store_cgi_args(void)
-      // Will store CGI arguments from the cgi_name_arr and cgi_value_arr
-      // back into the URL
 {
-   if(!validurl)
-     init();
-   GCriticalSectionLock lock1(&class_lock);
-
-   const char * const url_ptr=url;
-   const char * ptr;
-   for(ptr=url_ptr;*ptr&&(*ptr!='?');ptr++)
-   		EMPTY_LOOP;
-   
-   GUTF8String new_url(url_ptr, ptr-url_ptr);
-   
-   for(int i=0;i<cgi_name_arr.size();i++)
-   {
-      GUTF8String name=GURL::encode_reserved(cgi_name_arr[i]);
-      GUTF8String value=GURL::encode_reserved(cgi_value_arr[i]);
-      new_url+=(i?"&":"?")+name;
-      if (value.length())
-         new_url+="="+value;
-   }
-
-   url=new_url;
+  if (!validurl)
+    init();
+  GCriticalSectionLock lock(&class_lock);
+  url = format_arguments(url, cgi_name_arr, cgi_value_arr);
 }
 
 int
 GURL::cgi_arguments(void) const
 {
-   if(!validurl)
-      const_cast<GURL *>(this)->init();
-   return cgi_name_arr.size();
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  return argument_count(cgi_name_arr);
 }
 
 int
 GURL::djvu_cgi_arguments(void) const
 {
-   if(!validurl)
-     const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   int args=0;
-   for(int i=0;i<cgi_name_arr.size();i++)
-   {
-      if (cgi_name_arr[i].upcase()==djvuopts)
-      {
-         args=cgi_name_arr.size()-(i+1);
-         break;
-      }
-   } 
-   return args;
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return option_count(cgi_name_arr);
 }
 
 GUTF8String
 GURL::cgi_name(int num) const
 {
-   if(!validurl) const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   return (num<cgi_name_arr.size())?cgi_name_arr[num]:GUTF8String();
-}
-
-GUTF8String
-GURL::djvu_cgi_name(int num) const
-{
-   if(!validurl) const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   GUTF8String arg;
-   for(int i=0;i<cgi_name_arr.size();i++)
-      if (cgi_name_arr[i].upcase()==djvuopts)
-      {
-         for(i++;i<cgi_name_arr.size();i++)
-            if (! num--)
-            {
-               arg=cgi_name_arr[i];
-               break;
-            }
-         break;
-      }
-   return arg;
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return argument_at(cgi_name_arr, num);
 }
 
 GUTF8String
 GURL::cgi_value(int num) const
 {
-   if(!validurl) const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   return (num<cgi_value_arr.size())?cgi_value_arr[num]:GUTF8String();
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return argument_at(cgi_value_arr, num);
+}
+
+GUTF8String
+GURL::djvu_cgi_name(int num) const
+{
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return option_at(cgi_name_arr, cgi_name_arr, num);
 }
 
 GUTF8String
 GURL::djvu_cgi_value(int num) const
 {
-   if(!validurl) const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   GUTF8String arg;
-   for(int i=0;i<cgi_name_arr.size();i++)
-   {
-      if (cgi_name_arr[i].upcase()==djvuopts)
-      {
-         for(i++;i<cgi_name_arr.size();i++)
-         {
-            if (! num--)
-            {
-               arg=cgi_value_arr[i];
-               break;
-            }
-         }
-         break;
-      }
-   }
-   return arg;
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return option_at(cgi_name_arr, cgi_value_arr, num);
 }
 
 DArray<GUTF8String>
 GURL::cgi_names(void) const
 {
-   if(!validurl) const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   return cgi_name_arr;
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return cgi_name_arr;
 }
 
 DArray<GUTF8String>
 GURL::cgi_values(void) const
 {
-   if(!validurl) const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   return cgi_value_arr;
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return cgi_value_arr;
 }
 
 DArray<GUTF8String>
 GURL::djvu_cgi_names(void) const
 {
-   if(!validurl) const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   int i;
-   DArray<GUTF8String> arr;
-   for(i=0;(i<cgi_name_arr.size())&&
-     (cgi_name_arr[i].upcase()!=djvuopts)
-     ;i++)
-     	EMPTY_LOOP;
-
-   int size=cgi_name_arr.size()-(i+1);
-   if (size>0)
-   {
-      arr.resize(size-1);
-      for(i=0;i<arr.size();i++)
-         arr[i]=cgi_name_arr[cgi_name_arr.size()-arr.size()+i];
-   }
-
-   return arr;
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return options(cgi_name_arr, cgi_name_arr);
 }
 
 DArray<GUTF8String>
 GURL::djvu_cgi_values(void) const
 {
-   if(!validurl) const_cast<GURL *>(this)->init();
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   int i;
-   DArray<GUTF8String> arr;
-   for(i=0;i<cgi_name_arr.size()&&(cgi_name_arr[i].upcase()!=djvuopts);i++)
-   		EMPTY_LOOP;
-
-   int size=cgi_name_arr.size()-(i+1);
-   if (size>0)
-   {
-      arr.resize(size-1);
-      for(i=0;i<arr.size();i++)
-         arr[i]=cgi_value_arr[cgi_value_arr.size()-arr.size()+i];
-   }
-
-   return arr;
+  if (!validurl)
+    const_cast<GURL *>(this)->init();
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return options(cgi_name_arr, cgi_value_arr);
 }
 
 void
@@ -823,80 +823,30 @@ GURL::clear_hash_argument(void)
 void
 GURL::clear_cgi_arguments(void)
 {
-   if(!validurl)
-     init();
-   GCriticalSectionLock lock1(&class_lock);
-
-      // Clear the arrays
-   cgi_name_arr.empty();
-   cgi_value_arr.empty();
-
-      // And clear everything past the '?' sign in the URL
-   const char * ptrurl = url;
-   for(const char *ptr = ptrurl; *ptr; ptr++)
-     if (*ptr=='?')
-       {
-         url.setat(ptr-ptrurl, 0);
-         break;
-       }
+  if (!validurl)
+    init();
+  GCriticalSectionLock lock(&class_lock);
+  clear_query(url, cgi_name_arr, cgi_value_arr);
 }
 
 void
 GURL::clear_djvu_cgi_arguments(void)
 {
-   if(!validurl) init();
-      // First - modify the arrays
-   GCriticalSectionLock lock(&class_lock);
-   for(int i=0;i<cgi_name_arr.size();i++)
-   {
-      if (cgi_name_arr[i].upcase()==djvuopts)
-      {
-         cgi_name_arr.resize(i-1);
-         cgi_value_arr.resize(i-1);
-         break;
-      }
-   }
-
-      // And store them back into the URL
-   store_cgi_args();
+  if (!validurl)
+    init();
+  GCriticalSectionLock lock(&class_lock);
+  clear_options(cgi_name_arr, cgi_value_arr);
+  store_cgi_args();
 }
 
 void
-GURL::add_djvu_cgi_argument(const GUTF8String &name, const char * value)
+GURL::add_djvu_cgi_argument(const GUTF8String &name, const char *value)
 {
-   if(!validurl)
-     init();
-   GCriticalSectionLock lock1(&class_lock);
-
-      // Check if we already have the "DJVUOPTS" argument
-   bool have_djvuopts=false;
-   for(int i=0;i<cgi_name_arr.size();i++)
-   {
-      if (cgi_name_arr[i].upcase()==djvuopts)
-      {
-         have_djvuopts=true;
-         break;
-      }
-   }
-
-      // If there is no DJVUOPTS, insert it
-   if (!have_djvuopts)
-   {
-      int pos=cgi_name_arr.size();
-      cgi_name_arr.resize(pos);
-      cgi_value_arr.resize(pos);
-      cgi_name_arr[pos]=djvuopts;
-   }
-
-      // Add new argument to the array
-   int pos=cgi_name_arr.size();
-   cgi_name_arr.resize(pos);
-   cgi_value_arr.resize(pos);
-   cgi_name_arr[pos]=name;
-   cgi_value_arr[pos]=value;
-
-      // And update the URL
-   store_cgi_args();
+  if (!validurl)
+    init();
+  GCriticalSectionLock lock(&class_lock);
+  add_option(cgi_name_arr, cgi_value_arr, name, value);
+  store_cgi_args();
 }
 
 bool
@@ -929,11 +879,9 @@ GURL::pathname(void) const
     :url.substr(pathname_start(url,protocol().length()),(unsigned int)(-1));
 }
 
-GURL
-GURL::base(void) const
+static GURL
+parent_url(const GUTF8String &xurl, int protocol_length)
 {
-   const GUTF8String xurl(get_string());
-   const int protocol_length=protocol(xurl).length();
    const char * const url_ptr=xurl;
    const char * ptr, * xslash;
    ptr=xslash=url_ptr+protocol_length+1;
@@ -953,6 +901,13 @@ GURL::base(void) const
      }
    }
    return GURL::UTF8(GUTF8String(xurl,(int)(xslash-url_ptr))+"/"+ptr);
+}
+
+GURL
+GURL::base(void) const
+{
+  const GUTF8String xurl(get_string());
+  return parent_url(xurl, protocol(xurl).length());
 }
 
 bool
@@ -1026,12 +981,11 @@ GURL::extension(void) const
    return retval;
 }
 
-GUTF8String
-GURL::decode_reserved(const GUTF8String &gurl)
+static GUTF8String
+unescape_octets(const char *url, size_t length)
 {
-  const char *url=gurl;
   char *res;
-  GPBuffer<char> gres(res,gurl.length()+1);
+  GPBuffer<char> gres(res, length + 1);
   char *r=res;
   for(const char * ptr=url;*ptr;++ptr,++r)
   {
@@ -1053,12 +1007,16 @@ GURL::decode_reserved(const GUTF8String &gurl)
     }
   }
   r[0]=0;
-  GUTF8String retval(res);
-  if(!retval.is_valid())
-  {
-    retval=GNativeString(res);
-  }
-  return retval;
+  GUTF8String result(res);
+  if (!result.is_valid())
+    result = GNativeString(res);
+  return result;
+}
+
+GUTF8String
+GURL::decode_reserved(const GUTF8String &gurl)
+{
+  return unescape_octets(gurl, gurl.length());
 }
 
 static bool
@@ -1068,10 +1026,9 @@ is_unreserved_octet(unsigned char c)
          (c >= '0' && c <= '9') || strchr("$-_.+!*'(),~:=", c);
 }
 
-GUTF8String
-GURL::encode_reserved(const GUTF8String &gs)
+static GUTF8String
+escape_octets(const char *s)
 {
-  const char *s=(const char *)gs;
   // Potentially unsafe characters (cf. RFC1738 and RFC1808)
   static const char hex[] = "0123456789ABCDEF";
   
@@ -1119,6 +1076,12 @@ GURL::encode_reserved(const GUTF8String &gs)
   }
   *d = 0;
   return retval;
+}
+
+GUTF8String
+GURL::encode_reserved(const GUTF8String &gs)
+{
+  return escape_octets(gs);
 }
 
 // -------------------------------------------
@@ -1206,7 +1169,7 @@ GURL::UTF8::UTF8(const GUTF8String &xurl,const GURL &codebase)
 GURL::GURL(const GUTF8String &xurl,const GURL &codebase)
   : validurl(false)
 {
-  if(GURL::UTF8(xurl).is_valid())
+  if(GURL(xurl).is_valid())
     {
       url=xurl;
     }
@@ -1321,64 +1284,56 @@ local_file_path(const char *path)
 // filename --
 // -- Applies heuristic rules to convert a url into a valid file name.  
 //    Returns a simple basename in case of failure.
-GUTF8String 
-GURL::UTF8Filename(void) const
+static GUTF8String
+filename_from_url(const GUTF8String &decoded)
 {
   GUTF8String retval;
-  if(! is_empty())
-  {
-    const char *url_ptr=url;
-  
-    // WARNING: Whenever you modify this conversion code,
-    // make sure, that the following functions are in sync:
-    //   encode_reserved()
-    //   decode_reserved()
-    //   url_to_filename()
-    //   filename_to_url()
+  const char *url_ptr = decoded;
 
-    GUTF8String urlcopy=decode_reserved(url);
-    url_ptr = urlcopy;
+  // All file urls are expected to start with filespec which is "file:"
+  if (GStringRep::cmp(filespec, url_ptr, sizeof(filespec)-1))  //if not
+    return GOS::basename(url_ptr);
+  url_ptr += sizeof(filespec)-1;
 
-    // All file urls are expected to start with filespec which is "file:"
-    if (GStringRep::cmp(filespec, url_ptr, sizeof(filespec)-1))  //if not
-      return GOS::basename(url_ptr);
-    url_ptr += sizeof(filespec)-1;
-  
-    url_ptr = local_file_path(url_ptr);
+  url_ptr = local_file_path(url_ptr);
 
-    // Check if we are finished
+  // Check if we are finished
 #if defined(macintosh)
+  {
+    char *l_url;
+    GPBuffer<char> gl_url(l_url,strlen(url_ptr)+1);
+    const char *s;
+    char *r;
+    for ( s=url_ptr,r=l_url; *s; s++,r++)
     {
-      char *l_url;
-      GPBuffer<char> gl_url(l_url,strlen(url_ptr)+1);
-      const char *s;
-      char *r;
-      for ( s=url_ptr,r=l_url; *s; s++,r++)
-      {
-        *r=(*s == slash)?colon:*s;
-      }
-      *r=0;
-      retval = expand_name(l_url,root);
+      *r=(*s == slash)?colon:*s;
     }
+    *r=0;
+    retval = GURL::expand_name(l_url,root);
+  }
 #else  
-    retval = expand_name(url_ptr,root);
+  retval = GURL::expand_name(url_ptr,root);
 #endif
-    
+
 #if defined(_WIN32) || defined(OS2)
-    if (url_ptr[0] && url_ptr[1]=='|' && url_ptr[2]== slash)
+  if (url_ptr[0] && url_ptr[1]=='|' && url_ptr[2]== slash)
+  {
+    if ((url_ptr[0]>='a' && url_ptr[0]<='z')
+        || (url_ptr[0]>='A' && url_ptr[0]<='Z'))
     {
-      if ((url_ptr[0]>='a' && url_ptr[0]<='z') 
-          || (url_ptr[0]>='A' && url_ptr[0]<='Z'))
-      {
 	GUTF8String drive;
 	drive.format("%c%c%c", url_ptr[0],colon,backslash);
-	retval = expand_name(url_ptr+3, drive);
-      }
+	retval = GURL::expand_name(url_ptr+3, drive);
     }
-#endif
   }
-  // Return what we have
+#endif
   return retval;
+}
+
+GUTF8String
+GURL::UTF8Filename(void) const
+{
+  return is_empty() ? GUTF8String() : filename_from_url(decode_reserved(url));
 }
 
 GNativeString 
@@ -1387,136 +1342,50 @@ GURL::NativeFilename(void) const
   return UTF8Filename().getUTF82Native();
 }
 
-#if defined(UNIX) || defined(macintosh) || defined(OS2)
-static int
-urlstat(const GURL &url,struct stat &buf)
-{
-  return ::stat(url.NativeFilename(),&buf);
-}
-#endif
+namespace {
+enum class PathKind { missing, file, directory };
 
-// is_file(url) --
-// -- returns true if filename denotes a regular file.
-bool
-GURL::is_file(void) const
+PathKind local_path_kind(const GURL &url)
 {
-  bool retval=false;
-  if(is_local_file_url())
-  {
+  if (!url.is_local_file_url())
+    return PathKind::missing;
 #if defined(UNIX) || defined(macintosh) || defined(OS2)
-    struct stat buf;
-    if (!urlstat(*this,buf))
-    {
-      retval=!(buf.st_mode & S_IFDIR);
-    }
+  struct stat buf;
+  if (::stat(url.NativeFilename(), &buf))
+    return PathKind::missing;
+  return (buf.st_mode & S_IFDIR) ? PathKind::directory : PathKind::file;
 #elif defined(_WIN32)
-    GUTF8String filename(UTF8Filename());
-    if(filename.length() >= MAX_PATH)
-      {
-        if(!filename.cmp("\\\\",2))
-          filename="\\\\?\\UNC"+filename.substr(1,-1);
-        else
-          filename="\\\\?\\"+filename;
-      }
-    wchar_t *wfilename;
-    const size_t wfilename_size=filename.length()+1;
-    GPBuffer<wchar_t> gwfilename(wfilename,wfilename_size);
-    filename.ncopy(wfilename,wfilename_size);
-    DWORD dwAttrib;
-    dwAttrib = GetFileAttributesW(wfilename);
-    if((dwAttrib|1) == 0xFFFFFFFF)
-        dwAttrib = GetFileAttributesA(NativeFilename());
-    retval=!( dwAttrib & FILE_ATTRIBUTE_DIRECTORY );
-#else
-# error "Define something here for your operating system"
-#endif
-  }
-  return retval;
-}
-
-bool
-GURL::is_local_path(void) const
-{
-  bool retval=false;
-  if(is_local_file_url())
-  {
-#if defined(UNIX) || defined(macintosh) || defined(OS2)
-    struct stat buf;
-    retval=!urlstat(*this,buf);
-#else
-    GUTF8String filename(UTF8Filename());
-    if(filename.length() >= MAX_PATH)
-      {
-        if(!filename.cmp("\\\\",2))
-          filename="\\\\?\\UNC"+filename.substr(1,-1);
-        else
-          filename="\\\\?\\"+filename;
-      }
-    wchar_t *wfilename;
-    const size_t wfilename_size=filename.length()+1;
-    GPBuffer<wchar_t> gwfilename(wfilename,wfilename_size);
-    filename.ncopy(wfilename,wfilename_size);
-    DWORD dwAttrib;
-    dwAttrib = GetFileAttributesW(wfilename);
-    if((dwAttrib|1) == 0xFFFFFFFF)
-        dwAttrib = GetFileAttributesA(NativeFilename());
-    retval=( (dwAttrib|1) != 0xFFFFFFFF);
-#endif
-  }
-  return retval;
-}
-
-// is_dir(url) --
-// -- returns true if url denotes a directory.
-bool 
-GURL::is_dir(void) const
-{
-  bool retval=false;
-  if(is_local_file_url())
-  {
-    // UNIX implementation
-#if defined(UNIX) || defined(macintosh) || defined(OS2)
-    struct stat buf;
-    if (!urlstat(*this,buf))
+  GUTF8String filename(url.UTF8Filename());
+  if(filename.length() >= MAX_PATH)
     {
-      retval=(buf.st_mode & S_IFDIR);
+      if(!filename.cmp("\\\\",2))
+        filename="\\\\?\\UNC"+filename.substr(1,-1);
+      else
+        filename="\\\\?\\"+filename;
     }
-#elif defined(_WIN32)   // (either Windows or WCE)
-    GUTF8String filename(UTF8Filename());
-    if(filename.length() >= MAX_PATH)
-      {
-        if(!filename.cmp("\\\\",2))
-          filename="\\\\?\\UNC"+filename.substr(1,-1);
-        else
-          filename="\\\\?\\"+filename;
-      }
-    wchar_t *wfilename;
-    const size_t wfilename_size=filename.length()+1;
-    GPBuffer<wchar_t> gwfilename(wfilename,wfilename_size);
-    filename.ncopy(wfilename,wfilename_size);
-    DWORD dwAttrib;
-    dwAttrib = GetFileAttributesW(wfilename);
-    if((dwAttrib|1) == 0xFFFFFFFF)
-        dwAttrib = GetFileAttributesA(NativeFilename());
-    retval=((dwAttrib != 0xFFFFFFFF)&&( dwAttrib & FILE_ATTRIBUTE_DIRECTORY ));
+  wchar_t *wfilename;
+  const size_t wfilename_size=filename.length()+1;
+  GPBuffer<wchar_t> gwfilename(wfilename,wfilename_size);
+  filename.ncopy(wfilename,wfilename_size);
+  DWORD dwAttrib;
+  dwAttrib = GetFileAttributesW(wfilename);
+  if((dwAttrib|1) == 0xFFFFFFFF)
+      dwAttrib = GetFileAttributesA(url.NativeFilename());
+  if (dwAttrib == INVALID_FILE_ATTRIBUTES)
+    return PathKind::missing;
+  return (dwAttrib & FILE_ATTRIBUTE_DIRECTORY) ? PathKind::directory : PathKind::file;
 #else
 # error "Define something here for your operating system"
 #endif
-  }
-  return retval;
 }
 
-// Follows symbolic links.
-GURL 
-GURL::follow_symlinks(void) const
+#if defined(S_IFLNK) && (defined(UNIX) || defined(macintosh))
+void resolve_links(GURL &ret)
 {
-  GURL ret = *this;
-#if defined(S_IFLNK)
-#if defined(UNIX) || defined(macintosh)
   int lnklen;
   char lnkbuf[MAXPATHLEN+1];
   struct stat buf;
-  while ( (urlstat(ret, buf) >= 0) &&
+  while ( (::stat(ret.NativeFilename(), &buf) >= 0) &&
           (buf.st_mode & S_IFLNK) &&
           ((lnklen = readlink(ret.NativeFilename(),lnkbuf,sizeof(lnkbuf))) > 0) )
     {
@@ -1524,9 +1393,36 @@ GURL::follow_symlinks(void) const
       GNativeString lnk(lnkbuf);
       ret = GURL(lnk, ret.base());
     }
+}
 #endif
+} // namespace
+
+bool
+GURL::is_file(void) const
+{
+  return local_path_kind(*this) == PathKind::file;
+}
+
+bool
+GURL::is_local_path(void) const
+{
+  return local_path_kind(*this) != PathKind::missing;
+}
+
+bool
+GURL::is_dir(void) const
+{
+  return local_path_kind(*this) == PathKind::directory;
+}
+
+GURL
+GURL::follow_symlinks(void) const
+{
+  GURL result = *this;
+#if defined(S_IFLNK) && (defined(UNIX) || defined(macintosh))
+  resolve_links(result);
 #endif
-  return ret;
+  return result;
 }
 
 int
@@ -1583,75 +1479,76 @@ GURL::deletefile(void) const
   return retval;
 }
 
-GList<GURL>
-GURL::listdir(void) const
+static void
+list_directory(const GURL &directory, GList<GURL> &retval)
 {
-  GList<GURL> retval;
-  if(is_dir())
-  {
 #if defined(UNIX) || defined(OS2)
-    DIR * dir=opendir(NativeFilename());//MBCS cvt
-    for(dirent *de=readdir(dir);de;de=readdir(dir))
-    {
-      const int len = NAMLEN(de);
-      if (de->d_name[0]== dot  && len==1)
-        continue;
-      if (de->d_name[0]== dot  && de->d_name[1]== dot  && len==2)
-        continue;
-      retval.append(GURL::Native(de->d_name,*this));
-    }
-    closedir(dir);
+  DIR * dir=opendir(directory.NativeFilename());//MBCS cvt
+  for(dirent *de=readdir(dir);de;de=readdir(dir))
+  {
+    const int len = NAMLEN(de);
+    if (de->d_name[0]== dot  && len==1)
+      continue;
+    if (de->d_name[0]== dot  && de->d_name[1]== dot  && len==2)
+      continue;
+    retval.append(GURL::Native(de->d_name,directory));
+  }
+  closedir(dir);
 #elif defined(_WIN32)
-    GURL::UTF8 wildcard("*.*",*this);
-    WIN32_FIND_DATA finddata;
-    HANDLE handle = FindFirstFile(wildcard.NativeFilename(), &finddata);//MBCS cvt
-    const GUTF8String gpathname=pathname();
-    const GUTF8String gbase=base().pathname();
-    if( handle != INVALID_HANDLE_VALUE)
+  GURL::UTF8 wildcard("*.*",directory);
+  WIN32_FIND_DATA finddata;
+  HANDLE handle = FindFirstFile(wildcard.NativeFilename(), &finddata);//MBCS cvt
+  const GUTF8String gpathname=directory.pathname();
+  const GUTF8String gbase=directory.base().pathname();
+  if( handle != INVALID_HANDLE_VALUE)
+  {
+    do
     {
-      do
-      {
-        GURL::UTF8 Entry(finddata.cFileName,*this);
-        const GUTF8String gentry=Entry.pathname();
-        if((gentry != gpathname) && (gentry != gbase))
-          retval.append(Entry);
-      } while( FindNextFile(handle, &finddata) );
+      GURL::UTF8 Entry(finddata.cFileName,directory);
+      const GUTF8String gentry=Entry.pathname();
+      if((gentry != gpathname) && (gentry != gbase))
+        retval.append(Entry);
+    } while( FindNextFile(handle, &finddata) );
 
-      FindClose(handle);
-    }
+    FindClose(handle);
+  }
 #else
 # error "Define something here for your operating system"
 #endif
-  }
-  return retval;
+}
+
+GList<GURL>
+GURL::listdir(void) const
+{
+  GList<GURL> entries;
+  if (is_dir())
+    list_directory(*this, entries);
+  return entries;
+}
+
+static int
+remove_entries(const GList<GURL> &entries, int timeout)
+{
+  int result = 0;
+  for (GPosition pos = entries; pos && !result; ++pos)
+    {
+      const GURL &entry = entries[pos];
+      if (entry.is_dir() && (result = entry.cleardir(timeout)) < 0)
+        break;
+      result = entry.deletefile();
+      if (result < 0 && timeout > 0)
+        {
+          GOS::sleep(timeout);
+          result = entry.deletefile();
+        }
+    }
+  return result;
 }
 
 int
 GURL::cleardir(const int timeout) const
 {
-  int retval=(-1);
-  if(is_dir())
-  {
-    GList<GURL> dirlist=listdir();
-    retval=0;
-    for(GPosition pos=dirlist;pos&&!retval;++pos)
-    {
-      const GURL &Entry=dirlist[pos];
-      if(Entry.is_dir())
-      {
-        if((retval=Entry.cleardir(timeout)) < 0)
-        {
-          break;
-        }
-      }
-      if(((retval=Entry.deletefile())<0) && (timeout>0))
-      {
-        GOS::sleep(timeout);
-        retval=Entry.deletefile();
-      }
-    }
-  }
-  return retval;
+  return is_dir() ? remove_entries(listdir(), timeout) : -1;
 }
 
 int
@@ -1835,28 +1732,32 @@ append_windows_path(char *base, size_t maxlen, const char *name)
 // -- returns the full path name of filename interpreted
 //    relative to fromdirname.  Use current working dir when
 //    fromdirname is null.
-GUTF8String
-GURL::expand_name(const GUTF8String &xfname, const char *from)
+static void
+expand_path(char *string_buffer, size_t maxlen, const char *fname, const char *from)
 {
-  const char *fname=xfname;
-  GUTF8String retval;
-  const size_t maxlen=xfname.length()*9+MAXPATHLEN+10;
-  char * const string_buffer = retval.getbuf(maxlen);
 #if defined(UNIX)
   GUTF8String home;
   expand_home(fname, from, home);
   if (fname && fname[0] == slash)
     strcpy(string_buffer, root);
   else
-    strcpy(string_buffer, from ? expand_name(from) : GOS::cwd());
+    strcpy(string_buffer, from ? GURL::expand_name(from) : GOS::cwd());
   append_unix_path(string_buffer, maxlen, fname);
 #elif defined(_WIN32)
-  strcpy(string_buffer, from ? expand_name(from) : GOS::cwd());
+  strcpy(string_buffer, from ? GURL::expand_name(from) : GOS::cwd());
   if (fname)
     append_windows_path(string_buffer, maxlen, windows_root(string_buffer, maxlen, fname));
 #else
 # error "Define something here for your operating system"
 #endif
+}
+
+GUTF8String
+GURL::expand_name(const GUTF8String &xfname, const char *from)
+{
+  GUTF8String retval;
+  const size_t maxlen = xfname.length()*9 + MAXPATHLEN + 10;
+  expand_path(retval.getbuf(maxlen), maxlen, xfname, from);
   return retval;
 }
 

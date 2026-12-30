@@ -116,6 +116,31 @@ DjVuPort::DjVuPortCorpse	* DjVuPort::corpse_head;
 DjVuPort::DjVuPortCorpse	* DjVuPort::corpse_tail;
 int		DjVuPort::corpse_num;
 
+namespace {
+using Routes = GMap<const void *, void *>;
+using Destinations = GList<void *>;
+using Distances = GMap<const void *, void *>;
+
+// Both port aliases and data pools replace an existing binding atomically.
+template<class Map, class Key, class Value>
+void set_binding(GCriticalSection &section, Map &bindings,
+                 const Key &key, const Value &value)
+{
+  GCriticalSectionLock lock(&section);
+  bindings[key] = value;
+}
+
+// Constructors may only claim slots reserved by DjVuPort::operator new.
+// The copy constructor keeps the same lock through copying the routes.
+void activate_port(GMap<const void *, void *> &slots, DjVuPort *port)
+{
+  GPosition pos = slots.contains(port);
+  if (!pos)
+    G_THROW( ERR_MSG("DjVuPort.not_alloc") );
+  slots[pos] = port;
+}
+} // namespace
+
 void *
 DjVuPort::operator new (size_t sz)
 {
@@ -168,8 +193,7 @@ DjVuPort::operator new (size_t sz)
   }
   
   DjVuPortcaster * pcaster=get_portcaster();
-  GCriticalSectionLock lock(&pcaster->map_lock);
-  pcaster->cont_map[addr]=0;
+  set_binding(pcaster->map_lock, pcaster->cont_map, addr, nullptr);
   return addr;
 }
 
@@ -207,18 +231,14 @@ DjVuPort::DjVuPort()
 {
   DjVuPortcaster *pcaster = get_portcaster();
   GCriticalSectionLock lock(& pcaster->map_lock );
-  GPosition p = pcaster->cont_map.contains(this);
-  if (!p) G_THROW( ERR_MSG("DjVuPort.not_alloc") );
-  pcaster->cont_map[p] = (void*)this;
+  activate_port(pcaster->cont_map, this);
 }
 
 DjVuPort::DjVuPort(const DjVuPort & port)
 {
   DjVuPortcaster *pcaster = get_portcaster();
   GCriticalSectionLock lock(& pcaster->map_lock );
-  GPosition p = pcaster->cont_map.contains(this);
-  if (!p) G_THROW( ERR_MSG("DjVuPort.not_alloc") );
-  pcaster->cont_map[p] = (void*)this;
+  activate_port(pcaster->cont_map, this);
   pcaster->copy_routes(this, &port);
 }
 
@@ -243,19 +263,6 @@ DjVuPort::~DjVuPort(void)
 
 
 namespace {
-using Routes = GMap<const void *, void *>;
-using Destinations = GList<void *>;
-using Distances = GMap<const void *, void *>;
-
-// Both port aliases and data pools replace an existing binding atomically.
-template<class Map, class Key, class Value>
-void set_binding(GCriticalSection &section, Map &bindings,
-                 const Key &key, const Value &value)
-{
-  GCriticalSectionLock lock(&section);
-  bindings[key] = value;
-}
-
 // Take a strong reference before releasing the lock. A miss must not
 // create a map entry, even when another route will satisfy the request.
 GP<DataPool>
@@ -267,6 +274,33 @@ lookup_pool(GCriticalSection &section, const GPMap<GURL, DataPool> &pools,
   if (pos)
     return pools[pos];
   return 0;
+}
+
+// Keep the legacy untyped storage at the edge of route traversal.
+// All destination operations require map_lock.
+void add_destination(Routes &routes, const DjVuPort *src, DjVuPort *dst)
+{
+  if (!routes.contains(src))
+    routes[src] = new Destinations();
+  Destinations &targets = *static_cast<Destinations *>(routes[src]);
+  if (!targets.contains(dst))
+    targets.append(dst);
+}
+
+void delete_destinations(Routes &routes, GPosition pos)
+{
+  delete static_cast<Destinations *>(routes[pos]);
+}
+
+template<class Visit>
+void visit_destinations(const Routes &routes, GPosition route, Visit visit)
+{
+  if (route)
+    {
+      const Destinations &targets = *static_cast<Destinations *>(routes[route]);
+      for (GPosition pos = targets; pos; ++pos)
+        visit(static_cast<DjVuPort *>(targets[pos]));
+    }
 }
 
 // A route owns its destination list, but never the ports in that list.
@@ -324,7 +358,7 @@ DjVuPortcaster::~DjVuPortcaster(void)
 {
    GCriticalSectionLock lock(&map_lock);
    for(GPosition pos=route_map;pos;++pos)
-      delete (GList<void *> *) route_map[pos];
+      delete_destinations(route_map, pos);
 }
 
 GP<DjVuPort>
@@ -423,7 +457,7 @@ DjVuPortcaster::del_port(const DjVuPort * port)
   // Update "route map"
   if (route_map.contains(port, pos))
   {
-    delete (GList<void *> *) route_map[pos];
+    delete_destinations(route_map, pos);
     route_map.del(pos);
   }
   for (pos = route_map; pos; )
@@ -442,9 +476,7 @@ DjVuPortcaster::add_route(const DjVuPort * src, DjVuPort * dst)
    if (cont_map.contains(src) && src->get_count()>0 &&
        cont_map.contains(dst) && dst->get_count()>0)
    {
-      if (!route_map.contains(src)) route_map[src]=new GList<void *>();
-      GList<void *> & list=*(GList<void *> *) route_map[src];
-      if (!list.contains(dst)) list.append(dst);
+      add_destination(route_map, src, dst);
    }
 }
 
@@ -483,39 +515,24 @@ DjVuPortcaster::copy_routes(DjVuPort * dst, const DjVuPort * src)
 }
 
 void
-DjVuPortcaster::add_to_closure(GMap<const void *, void *> & set,
-			       const DjVuPort * dst, int distance)
+DjVuPortcaster::add_to_closure(Distances &set, const DjVuPort *dst, int distance)
 {
-  // Assuming that the map's already locked
-  // GCriticalSectionLock lock(&map_lock);
-  set[dst]= (void*) (size_t) distance;
-  if (route_map.contains(dst))
-    {
-      GList<void *> & list=*(GList<void *> *) route_map[dst];
-      for(GPosition pos=list;pos;++pos)
-        {
-          DjVuPort * new_dst=(DjVuPort *) list[pos];
-          if (!set.contains(new_dst)) 
-            add_to_closure(set, new_dst, distance+1);
-        }
-   }
+  // compute_closure holds the lock for the entire walk.
+  set[dst] = (void *)(size_t)distance;
+  visit_destinations(route_map, route_map.contains(dst), [&](DjVuPort *target) {
+    if (!set.contains(target))
+      add_to_closure(set, target, distance + 1);
+  });
 }
 
 void
-DjVuPortcaster::compute_closure(const DjVuPort * src, GPList<DjVuPort> &list, bool sorted)
+DjVuPortcaster::compute_closure(const DjVuPort *src, GPList<DjVuPort> &list, bool sorted)
 {
    GCriticalSectionLock lock(&map_lock);
-   GMap<const void*, void*> set;
-   if (route_map.contains(src))
-   {
-      GList<void *> & list=*(GList<void *> *) route_map[src];
-      for(GPosition pos=list;pos;++pos)
-      {
-	       DjVuPort * dst=(DjVuPort *) list[pos];
-	       if (dst==src) add_to_closure(set, src, 0);
-	       else add_to_closure(set, dst, 1);
-      }
-   }
+   Distances set;
+   visit_destinations(route_map, route_map.contains(src), [&](DjVuPort *target) {
+     add_to_closure(set, target, target == src ? 0 : 1);
+   });
 
    if (sorted)
      append_by_distance(*this, list, set);

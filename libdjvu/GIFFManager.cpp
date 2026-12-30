@@ -130,14 +130,39 @@ GIFFChunk::set_name(GUTF8String name)
   store_chunk_id(name, GIFFChunk::name);
 }
 
+// A selector may omit FORM, but must spell out other container types.
+static bool
+matches_chunk_name(GUTF8String &name, const GUTF8String &type, const char *id)
+{
+  GUTF8String prefix;
+  split_chunk_name(name, prefix);
+  const GUTF8String sname = (name.substr(0,4)+"    ").substr(0,4);
+  return (prefix == type || (!giff_detail::has_type(prefix) && type == "FORM"))
+    && sname == id;
+}
+
 bool
 GIFFChunk::check_name(GUTF8String name)
 {
-  GUTF8String type;
-  split_chunk_name(name, type);
-  const GUTF8String sname = (name.substr(0,4)+"    ").substr(0,4);
-  return (type == GIFFChunk::type || (!type.length() && GIFFChunk::type == "FORM"))
-    && sname == GIFFChunk::name;
+  return matches_chunk_name(name, type, GIFFChunk::name);
+}
+
+// A bracket can select a sibling occurrence or the insertion position.
+// Parent creation checks for trailing text later, when resolving the
+// complete selector. A zero checked length defers that validation.
+static GUTF8String
+split_index(const GUTF8String &name, int &index, unsigned int checked_length)
+{
+  const int open = name.search('[');
+  if (open < 0)
+    return name;
+  const int close = name.search(']', open + 1);
+  if (close < 0)
+    G_THROW(ERR_MSG("GIFFManager.unmatched"));
+  if (checked_length > (unsigned int)(close + 1))
+    G_THROW(ERR_MSG("GIFFManager.garbage"));
+  index = name.substr(open + 1, close - open - 1).toInt();
+  return name.substr(0, open);
 }
 
 static GUTF8String
@@ -149,22 +174,8 @@ decode_child_name(const GUTF8String &name, int &number)
   if (name.search('.')>=0)
     G_THROW( ERR_MSG("GIFFManager.no_dots") );
 
-  number=0;
-  const int obracket=name.search('[');
-  GUTF8String short_name;
-  if (obracket >= 0)
-  {
-    const int cbracket=name.search(']',obracket+1);
-    if (cbracket < 0)
-      G_THROW( ERR_MSG("GIFFManager.unmatched") );
-    if (name.length() > (unsigned int)(cbracket+1))
-      G_THROW( ERR_MSG("GIFFManager.garbage") );
-    number= name.substr(obracket+1,cbracket-obracket-1).toInt();
-    short_name=name.substr(0,obracket);
-  }else
-  {
-    short_name=name;
-  }
+  number = 0;
+  GUTF8String short_name = split_index(name, number, name.length());
 
   const int colon=short_name.search(':');
   if (colon>=0)
@@ -237,6 +248,12 @@ count_children(const GPList<GIFFChunk> &children, const GUTF8String *name = null
   return count;
 }
 
+static bool
+is_property(const GIFFChunk &chunk)
+{
+  return chunk.get_type() == "PROP";
+}
+
 static void
 insert_child(GPList<GIFFChunk> &children, const GP<GIFFChunk> &child, int position)
 {
@@ -253,9 +270,9 @@ GIFFChunk::add_chunk(const GP<GIFFChunk> &chunk, int position)
   DEBUG_MSG("GIFFChunk::add_chunk(): Adding chunk to '" << get_name() <<
      "' @ position=" << position << "\n");
   DEBUG_MAKE_INDENT(3);
-  if (!type.length())
+  if (!is_container())
     type = "FORM";
-  if (chunk->get_type() == "PROP")
+  if (is_property(*chunk))
     type = "LIST";
   insert_child(chunks, chunk, position);
 }
@@ -294,10 +311,10 @@ static void
 save_children(IFFByteStream &stream, const GPList<GIFFChunk> &children)
 {
   for (GPosition pos = children; pos; ++pos)
-    if (children[pos]->get_type() == "PROP")
+    if (is_property(*children[pos]))
       children[pos]->save(stream);
   for (GPosition pos = children; pos; ++pos)
-    if (children[pos]->get_type() != "PROP")
+    if (!is_property(*children[pos]))
       children[pos]->save(stream);
 }
 
@@ -307,21 +324,24 @@ save_payload(IFFByteStream &stream, const TArray<char> &data)
   stream.get_bytestream()->writall((const char *)data, data.size());
 }
 
+// Plain IDs have no type separator in the on-disk header.
+static bool
+write_chunk_header(IFFByteStream &stream, const GIFFChunk &chunk, bool use_trick)
+{
+  const bool container = chunk.is_container();
+  stream.put_chunk(container ? chunk.get_full_name() : chunk.get_name(), use_trick);
+  return container;
+}
+
 void
 GIFFChunk::save(IFFByteStream &stream, bool use_trick)
 {
   DEBUG_MSG("GIFFChunk::save(): saving chunk '" << get_full_name() << "'\n");
   DEBUG_MAKE_INDENT(3);
-  if (is_container())
-    {
-      stream.put_chunk(get_full_name(), use_trick);
-      save_children(stream, chunks);
-    }
+  if (write_chunk_header(stream, *this, use_trick))
+    save_children(stream, chunks);
   else
-    {
-      stream.put_chunk(get_name(), use_trick);
-      save_payload(stream, data);
-    }
+    save_payload(stream, data);
   stream.close_chunk();
 }
 
@@ -340,17 +360,8 @@ component_end(const char *cursor)
 static GP<GIFFChunk>
 ensure_parent(GIFFChunk &parent, const GUTF8String &name)
 {
-  GUTF8String id = name;
   int number = 0;
-  const int open = name.search('[');
-  if (open >= 0)
-    {
-      const int close = name.search(']', open + 1);
-      if (close < 0)
-        G_THROW(ERR_MSG("GIFFManager.unmatched"));
-      number = name.substr(open + 1, close - open - 1).toInt();
-      id = name.substr(0, open);
-    }
+  const GUTF8String id = split_index(name, number, 0);
   for (int i=parent.get_chunks_number(id); i<number+1; ++i)
     parent.add_chunk(GIFFChunk::create(id));
   GP<GIFFChunk> child = parent.get_chunk(name);
@@ -359,142 +370,43 @@ ensure_parent(GIFFChunk &parent, const GUTF8String &name)
   return child;
 }
 
-void
-GIFFManager::add_chunk(GUTF8String parent_name, const GP<GIFFChunk> & chunk,
-		       int pos)
-      // parent_name is the fully qualified name of the PARENT
-      //             IT MAY BE EMPTY
-      // All the required chunks will be created
-      // pos=-1 means to append the chunk
-{
-  DEBUG_MSG("GIFFManager::add_chunk(): Adding chunk to name='" << parent_name << "'\n");
-  DEBUG_MAKE_INDENT(3);
-   
-  if (!top_level->get_name().length())
-  {
-    if ((!parent_name.length())||(parent_name[0]!='.'))
-      G_THROW( ERR_MSG("GIFFManager.no_top_name") );
-    if (parent_name.length() < 2)
-    {
-      // 'chunk' is actually the new top-level chunk
-      DEBUG_MSG("since parent_name=='.', making the chunk top-level\n");
-      if (!chunk->is_container())
-        G_THROW( ERR_MSG("GIFFManager.no_top_cont") );
-      top_level=chunk;
-      return;
-    }
-
-    DEBUG_MSG("Setting the name of the top-level chunk\n");
-    const int next_dot=parent_name.search('.',1);
-    if(next_dot>=0)
-    {
-      top_level->set_name(parent_name.substr(1,next_dot-1));
-    }else
-    {
-      top_level->set_name(parent_name.substr(1,(unsigned int)-1));
-    }
-  }
-
-  DEBUG_MSG("top level chunk name='" << top_level->get_name() << "'\n");
-   
-  if (parent_name.length() && parent_name[0] == '.')
-  {
-    int next_dot=parent_name.search('.',1);
-    if(next_dot<0)
-    {
-      next_dot=parent_name.length();
-    }
-    GUTF8String top_name=parent_name.substr(1,next_dot-1);
-    if (!top_level->check_name(top_name))
-      G_THROW( ERR_MSG("GIFFManager.wrong_name") "\t"+top_name);
-    parent_name=parent_name.substr(next_dot,(unsigned int)-1);
-  }
-
-  GP<GIFFChunk> cur_sec=top_level;
-  for (const char *start = parent_name; ; )
-  {
-    const char *end = component_end(start);
-    if (end > start)
-      cur_sec = ensure_parent(*cur_sec, GUTF8String(start, end-start));
-    if (!*end)
-      break;
-    start = end + 1;
-  }
-  cur_sec->add_chunk(chunk, pos);
-}
-
-void
-GIFFManager::add_chunk(GUTF8String name, const TArray<char> & data)
-      // name is fully qualified name of the chunk TO BE INSERTED.
-      //      it may contain brackets at the end to set the position
-      // All the required chunks will be created
-{
-  DEBUG_MSG("GIFFManager::add_chunk(): adding plain chunk with name='" << name << "'\n");
-  DEBUG_MAKE_INDENT(3);
-
-  GUTF8String chunk_name;
-  const int lastdot=name.rsearch('.');
-  if(lastdot < 0)
-  {
-    chunk_name=name;
-    name=name.substr(0,lastdot);
-  }else
-  {
-    chunk_name=name.substr(lastdot+1,(unsigned int)-1);
-  }
-
-  int pos=-1;
-  const int obracket=chunk_name.search('[');
-  if (obracket >= 0)
-  {
-    const int cbracket=chunk_name.search(']',obracket+1);
-    if (cbracket < 0)
-      G_THROW( ERR_MSG("GIFFManager.unmatched") );
-    if (name.length() > (unsigned int)(cbracket+1))
-      G_THROW( ERR_MSG("GIFFManager.garbage") );
-//    pos=atoi((const char *)chunk_name.substr(obracket+1,cbracket-obracket-1));
-    pos = chunk_name.substr(obracket+1,cbracket-obracket-1).toInt();
-    chunk_name=chunk_name.substr(0,obracket);
-  }
-  DEBUG_MSG("Creating new chunk with name " << chunk_name << "\n");
-  GP<GIFFChunk> chunk;
-  chunk=GIFFChunk::create(chunk_name, data);
-  add_chunk(name, chunk, pos);
-}
-
-void
-GIFFManager::del_chunk(void)
-{
-  DEBUG_MSG("GIFFManager::del_chunk(): Deleting chunk\n");
-  DEBUG_MAKE_INDENT(3);
-   
-  G_THROW( ERR_MSG("GIFFManager.del_empty") );
-}
-
-// Validate an absolute path, then leave the part relative to the root.
-// A path naming only the root is distinct from a trailing dot.
+// An absolute path names the root first. Only insertion may initialize
+// an unnamed root, including replacing it with a supplied container.
 static bool
-strip_root(GIFFChunk &root, GUTF8String &path)
+prepare_insertion(GP<GIFFChunk> &root, GUTF8String &path, const GP<GIFFChunk> &chunk)
 {
-  if (path[0] != '.')
-    return false;
+  const bool unnamed = !root->get_name().length();
+  if (!path.length() || path[0] != '.')
+    {
+      if (unnamed)
+        G_THROW(ERR_MSG("GIFFManager.no_top_name"));
+      return true;
+    }
+  if (unnamed && path.length() == 1)
+    {
+      if (!chunk->is_container())
+        G_THROW(ERR_MSG("GIFFManager.no_top_cont"));
+      root = chunk;
+      return false;
+    }
+
   const int dot = path.search('.', 1);
-  const GUTF8String name = path.substr(1, dot < 0 ? (unsigned int)-1 : dot - 1);
-  if (!root.check_name(name))
-    G_THROW( ERR_MSG("GIFFManager.wrong_name2") "\t"+name);
-  if (dot < 0)
-    return true;
-  path = path.substr(dot + 1, (unsigned int)-1);
-  return false;
+  const GUTF8String name = path.substr(1, dot < 0 ? -1 : dot - 1);
+  if (unnamed)
+    root->set_name(name);
+  if (!root->check_name(name))
+    G_THROW(ERR_MSG("GIFFManager.wrong_name") "\t"+name);
+  path = dot < 0 ? GUTF8String() : path.substr(dot + 1, -1);
+  return true;
 }
 
-// For deletion, leave the last component for the parent to remove. A
-// lookup instead visits that component and reports its sibling position.
+// During removal stop at the parent, leaving the last component in leaf.
+// Insertion creates missing ancestors. Lookup never modifies the tree.
 static GP<GIFFChunk>
-follow_path(GP<GIFFChunk> current, const char *start, int *position,
-            const char **leaf = nullptr)
+follow_path(GP<GIFFChunk> current, const GUTF8String &path, int *position,
+            const char **leaf = nullptr, bool create = false)
 {
-  for (;;)
+  for (const char *start = path; ; )
     {
       const char *end = component_end(start);
       if (leaf && !*end)
@@ -503,7 +415,10 @@ follow_path(GP<GIFFChunk> current, const char *start, int *position,
           return current;
         }
       if (end > start)
-        current = current->get_chunk(GUTF8String(start, end-start), position);
+        {
+          const GUTF8String name(start, end - start);
+          current = create ? ensure_parent(*current, name) : current->get_chunk(name, position);
+        }
       if (!current || !*end)
         return current;
       start = end + 1;
@@ -511,24 +426,79 @@ follow_path(GP<GIFFChunk> current, const char *start, int *position,
 }
 
 void
+GIFFManager::add_chunk(GUTF8String parent_name, const GP<GIFFChunk> &chunk, int pos)
+{
+  DEBUG_MSG("GIFFManager::add_chunk(): Adding chunk to name='" << parent_name << "'\n");
+  DEBUG_MAKE_INDENT(3);
+  if (prepare_insertion(top_level, parent_name, chunk))
+    follow_path(top_level, parent_name, nullptr, nullptr, true)->add_chunk(chunk, pos);
+}
+
+// The array overload historically passes the complete selector as the
+// parent path and validates a final bracket against that full length.
+static GUTF8String
+payload_id(const GUTF8String &path, int &position)
+{
+  const int dot = path.rsearch('.');
+  const GUTF8String name = dot < 0 ? path : path.substr(dot + 1, -1);
+  return split_index(name, position, path.length());
+}
+
+void
+GIFFManager::add_chunk(GUTF8String name, const TArray<char> &data)
+{
+  DEBUG_MSG("GIFFManager::add_chunk(): adding plain chunk with name='" << name << "'\n");
+  DEBUG_MAKE_INDENT(3);
+  int pos = -1;
+  const GUTF8String id = payload_id(name, pos);
+  add_chunk(name, GIFFChunk::create(id, data), pos);
+}
+
+void
+GIFFManager::del_chunk(void)
+{
+  del_chunk(GUTF8String());
+}
+
+// A path naming only the root is distinct from a trailing dot.
+static bool
+strip_root(const GP<GIFFChunk> &root, GUTF8String &path, const char *empty_error)
+{
+  if (!path.length())
+    G_THROW(empty_error);
+  if (path[0] != '.')
+    return false;
+  const int dot = path.search('.', 1);
+  const GUTF8String name = path.substr(1, dot < 0 ? -1 : dot - 1);
+  if (!root->check_name(name))
+    G_THROW(ERR_MSG("GIFFManager.wrong_name2") "\t"+name);
+  if (dot < 0)
+    return true;
+  path = path.substr(dot + 1, -1);
+  return false;
+}
+
+static void
+remove_descendant(const GP<GIFFChunk> &root, const GUTF8String &path)
+{
+  const char *leaf = nullptr;
+  GP<GIFFChunk> parent = follow_path(root, path, nullptr, &leaf);
+  if (!parent)
+    G_THROW(ERR_MSG("GIFFManager.cant_find") "\t"+GUTF8String(path));
+  if (!*leaf)
+    G_THROW(GUTF8String(ERR_MSG("GIFFManager.malformed") "\t")+path);
+  parent->del_chunk(leaf);
+}
+
+void
 GIFFManager::del_chunk(GUTF8String name)
 {
   DEBUG_MSG("GIFFManager::del_chunk(): Deleting chunk '" << name << "'\n");
   DEBUG_MAKE_INDENT(3);
-  if (!name.length())
-    G_THROW( ERR_MSG("GIFFManager.del_empty") );
-  if (strip_root(*top_level, name))
-    {
-      top_level = GIFFChunk::create();
-      return;
-    }
-  const char *leaf = nullptr;
-  GP<GIFFChunk> parent = follow_path(top_level, name, nullptr, &leaf);
-  if (!parent)
-    G_THROW( ERR_MSG("GIFFManager.cant_find") "\t"+GUTF8String(name));
-  if (!*leaf)
-    G_THROW(GUTF8String( ERR_MSG("GIFFManager.malformed") "\t")+name);
-  parent->del_chunk(leaf);
+  if (strip_root(top_level, name, ERR_MSG("GIFFManager.del_empty")))
+    top_level = GIFFChunk::create();
+  else
+    remove_descendant(top_level, name);
 }
 
 GP<GIFFChunk>
@@ -536,9 +506,7 @@ GIFFManager::get_chunk(GUTF8String name, int *position)
 {
   DEBUG_MSG("GIFFManager::get_chunk(): Returning chunk '" << name << "'\n");
   DEBUG_MAKE_INDENT(3);
-  if (!name.length())
-    G_THROW( ERR_MSG("GIFFManager.get_empty") );
-  if (strip_root(*top_level, name))
+  if (strip_root(top_level, name, ERR_MSG("GIFFManager.get_empty")))
     return top_level;
   return follow_path(top_level, name, position);
 }
@@ -551,29 +519,25 @@ GIFFManager::get_chunks_number(void)
   return top_level->get_chunks_number();
 }
 
+// A bare selector counts children. An absolute root is matched literally.
+static int
+count_path(GIFFManager &manager, GIFFChunk &root, const GUTF8String &path)
+{
+  const int dot = path.rsearch('.');
+  if (dot < 0)
+    return root.get_chunks_number(path);
+  if (!dot)
+    return root.get_name() == path.substr(1, -1) ? 1 : 0;
+  const GP<GIFFChunk> parent = manager.get_chunk(path.substr(0, dot));
+  return parent ? parent->get_chunks_number(path.substr(dot + 1, -1)) : 0;
+}
+
 int
 GIFFManager::get_chunks_number(const GUTF8String &name)
-   // Returns the number of chunks with given fully qualified name
 {
   DEBUG_MSG("GIFFManager::get_chunks_number(): name='" << name << "'\n");
   DEBUG_MAKE_INDENT(3);
-
-  int retval;
-  const int last_dot=name.rsearch('.');
-  if (last_dot<0)
-  {
-    retval=top_level->get_chunks_number(name);
-  }else if(!last_dot)
-  {
-    retval=(top_level->get_name()==name.substr(1,(unsigned int)-1))?1:0;
-  }else
-  {
-    GP<GIFFChunk> chunk=get_chunk(name.substr(0,last_dot));
-    retval=( chunk
-      ?(chunk->get_chunks_number(name.substr(last_dot+1,(unsigned int)-1)))
-      :0 );
-  }
-  return retval;
+  return count_path(*this, *top_level, name);
 }
 
 static GP<GIFFChunk>

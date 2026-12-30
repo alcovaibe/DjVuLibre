@@ -105,65 +105,58 @@ DjVuErrorList::notify_status(const DjVuPort * source, const GUTF8String &msg)
   return 1;
 }  
 
+static GUTF8String
+pop_message(GList<GUTF8String> &messages)
+{
+  GPosition first = messages;
+  if (!first)
+    return GUTF8String();
+  const GUTF8String message = messages[first];
+  messages.del(first);
+  return message;
+}
+
 GUTF8String
 DjVuErrorList::GetError(void)
 {
-  GUTF8String PrevError;
-  GPosition pos;
-  if((pos=Errors))
-  {
-    PrevError=Errors[pos];
-    Errors.del(pos);
-  }
-  return PrevError;
+  return pop_message(Errors);
 }
 
 GUTF8String
 DjVuErrorList::GetStatus(void)
 {
-  GUTF8String PrevStatus;
-  GPosition pos;
-  if((pos=Status))
-  {
-    PrevStatus=Status[pos];
-    Status.del(pos);
-  }
-  return PrevStatus;
+  return pop_message(Status);
+}
+
+// Only a child request needs to decode a bundled document.
+static GP<DataPool>
+stream_component(const GP<DataPool> &pool, const GUTF8String &name)
+{
+  GP<DjVmDoc> doc = DjVmDoc::create();
+  GP<ByteStream> stream = pool->get_stream();
+  doc->read(*stream);
+  return doc->get_data(name);
 }
 
 GP<DataPool>
-DjVuErrorList::request_data(const DjVuPort * source, const GURL & url)
+DjVuErrorList::request_data(const DjVuPort *source, const GURL &url)
 {
-   GP<DataPool> retval;
-   G_TRY
-   {
-     if (pool && url.protocol().downcase() == "data")
-     {
-       if(url == pool_url)
-       {
-         retval=pool;
-       }else if(url.base() == pool_url)
-       {
-         GUTF8String name=url.fname();
-         GP<DjVmDoc> doc=DjVmDoc::create();
-         GP<ByteStream> bs=pool->get_stream();
-         doc->read(*bs);
-         retval=doc->get_data(name);
-       }
-     }else if (url.is_local_file_url())
-     {
-//       GUTF8String fname=GOS::url_to_filename(url);
-//       if (GOS::basename(fname)=="-") fname="-";
-       retval=DataPool::create(url);
-     }
-   }
-   G_CATCH_ALL
-   {
-     retval=0;
-   } G_ENDCATCH;
-   return retval;
+  G_TRY
+    {
+      if (pool && url.protocol().downcase() == "data")
+        {
+          if (url == pool_url)
+            return pool;
+          if (url.base() == pool_url)
+            return stream_component(pool, url.fname());
+        }
+      else if (url.is_local_file_url())
+        return DataPool::create(url);
+    }
+  G_CATCH_ALL {} G_ENDCATCH;
+  return 0;
 }
- 
+
 
 #ifdef HAVE_NAMESPACES
 }

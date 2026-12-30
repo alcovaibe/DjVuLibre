@@ -98,25 +98,54 @@ call_callback(void (* callback)(void *), void *cl_data)
 
 #define MAX_OPEN_FILES	15
 
-/** The purpose of this class is to limit the number of files open by
-    connected DataPools. Now, when a DataPool is connected to a file, it
-    doesn't necessarily has it open. Every time it needs access to data
-    it's supposed to ask this file for the ByteStream. It should
-    also inform the class when it's going to die (so that the file can
-    be closed). OpenFiles makes sure, that the number of open files
-    doesn't exceed MAX_OPEN_FILES. When it does, it looks for the oldest
-    file, closes it and asks all DataPools working with it to ZERO
-    their GP<> pointers. */
+// A file has two independent lock domains. Reads and seeks must be
+// serialized, whereas registering a pool does not touch the stream.
+struct StreamClients
+{
+  GPList<DataPool> pools;
+  GCriticalSection lock;
+};
+
+namespace {
+void detach_clients(StreamClients &clients)
+{
+  GCriticalSectionLock lock(&clients.lock);
+  GPList<DataPool> &pools = clients.pools;
+  for (GPosition pos = pools; pos; ++pos)
+    if (pools[pos])
+      pools[pos]->clear_stream(false);
+  pools.empty();
+}
+
+int attach_client(StreamClients &clients, const GP<DataPool> &pool)
+{
+  GCriticalSectionLock lock(&clients.lock);
+  GPList<DataPool> &pools = clients.pools;
+  if (!pools.contains(pool))
+    pools.append(pool);
+  return pools.size();
+}
+
+int detach_client(StreamClients &clients, const GP<DataPool> &pool)
+{
+  GCriticalSectionLock lock(&clients.lock);
+  GPList<DataPool> &pools = clients.pools;
+  GPosition pos;
+  if (pools.search(pool, pos))
+    pools.del(pos);
+  return pools.size();
+}
+} // namespace
+
 class DataPool::OpenFiles_File : public GPEnabled
 {
 public:
-  GURL			url;
-  GP<ByteStream>	        stream;		// Stream connected to 'url'
-  GCriticalSection		stream_lock;
-  GPList<DataPool>		pools_list;	// List of pools using this stream
-  GCriticalSection		pools_lock;
-  unsigned long		open_time;	// Time when stream was open
-  
+  GURL url;
+  GP<ByteStream> stream;
+  GCriticalSection stream_lock;
+  StreamClients clients;
+  unsigned long open_time;
+
   int	add_pool(GP<DataPool> &pool);
   int	del_pool(GP<DataPool> &pool);
   
@@ -125,23 +154,29 @@ public:
   void clear_stream(void);
 };
 
+struct OpenFileRegistry
+{
+  GPList<DataPool::OpenFiles_File> files;
+  GCriticalSection lock;
+};
+
+// The registry limits the number of open streams. Eviction disconnects
+// every pool using the oldest stream. The next read opens it again.
 class DataPool::OpenFiles : public GPEnabled
 {
 private:
-   static OpenFiles	* global_ptr;
-
-   GPList<DataPool::OpenFiles_File>		files_list;
-   GCriticalSection	files_lock;
+   static OpenFiles *global_ptr;
+   OpenFileRegistry registry;
 public:
    static OpenFiles	* get(void);
 
-      // Opend the specified file if necessary (or finds an already open one)
+      // Opens the specified file if necessary (or finds an already open one)
       // and returns it. The caller (pool) is stored in the list associated
       // with the stream. Whenever OpenFiles decides, that this stream
       // had better be closed, it will order every pool from the list to
       // ZERO their references to it
    GP<DataPool::OpenFiles_File> request_stream(const GURL &url, GP<DataPool> pool);
-      // If there are more than MAX_STREAM_FILES open, close the oldest.
+      // If there are more than MAX_OPEN_FILES open, close the oldest.
    void		prune(void);
       // Removes the pool from the list associated with the stream.
       // If there is nobody else using this stream, the stream will
@@ -153,13 +188,20 @@ public:
 
 DataPool::OpenFiles * DataPool::OpenFiles::global_ptr;
 
+// Eviction uses the time the open started, not the last read time.
+static GP<ByteStream>
+open_cached_file(const GURL &url, unsigned long &opened)
+{
+  opened = GOS::ticks();
+  return ByteStream::create(url, "rb");
+}
+
 DataPool::OpenFiles_File::OpenFiles_File(const GURL &xurl, GP<DataPool> &pool) : url(xurl)
 {
    DEBUG_MSG("DataPool::OpenFiles_File::OpenFiles_File(): Opening file '" << url << "'\n");
    DEBUG_MAKE_INDENT(3);
    
-   open_time=GOS::ticks();
-   stream=ByteStream::create(url,"rb");
+   stream = open_cached_file(url, open_time);
    add_pool(pool);
 }
 
@@ -173,34 +215,23 @@ DataPool::OpenFiles_File::~OpenFiles_File(void)
 void
 DataPool::OpenFiles_File::clear_stream(void)
 {
-  GCriticalSectionLock lock(&pools_lock);
-  for(GPosition pos=pools_list;pos;++pos)
-    if(pools_list[pos])
-      pools_list[pos]->clear_stream(false);
-  pools_list.empty();
+  detach_clients(clients);
 }
 
 int
 DataPool::OpenFiles_File::add_pool(GP<DataPool> &pool)
 {
-   DEBUG_MSG("DataPool::OpenFiles_File::add_pool: pool=" << (void *) pool << "\n");
-   DEBUG_MAKE_INDENT(3);
-   GCriticalSectionLock lock(&pools_lock);
-   if (!pools_list.contains(pool))
-     pools_list.append(pool);
-   return pools_list.size();
+  DEBUG_MSG("DataPool::OpenFiles_File::add_pool: pool=" << (void *) pool << "\n");
+  DEBUG_MAKE_INDENT(3);
+  return attach_client(clients, pool);
 }
 
 int
 DataPool::OpenFiles_File::del_pool(GP<DataPool> &pool)
 {
-   DEBUG_MSG("DataPool::OpenFiles_File::del_pool: pool=" << (void *) pool << "\n");
-   DEBUG_MAKE_INDENT(3);
-   GCriticalSectionLock lock(&pools_lock);
-   GPosition pos;
-   if (pools_list.search(pool, pos))
-     pools_list.del(pos);
-   return pools_list.size();
+  DEBUG_MSG("DataPool::OpenFiles_File::del_pool: pool=" << (void *) pool << "\n");
+  DEBUG_MAKE_INDENT(3);
+  return detach_client(clients, pool);
 }
 
 inline DataPool::OpenFiles *
@@ -213,94 +244,99 @@ DataPool::OpenFiles::get(void)
    return global_ptr;
 }
 
-void
-DataPool::OpenFiles::prune(void)
+namespace {
+using OpenFile = DataPool::OpenFiles_File;
+
+// These operations run under the registry lock. Keep the first entry
+// on a tie, including when several files open within one clock tick.
+void prune_streams(GPList<OpenFile> &files)
 {
-  DEBUG_MSG("DataPool::OpenFiles::prune(void): "<<files_list.size()<< "\n");
-  DEBUG_MAKE_INDENT(3);
-  while(files_list.size()>MAX_OPEN_FILES)
+  while (files.size() > MAX_OPEN_FILES)
     {
-      // Too many open files (streams). Get rid of the oldest one.
-      unsigned long oldest_time=GOS::ticks();
-      GPosition oldest_pos=files_list;
-      for(GPosition pos=files_list;pos;++pos)
-        {
-          if (files_list[pos]->open_time<oldest_time)
-            {
-              oldest_time=files_list[pos]->open_time;
-              oldest_pos=pos;
-            }
-        }
-      files_list[oldest_pos]->clear_stream();
-      files_list.del(oldest_pos);
+      unsigned long oldest_time = GOS::ticks();
+      GPosition oldest = files;
+      for (GPosition pos = files; pos; ++pos)
+        if (files[pos]->open_time < oldest_time)
+          {
+            oldest_time = files[pos]->open_time;
+            oldest = pos;
+          }
+      files[oldest]->clear_stream();
+      files.del(oldest);
     }
 }
 
-//			  GP<ByteStream> & stream,
-//			  GCriticalSection ** stream_lock)
+GP<OpenFile> acquire_stream(DataPool::OpenFiles &cache, OpenFileRegistry &registry,
+                            const GURL &url, GP<DataPool> &pool)
+{
+  GCriticalSectionLock lock(&registry.lock);
+  GP<OpenFile> file;
+  for (GPosition pos = registry.files; pos; ++pos)
+    if (registry.files[pos]->url == url)
+      {
+        file = registry.files[pos];
+        break;
+      }
+  if (!file)
+    {
+      file = new OpenFile(url, pool);
+      registry.files.append(file);
+      cache.prune();
+    }
+  file->add_pool(pool);
+  return file;
+}
+
+void release_stream(OpenFileRegistry &registry, const GP<ByteStream> &stream, GP<DataPool> &pool)
+{
+  GCriticalSectionLock lock(&registry.lock);
+  for (GPosition pos = registry.files; pos; )
+    {
+      GPosition current = pos;
+      ++pos;
+      GP<OpenFile> file = registry.files[current];
+      if (file->stream == stream && !file->del_pool(pool))
+        registry.files.del(current);
+    }
+}
+
+// Dropping the registry references leaves streams held elsewhere alive.
+void release_all_streams(OpenFileRegistry &registry)
+{
+  GCriticalSectionLock guard(&registry.lock);
+  registry.files.empty();
+}
+} // namespace
+
+void
+DataPool::OpenFiles::prune(void)
+{
+  prune_streams(registry.files);
+}
+
 GP<DataPool::OpenFiles_File>
 DataPool::OpenFiles::request_stream(const GURL &url, GP<DataPool> pool)
 {
-   DEBUG_MSG("DataPool::OpenFiles::request_stream(): url='" << url << "'\n");
-   DEBUG_MAKE_INDENT(3);
-
-   GP<DataPool::OpenFiles_File> file;
-
-      // Check: maybe the stream has already been open by request of
-      // another DataPool
-   GCriticalSectionLock lock(&files_lock);
-   for(GPosition pos=files_list;pos;++pos)
-   {
-      if (files_list[pos]->url==url)
-      {
-	 DEBUG_MSG("found existing stream\n");
-	 file=files_list[pos];
-	 break;
-      }
-   }
-
-      // No? Open the stream, but check, that there are not
-      // too many streams open
-   if (!file)
-   {
-      file=new DataPool::OpenFiles_File(url, pool);
-      files_list.append(file);
-      prune();
-   }
-   
-   file->add_pool(pool);
-   return file;
+  DEBUG_MSG("DataPool::OpenFiles::request_stream(): url='" << url << "'\n");
+  DEBUG_MAKE_INDENT(3);
+  return acquire_stream(*this, registry, url, pool);
 }
 
 void
 DataPool::OpenFiles::stream_released(GP<ByteStream> &stream, GP<DataPool> pool)
 {
-   DEBUG_MSG("DataPool::OpenFiles::stream_release: stream=" 
-             << (void *)stream << " pool=" << (void *)pool << "\n");
-   DEBUG_MAKE_INDENT(3);
-   GCriticalSectionLock lock(&files_lock);
-   for(GPosition pos=files_list;pos;)
-   {
-     GPosition dpos = pos;
-     ++pos;
-     GP<DataPool::OpenFiles_File> f=files_list[dpos];
-     if ((ByteStream *)(f->stream) == (ByteStream *)stream)
-       if (f->del_pool(pool)==0)
-         files_list.del(dpos);
-   }
+  DEBUG_MSG("DataPool::OpenFiles::stream_release: stream="
+            << (void *)stream << " pool=" << (void *)pool << "\n");
+  DEBUG_MAKE_INDENT(3);
+  release_stream(registry, stream, pool);
 }
 
-// This isn't really an accurate url.  The files are not really
-// closed.  Instead they are dereferenced from the data pool.  If
-// a there is another reference to the respective bytestream, it
-// will remain open until dereferenced.
 void
 DataPool::OpenFiles::close_all(void)
 {
   DEBUG_MSG("DataPool::OpenFiles::close_all\n");
   DEBUG_MAKE_INDENT(3);
-  GCriticalSectionLock lock(&files_lock);
-  files_list.empty();
+  release_all_streams(registry);
 }
 
 //****************************************************************************
@@ -1570,34 +1606,25 @@ DataPool::trigger_cb(void)
    }
 }
 
-void
-DataPool::analyze_iff(void)
-      // In order to display decode progress properly, we need to know
-      // the size of the data. It's trivial to figure it out if is_eof()
-      // is true. Otherwise we need to make a prediction. Luckily all
-      // DjVuFiles have IFF structure, which makes it possible to do it.
-      // If due to some reason we fail, the length will remain -1.
+// The top-level chunk length excludes its type. The stream position
+// already accounts for that type and any optional file signature.
+static void
+read_iff_extent(const GP<ByteStream> &stream, int &length)
 {
-   DEBUG_MSG("DataPool::analyze_iff(): Trying to decode IFF structure of " << furl << ".\n");
-   DEBUG_MSG("in order to predict the DataPool's size\n");
-   DEBUG_MAKE_INDENT(3);
-
-   GP<ByteStream> str=get_stream();
-   
-   GP<IFFByteStream> giff=IFFByteStream::create(str);
-   IFFByteStream &iff=*giff;
-   GUTF8String chkid;
-   int size;
-   if ((size=iff.get_chunk(chkid)) && size>=0)
-   {
-      range.length=size+iff.tell()-4;
-      DEBUG_MSG("Got size=" << size << ", length=" << range.length << "\n");
-   }
+  const GP<IFFByteStream> iff = IFFByteStream::create(stream);
+  GUTF8String id;
+  const int size = iff->get_chunk(id);
+  if (size > 0)
+    length = size + iff->tell() - 4;
 }
 
-
-
-
+void
+DataPool::analyze_iff(void)
+{
+  DEBUG_MSG("DataPool::analyze_iff(): Trying to decode IFF structure of " << furl << ".\n");
+  DEBUG_MAKE_INDENT(3);
+  read_iff_extent(get_stream(), range.length);
+}
 
 //****************************************************************************
 //****************************** PoolByteStream ******************************
