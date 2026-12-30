@@ -48,7 +48,7 @@ github,sourceforge,status_at_source,source_updated_utc,area,master2_state,priori
 48,patches/45,accepted,2026-12-19,core,upstream-change,P2,
 49,bugs/375,open,2026-12-10,advisory,guarded,P0,
 50,bugs/376,open,2026-12-10,advisory,guarded,P0,
-51,bugs/377,open,2026-12-10,advisory,review-advisory,P0,
+51,bugs/377,open,2026-12-10,advisory,guarded,P0,
 52,bugs/378,closed,2026-12-29,advisory,upstream-change,P1,
 53,bugs/379,closed,2026-12-29,advisory,upstream-change,P1,
 54,bugs/1,closed,2012-11-08,lizardtech_djvu,archived,,

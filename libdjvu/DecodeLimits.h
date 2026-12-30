@@ -19,4 +19,12 @@
 # error DJVU_MAX_TEXT_ZONES must be in the range 1 to 262144
 #endif
 
+// JPEG decoding can hold a three-byte P6 stream and an RGB pixmap together.
+#ifndef DJVU_MAX_JPEG_PIXELS
+# define DJVU_MAX_JPEG_PIXELS 41943040
+#endif
+#if DJVU_MAX_JPEG_PIXELS < 1 || DJVU_MAX_JPEG_PIXELS > 41943040
+# error DJVU_MAX_JPEG_PIXELS must be in the range 1 to 41943040
+#endif
+
 #endif

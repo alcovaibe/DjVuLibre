@@ -36,8 +36,8 @@ EXTRA_DIST += AGENTS.md .gitignore .github/README.md \
 
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
-tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu
-tests_master2_decoder_limits_LDADD = libdjvu/libdjvulibre.la
+tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)
+tests_master2_decoder_limits_LDADD = libdjvu/libdjvulibre.la $(JPEG_LIBS)
 
 check-local: $(check_PROGRAMS)
 	if test "x$(build)" = "x$(host)"; then \

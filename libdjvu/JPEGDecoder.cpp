@@ -63,8 +63,10 @@
 #ifdef NEED_JPEG_DECODER
 
 #include "GSmartPointer.h"
+#include "DecodeLimits.h"
 #include "ByteStream.h"
 #include "GPixmap.h"
+#include <limits.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -129,6 +131,13 @@ djvu_error_exit (j_common_ptr cinfo)
 
 }
 
+static bool
+jpeg_dimensions_ok(JDIMENSION width, JDIMENSION height)
+{
+  return width && height && width <= USHRT_MAX && height <= USHRT_MAX &&
+         width <= DJVU_MAX_JPEG_PIXELS / height;
+}
+
 GP<GPixmap>
 JPEGDecoder::decode(ByteStream & bs )
 {
@@ -169,9 +178,23 @@ JPEGDecoder::decode(ByteStream & bs,GPixmap &pix)
 
   Impl::jpeg_byte_stream_src(&cinfo, bs);
 
-  (void) jpeg_read_header(&cinfo, TRUE);
+  // Check the source before libjpeg starts allocating decompression buffers,
+  // including the coefficient arrays needed for progressive images.
+  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK ||
+      !jpeg_dimensions_ok(cinfo.image_width, cinfo.image_height))
+  {
+    jpeg_destroy_decompress(&cinfo);
+    G_THROW("JPEGDecoder: invalid dimensions or pixel limit exceeded");
+  }
 
-  jpeg_start_decompress(&cinfo);
+  if (!jpeg_start_decompress(&cinfo) ||
+      !jpeg_dimensions_ok(cinfo.output_width, cinfo.output_height) ||
+      cinfo.output_components <= 0 ||
+      cinfo.output_width > (unsigned int)INT_MAX / cinfo.output_components)
+  {
+    jpeg_destroy_decompress(&cinfo);
+    G_THROW("JPEGDecoder: invalid output dimensions or stride");
+  }
   
   /* We may need to do some setup of our own at this point before reading
    * the data.  After jpeg_start_decompress() we have the correct scaled

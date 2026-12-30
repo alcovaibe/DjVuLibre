@@ -11,6 +11,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef HAVE_JPEG
+extern "C" {
+# include <jpeglib.h>
+}
+#endif
+
 static void check(bool ok, const char *why)
 {
   if (!ok)
@@ -139,12 +145,83 @@ static void test_text()
          (unsigned)DJVU_MAX_TEXT_ZONES);
 }
 
+#ifdef HAVE_JPEG
+// Generate ordinary baseline and progressive JPEGs using the linked library.
+static GP<ByteStream> jpeg_sample(unsigned w, unsigned h, bool gray, bool progressive)
+{
+  FILE *file = tmpfile();
+  check(file != 0, "Could not create temporary JPEG");
+  struct jpeg_compress_struct info;
+  struct jpeg_error_mgr errors;
+  info.err = jpeg_std_error(&errors);
+  jpeg_create_compress(&info);
+  jpeg_stdio_dest(&info, file);
+  info.image_width = w;
+  info.image_height = h;
+  info.input_components = gray ? 1 : 3;
+  info.in_color_space = gray ? JCS_GRAYSCALE : JCS_RGB;
+  jpeg_set_defaults(&info);
+  if (progressive)
+    jpeg_simple_progression(&info);
+  jpeg_start_compress(&info, TRUE);
+  JSAMPLE pixels[65 * 3] = {0};
+  JSAMPROW row = pixels;
+  check(w <= 65, "JPEG test row too long");
+  while (info.next_scanline < info.image_height)
+    jpeg_write_scanlines(&info, &row, 1);
+  jpeg_finish_compress(&info);
+  jpeg_destroy_compress(&info);
+  rewind(file);
+  return ByteStream::create(file, "rb", true);
+}
+
+static void jpeg_case(unsigned w, unsigned h, bool gray, bool progressive)
+{
+  GP<ByteStream> stream = jpeg_sample(w, h, gray, progressive);
+  GP<GPixmap> image = GPixmap::create();
+  bool rejected = false;
+  G_TRY
+    {
+      image->init(*stream);
+    }
+  G_CATCH(ex)
+    if (strcmp(ex.get_cause(), "JPEGDecoder: invalid dimensions or pixel limit exceeded"))
+      G_RETHROW;
+    rejected = true;
+  G_ENDCATCH
+  check(rejected == (w * h > DJVU_MAX_JPEG_PIXELS), "Wrong JPEG budget decision");
+  check(image->columns() == (rejected ? 0 : w) &&
+        image->rows() == (rejected ? 0 : h), "Unexpected JPEG output dimensions");
+}
+
+static void test_jpeg()
+{
+  for (int gray = 0; gray <= 1; ++gray)
+    for (int progressive = 0; progressive <= 1; ++progressive)
+      {
+        jpeg_case(63, 65, gray, progressive);
+        jpeg_case(64, 64, gray, progressive);
+        jpeg_case(17, 241, gray, progressive); // 4,097 pixels
+        jpeg_case(65, 64, gray, progressive);
+        jpeg_case(64, 65, gray, progressive);
+        jpeg_case(64, 64, gray, progressive);
+      }
+  printf("PASS: baseline and progressive JPEG, pixel limit %u\n",
+         (unsigned)DJVU_MAX_JPEG_PIXELS);
+}
+#endif
+
 int main()
 {
   G_TRY
     {
       test_iw44();
       test_text();
+#ifdef HAVE_JPEG
+      test_jpeg();
+#else
+      puts("SKIP: JPEG support is disabled");
+#endif
     }
   G_CATCH(ex)
     ex.perror();
