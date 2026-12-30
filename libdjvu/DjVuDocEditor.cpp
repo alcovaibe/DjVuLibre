@@ -134,6 +134,18 @@ DjVuDocEditor::~DjVuDocEditor(void)
    DataPool::close_all();
 }
 
+// A new editor needs a valid empty DJVM stream before document initialization.
+static GP<DataPool>
+empty_document(GURL &name)
+{
+  name=GURL::Filename::UTF8("noname.djvu");
+  const GP<DjVmDoc> doc=DjVmDoc::create();
+  const GP<ByteStream> stream=ByteStream::create();
+  doc->write(stream);
+  stream->seek(0, SEEK_SET);
+  return DataPool::create(stream);
+}
+
 void
 DjVuDocEditor::init(void)
 {
@@ -143,13 +155,7 @@ DjVuDocEditor::init(void)
       // If you remove this check be sure to delete thumb_map
    if (initialized) G_THROW( ERR_MSG("DjVuDocEditor.init") );
 
-   doc_url=GURL::Filename::UTF8("noname.djvu");
-
-   const GP<DjVmDoc> doc(DjVmDoc::create());
-   const GP<ByteStream> gstr(ByteStream::create());
-   doc->write(gstr);
-   gstr->seek(0, SEEK_SET);
-   doc_pool=DataPool::create(gstr);
+   doc_pool=empty_document(doc_url);
 
    orig_doc_type=UNKNOWN_TYPE;
    orig_doc_pages=0;
@@ -969,107 +975,117 @@ DjVuDocEditor::generate_ref_map(const GP<DjVuFile> & file,
    collect_parents(*djvm_dir, file, ref_map, visit_map);
 }
 
+namespace {
+// The legacy reference map stores one heap-allocated parent set per
+// child. Release any remaining sets even when a nested edit throws.
+typedef GMap<GUTF8String, void *> FileSet;
+struct IncludeParents
+{
+  FileSet entries;
+
+  IncludeParents() {}
+  ~IncludeParents()
+  {
+    for (GPosition pos=entries; pos; ++pos)
+      delete static_cast<FileSet *>(entries[pos]);
+  }
+private:
+  IncludeParents(const IncludeParents &);
+  IncludeParents &operator=(const IncludeParents &);
+};
+
+struct FileRemoval
+{
+  DjVuDocument &document;
+  const GP<DjVmDir> &directory;
+  GCriticalSection &thumb_lock;
+  GPMap<GUTF8String, DataPool> &thumb_map;
+};
+}
+
+static void
+unlink_parents(DjVuDocument &document, const GUTF8String &id, FileSet &refs)
+{
+  FileSet *parents=static_cast<FileSet *>(refs[id]);
+  if (!parents)
+    return;
+  for (GPosition pos=*parents; pos; ++pos)
+    {
+      const GUTF8String parent_id(parents->key(pos));
+      const GP<DjVuFile> parent=document.get_djvu_file(parent_id);
+      if (parent)
+        parent->unlink_file(id);
+    }
+  delete parents;
+  refs.del(id);
+}
+
+// Only the last parent can retire a shared include. Finish removing the
+// current directory record and thumbnail even if a child fails.
+static void
+remove_component(const FileRemoval &edit, const GUTF8String &id,
+                 bool remove_unref, FileSet &refs)
+{
+  unlink_parents(edit.document, id, refs);
+  GUTF8String errors;
+  const GP<DjVuFile> file=edit.document.get_djvu_file(id);
+  if (file)
+    {
+      G_TRY
+        {
+          GPList<DjVuFile> children=file->get_included_files(false);
+          for (GPosition pos=children; pos; ++pos)
+            {
+              const GP<DjVuFile> child=children[pos];
+              const GURL url=child->get_url();
+              const GUTF8String child_id(
+                edit.directory->name_to_file(url.fname())->get_load_name());
+              FileSet *parents=static_cast<FileSet *>(refs[child_id]);
+              if (parents)
+                parents->del(id);
+              if (remove_unref && (!parents || !parents->size()))
+                remove_component(edit, child_id, remove_unref, refs);
+            }
+        }
+      G_CATCH(exc)
+        {
+          errors+=exc.get_cause();
+        }
+      G_ENDCATCH;
+    }
+
+  edit.directory->delete_file(id);
+  GCriticalSectionLock lock(&edit.thumb_lock);
+  GPosition pos(edit.thumb_map.contains(id));
+  if (pos)
+    edit.thumb_map.del(pos);
+  if (errors.length())
+    G_THROW(errors);
+}
+
 void
 DjVuDocEditor::remove_file(const GUTF8String &id, bool remove_unref,
-                           GMap<GUTF8String, void *> & ref_map)
-      // Private function, which will remove file with ID id.
-      //
-      // If will also remove all INCL chunks in parent files pointing
-      // to this one
-      //
-      // Finally, if remove_unref is TRUE, we will go down the files
-      // hierarchy removing every file, which becomes unreferenced.
-      //
-      // ref_map will be used to find out list of parents referencing
-      // this file (required when removing INCL chunks)
+                           GMap<GUTF8String, void *> &ref_map)
 {
-      // First get rid of INCL chunks in parents
-   GMap<GUTF8String, void *> * parents=(GMap<GUTF8String, void *> *) ref_map[id];
-   if (parents)
-   {
-      for(GPosition pos=*parents;pos;++pos)
-      {
-         const GUTF8String parent_id((*parents).key(pos));
-         const GP<DjVuFile> parent(get_djvu_file(parent_id));
-         if (parent)
-           parent->unlink_file(id);
-      }
-      delete parents;
-      parents=0;
-      ref_map.del(id);
-   }
-
-      // We will accumulate errors here.
-   GUTF8String errors;
-
-      // Now modify the ref_map and process children if necessary
-   GP<DjVuFile> file=get_djvu_file(id);
-   if (file)
-   {
-      G_TRY {
-         GPList<DjVuFile> files_list=file->get_included_files(false);
-         for(GPosition pos=files_list;pos;++pos)
-         {
-            GP<DjVuFile> child_file=files_list[pos];
-            GURL child_url=child_file->get_url();
-            const GUTF8String child_id(
-              djvm_dir->name_to_file(child_url.fname())->get_load_name());
-            GMap<GUTF8String, void *> * parents=(GMap<GUTF8String, void *> *) ref_map[child_id];
-            if (parents) parents->del(id);
-
-            if (remove_unref && (!parents || !parents->size()))
-               remove_file(child_id, remove_unref, ref_map);
-         }
-      } G_CATCH(exc) {
-         if (errors.length()) errors+="\n\n";
-         errors+=exc.get_cause();
-      } G_ENDCATCH;
-   }
-
-      // Finally remove this file from the directory.
-   djvm_dir->delete_file(id);
-
-      // And get rid of its thumbnail, if any
-   GCriticalSectionLock lock(&thumb_lock);
-   GPosition pos(thumb_map.contains(id));
-   if (pos)
-   {
-     thumb_map.del(pos);
-   }
-   if (errors.length())
-     G_THROW(errors);
+  const FileRemoval edit={*this, djvm_dir, thumb_lock, thumb_map};
+  remove_component(edit, id, remove_unref, ref_map);
 }
 
 void
 DjVuDocEditor::remove_file(const GUTF8String &id, bool remove_unref)
 {
-   DEBUG_MSG("DjVuDocEditor::remove_file(): id='" << id << "'\n");
-   DEBUG_MAKE_INDENT(3);
+  DEBUG_MSG("DjVuDocEditor::remove_file(): id='" << id << "'\n");
+  DEBUG_MAKE_INDENT(3);
 
-   if (!djvm_dir->id_to_file(id))
-      G_THROW( ERR_MSG("DjVuDocEditor.no_file") "\t"+id);
+  if (!djvm_dir->id_to_file(id))
+    G_THROW( ERR_MSG("DjVuDocEditor.no_file") "\t"+id);
 
-      // First generate a map of references (containing the list of parents
-      // including this particular file. This will speed things up
-      // significatly.
-   GMap<GUTF8String, void *> ref_map;        // GMap<GUTF8String, GMap<GUTF8String, void *> *> in fact
-   GMap<GURL, void *> visit_map;        // To avoid loops
-
-   int pages_num=djvm_dir->get_pages_num();
-   for(int page_num=0;page_num<pages_num;page_num++)
-      generate_ref_map(get_djvu_file(page_num), ref_map, visit_map);
-
-      // Now call the function, which will do the removal recursively
-   remove_file(id, remove_unref, ref_map);
-
-      // And clear the ref_map
-   GPosition pos;
-   while((pos=ref_map))
-   {
-      GMap<GUTF8String, void *> * parents=(GMap<GUTF8String, void *> *) ref_map[pos];
-      delete parents;
-      ref_map.del(pos);
-   }
+  IncludeParents refs;
+  GMap<GURL, void *> visited;
+  const int count=djvm_dir->get_pages_num();
+  for (int page=0; page<count; ++page)
+    generate_ref_map(get_djvu_file(page), refs.entries, visited);
+  remove_file(id, remove_unref, refs.entries);
 }
 
 void
@@ -1101,75 +1117,66 @@ page_ids(DjVmDir &directory, const GList<int> &pages)
   return ids;
 }
 
-void
-DjVuDocEditor::remove_pages(const GList<int> & page_list, bool remove_unref)
+static void
+remove_selected_pages(DjVuDocEditor &editor, DjVmDir &directory,
+                      const GList<int> &pages, bool remove_unref)
 {
-   DEBUG_MSG("DjVuDocEditor::remove_pages() called\n");
-   DEBUG_MAKE_INDENT(3);
-
-      // First we need to translate page numbers to IDs (they will
-      // obviously be changing while we're removing pages one after another)
-   GP<DjVmDir> djvm_dir=get_djvm_dir();
-   if (djvm_dir)
-   {
-      const GList<GUTF8String> id_list=page_ids(*djvm_dir, page_list);
-      GPosition pos;
-      for(pos=id_list;pos;++pos)
-      {
-         GP<DjVmDir::File> frec=djvm_dir->id_to_file(id_list[pos]);
-         if (frec)
-            remove_page(frec->get_page_num(), remove_unref);
-      }
-   }
+  const GList<GUTF8String> ids=page_ids(directory, pages);
+  for (GPosition pos=ids; pos; ++pos)
+    {
+      const GP<DjVmDir::File> file=directory.id_to_file(ids[pos]);
+      if (file)
+        editor.remove_page(file->get_page_num(), remove_unref);
+    }
 }
 
 void
-DjVuDocEditor::move_file(const GUTF8String &id, int & file_pos,
-                         GMap<GUTF8String, void *> & map)
-      // NOTE! file_pos here is the desired position in DjVmDir *after*
-      // the record with ID 'id' is removed.
+DjVuDocEditor::remove_pages(const GList<int> &page_list, bool remove_unref)
 {
-   if (!map.contains(id))
-   {
-      map[id]=0;
+  DEBUG_MSG("DjVuDocEditor::remove_pages() called\n");
+  DEBUG_MAKE_INDENT(3);
+  const GP<DjVmDir> directory=get_djvm_dir();
+  if (directory)
+    remove_selected_pages(*this, *directory, page_list, remove_unref);
+}
 
-      GP<DjVmDir::File> file_rec=djvm_dir->id_to_file(id);
-      if (file_rec)
-      {
-         file_rec=new DjVmDir::File(*file_rec);
-         djvm_dir->delete_file(id);
-         djvm_dir->insert_file(file_rec, file_pos);
+// The insertion position is measured after erasing the original record.
+// Only pull dependencies forward. Appending a page never moves its children.
+static void
+move_component(DjVuDocument &document, const GP<DjVmDir> &directory,
+               const GUTF8String &id, int &file_pos, FileSet &visited)
+{
+  if (visited.contains(id))
+    return;
+  visited[id]=0;
+  GP<DjVmDir::File> record=directory->id_to_file(id);
+  if (!record)
+    return;
+  record=new DjVmDir::File(*record);
+  directory->delete_file(id);
+  directory->insert_file(record, file_pos);
+  if (file_pos<0)
+    return;
 
-         if (file_pos>=0)
-         {
-            file_pos++;
-        
-               // We care to move included files only if we do not append
-               // This is because the only reason why we move included
-               // files is to made them available sooner than they would
-               // be available if we didn't move them. By appending files
-               // we delay the moment when the data for the file becomes
-               // available, of course.
-            GP<DjVuFile> djvu_file=get_djvu_file(id);
-            if (djvu_file)
-            {
-               GPList<DjVuFile> files_list=djvu_file->get_included_files(false);
-               for(GPosition pos=files_list;pos;++pos)
-               {
-                  const GUTF8String name(files_list[pos]->get_url().fname());
-                  GP<DjVmDir::File> child_frec=djvm_dir->name_to_file(name);
+  ++file_pos;
+  const GP<DjVuFile> file=document.get_djvu_file(id);
+  if (!file)
+    return;
+  GPList<DjVuFile> children=file->get_included_files(false);
+  for (GPosition pos=children; pos; ++pos)
+    {
+      const GUTF8String name(children[pos]->get_url().fname());
+      const GP<DjVmDir::File> child=directory->name_to_file(name);
+      if (child && directory->get_file_pos(child)>file_pos)
+        move_component(document, directory, child->get_load_name(), file_pos, visited);
+    }
+}
 
-                     // If the child is positioned in DjVmDir AFTER the
-                     // file being processed (position is file_pos or greater),
-                     // move it to file_pos position
-                  if (child_frec)
-                     if (djvm_dir->get_file_pos(child_frec)>file_pos)
-                        move_file(child_frec->get_load_name(), file_pos, map);
-               }
-            }
-         }
-      }
-   }
+void
+DjVuDocEditor::move_file(const GUTF8String &id, int &file_pos,
+                         GMap<GUTF8String, void *> &map)
+{
+  move_component(*this, djvm_dir, id, file_pos, map);
 }
 
 void
@@ -1235,58 +1242,41 @@ sortList(const GList<int> & list)
    return l;
 }
 
-void
-DjVuDocEditor::move_pages(const GList<int> & _page_list, int shift)
+// Move the outermost page first. A page clipped at either boundary
+// reserves that slot so subsequent pages keep their relative order.
+static void
+shift_selected_pages(DjVuDocEditor &editor, const GP<DjVmDir> &directory,
+                     const GList<int> &sorted, int shift)
 {
-   if (!shift) return;
+  const GList<GUTF8String> ids=page_ids(*directory, sorted);
+  const bool toward_end=shift>0;
+  int boundary=toward_end ? directory->get_pages_num()-1 : 0;
+  GPosition pos=toward_end ? ids.lastpos() : ids.firstpos();
+  while (pos)
+    {
+      const GP<DjVmDir::File> file=directory->id_to_file(ids[pos]);
+      if (file)
+        {
+          const int page=file->get_page_num();
+          int target=page+shift;
+          if (toward_end && target>boundary)
+            target=boundary--;
+          else if (!toward_end && target<boundary)
+            target=boundary++;
+          editor.move_page(page, target);
+        }
+      if (toward_end)
+        --pos;
+      else
+        ++pos;
+    }
+}
 
-   GList<int> page_list=sortList(_page_list);
-
-   const GList<GUTF8String> id_list=page_ids(*djvm_dir, page_list);
-
-   if (shift<0)
-   {
-         // We have to start here from the smallest page number
-         // We will move it according to the 'shift', and all
-         // further moves are guaranteed not to affect its page number.
-
-         // We will be changing the 'min_page' to make sure that
-         // pages moved beyond the document will still be in correct order
-      int min_page=0;
-      for(GPosition pos=id_list;pos;++pos)
-      {
-         GP<DjVmDir::File> frec=djvm_dir->id_to_file(id_list[pos]);
-         if (frec)
-         {
-            int page_num=frec->get_page_num();
-            int new_page_num=page_num+shift;
-            if (new_page_num<min_page)
-               new_page_num=min_page++;
-            move_page(page_num, new_page_num);
-         }
-      }
-   } else
-   {
-         // We have to start here from the biggest page number
-         // We will move it according to the 'shift', and all
-         // further moves will not affect its page number.
-
-         // We will be changing the 'max_page' to make sure that
-         // pages moved beyond the document will still be in correct order
-      int max_page=djvm_dir->get_pages_num()-1;
-      for(GPosition pos=id_list.lastpos();pos;--pos)
-      {
-         GP<DjVmDir::File> frec=djvm_dir->id_to_file(id_list[pos]);
-         if (frec)
-         {
-            int page_num=frec->get_page_num();
-            int new_page_num=page_num+shift;
-            if (new_page_num>max_page)
-               new_page_num=max_page--;
-            move_page(page_num, new_page_num);
-         }
-      }
-   }
+void
+DjVuDocEditor::move_pages(const GList<int> &page_list, int shift)
+{
+  if (shift)
+    shift_selected_pages(*this, djvm_dir, sortList(page_list), shift);
 }
 
 void
@@ -1786,94 +1776,106 @@ store_file(const GP<DjVmDir> & src_djvm_dir, const GP<DjVmDoc> & djvm_doc,
    }
 }
 
-void
-DjVuDocEditor::save_pages_as(
-  const GP<ByteStream> &str, const GList<int> & _page_list)
+// Pages are sorted by the caller. Share one visited set across all of
+// them so an included dictionary is written once, before its first page.
+static void
+write_selection(DjVuDocument &document, const GP<DjVmDir> &directory,
+                const GList<int> &pages, const GP<ByteStream> &output)
 {
-   GList<int> page_list=sortList(_page_list);
-
-   GP<DjVmDoc> djvm_doc=DjVmDoc::create();
-   GMap<GURL, void *> map;
-   for(GPosition pos=page_list;pos;++pos)
-   {
-      GP<DjVmDir::File> frec=djvm_dir->page_to_file(page_list[pos]);
-      if (frec)
-      {
-         GP<DjVuFile> djvu_file=get_djvu_file(frec->get_load_name());
-         if (djvu_file)
-            store_file(djvm_dir, djvm_doc, djvu_file, map);
-      }
-   }
-   djvm_doc->write(str);
-}
-
-void
-DjVuDocEditor::save_file(const GUTF8String &file_id, const GURL &codebase,
-  const bool only_modified, GMap<GUTF8String,GUTF8String> & map)
-{
-  if(only_modified)
-  {
-    for(GPosition pos=files_map;pos;++pos)
+  const GP<DjVmDoc> selected=DjVmDoc::create();
+  GMap<GURL, void *> visited;
+  for (GPosition pos=pages; pos; ++pos)
     {
-      const GP<File> file_rec(files_map[pos]);
-      const bool file_modified=file_rec->pool ||
-        (file_rec->file && file_rec->file->is_modified());
-      if(!file_modified)
-      {
-        const GUTF8String id=files_map.key(pos);
-        const GUTF8String save_name(djvm_dir->id_to_file(id)->get_save_name());
-        if(id == save_name)
+      const GP<DjVmDir::File> record=directory->page_to_file(pages[pos]);
+      if (record)
         {
-          map[id]=id;
+          GP<DjVuFile> file=document.get_djvu_file(record->get_load_name());
+          if (file)
+            store_file(directory, selected, file, visited);
         }
-      }
     }
-  }
-  save_file(file_id,codebase,map);
+  selected->write(output);
 }
 
 void
-DjVuDocEditor::save_file(
-  const GUTF8String &file_id, const GURL &codebase,
-  GMap<GUTF8String,GUTF8String> & map)
+DjVuDocEditor::save_pages_as(const GP<ByteStream> &str, const GList<int> &pages)
 {
-   DEBUG_MSG("DjVuDocEditor::save_file(): ID='" << file_id << "'\n");
-   DEBUG_MAKE_INDENT(3);
+  write_selection(*this, djvm_dir, sortList(pages), str);
+}
 
-   if (!map.contains(file_id))
-   {
-      const GP<DjVmDir::File> file(djvm_dir->id_to_file(file_id));
+typedef GPMap<GUTF8String, DjVuDocEditor::File> EditorFiles;
+typedef GMap<GUTF8String, GUTF8String> SavedNames;
 
-      GP<DataPool> file_pool;
-      const GPosition pos(files_map.contains(file_id));
-      if (pos)
-      {
-         const GP<File> file_rec(files_map[pos]);
-         if (file_rec->file)
-            file_pool=file_rec->file->get_djvu_data(false);
-         else
-            file_pool=file_rec->pool;
-      }
+static void
+remember_unchanged_files(EditorFiles &files, const GP<DjVmDir> &directory,
+                         SavedNames &saved)
+{
+  for (GPosition pos=files; pos; ++pos)
+    {
+      const GP<DjVuDocEditor::File> entry=files[pos];
+      if (entry->pool || (entry->file && entry->file->is_modified()))
+        continue;
+      const GUTF8String id=files.key(pos);
+      const GUTF8String save_name(directory->id_to_file(id)->get_save_name());
+      if (id==save_name)
+        saved[id]=id;
+    }
+}
 
-      if (!file_pool)
-      {
-         DjVuPortcaster * pcaster=DjVuPort::get_portcaster();
-         file_pool=pcaster->request_data(this, id_to_url(file_id));
-      }
+void
+DjVuDocEditor::save_file(const GUTF8String &id, const GURL &codebase,
+                         const bool only_modified, GMap<GUTF8String,GUTF8String> &map)
+{
+  if (only_modified)
+    remember_unchanged_files(files_map, djvm_dir, map);
+  save_file(id, codebase, map);
+}
 
-      if (file_pool)
-      {
-         GMap<GUTF8String,GUTF8String> incl;
-         map[file_id]=get_djvm_doc()->save_file(codebase,*file,incl,file_pool);
-         for(GPosition pos=incl;pos;++pos)
-         {
-           save_file(incl.key(pos),codebase ,map);
-         }
-      }else
-      {
-        map[file_id]=file->get_save_name();
-      }
-   }
+// Indirect output always asks an active file for its current contents.
+// A standalone page may reuse its cached bytes if the file is unchanged.
+static GP<DataPool>
+cached_output(EditorFiles &files, const GUTF8String &id, bool standalone)
+{
+  const GPosition pos=files.contains(id);
+  if (!pos)
+    return 0;
+  const GP<DjVuDocEditor::File> entry=files[pos];
+  if (!entry->file || (standalone && entry->pool && !entry->file->is_modified()))
+    return entry->pool;
+  return entry->file->get_djvu_data(false);
+}
+
+static void
+save_component(DjVuDocument &document, const GP<DjVmDir> &directory,
+               EditorFiles &files, const GUTF8String &id, const GURL &codebase,
+               SavedNames &saved)
+{
+  DEBUG_MSG("DjVuDocEditor::save_file(): ID='" << id << "'\n");
+  DEBUG_MAKE_INDENT(3);
+  if (saved.contains(id))
+    return;
+  const GP<DjVmDir::File> file=directory->id_to_file(id);
+  GP<DataPool> pool=cached_output(files, id, false);
+  if (!pool)
+    pool=DjVuPort::get_portcaster()->request_data(&document, document.id_to_url(id));
+  if (!pool)
+    {
+      saved[id]=file->get_save_name();
+      return;
+    }
+
+  // Register this component before following any of its INCL chunks.
+  SavedNames includes;
+  saved[id]=document.get_djvm_doc()->save_file(codebase, *file, includes, pool);
+  for (GPosition pos=includes; pos; ++pos)
+    save_component(document, directory, files, includes.key(pos), codebase, saved);
+}
+
+void
+DjVuDocEditor::save_file(const GUTF8String &id, const GURL &codebase,
+                         GMap<GUTF8String,GUTF8String> &map)
+{
+  save_component(*this, djvm_dir, files_map, id, codebase, map);
 }
 
 void
@@ -1939,6 +1941,97 @@ write_indirect_index(IFFByteStream &iff, DjVmDir &directory, const GP<DjVmNav> &
   iff.flush();
 }
 
+// A standalone page goes to disk as DJVU. The editor still needs its
+// one-page DJVM representation in memory for subsequent edits.
+static void
+write_standalone_page(DjVuDocument &document, const GP<DjVmDir> &directory,
+                      EditorFiles &files, DjVuPortcaster *ports, const GURL &target)
+{
+  const GURL url=document.page_to_url(0);
+  const GUTF8String id(directory->page_to_file(0)->get_load_name());
+  GP<DataPool> pool=cached_output(files, id, true);
+  if (!pool)
+    pool=ports->request_data(&document, url);
+  if (pool)
+    {
+      DEBUG_MSG("Saving '" << url << "' to '" << target << "'\n");
+      DataPool::load_file(target);
+      const GP<ByteStream> output=ByteStream::create(target, "wb");
+      output->writall(octets, 4);
+      const GP<ByteStream> input=pool->get_stream();
+      output->copy(*input);
+    }
+}
+
+// Writing the bundle recalculates offsets. Publish its pool and directory
+// together, whether backing the editor with a file or a memory stream.
+static void
+store_bundle(DjVuDocument &document, const GURL *target, GP<DataPool> &pool,
+             GP<DataPool> &initial, GP<DjVmDir> &directory)
+{
+  const GP<DjVmDoc> doc=document.get_djvm_doc();
+  if (target)
+    DataPool::load_file(*target);
+  const GP<ByteStream> output=target ? ByteStream::create(*target, "wb")
+                                     : ByteStream::create();
+  doc->write(output);
+  if (target)
+    {
+      output->flush();
+      pool=DataPool::create(*target);
+    }
+  else
+    {
+      output->seek(0, SEEK_SET);
+      pool=DataPool::create(output);
+    }
+  initial=pool;
+  directory=doc->get_djvm_dir();
+}
+
+static void
+compress_document(DjVuDocument &document, const GP<DjVmDir> &directory,
+                  const GURL &target, bool bundled,
+                  void (*codec)(GP<ByteStream> &, const GURL &, bool))
+{
+  const GP<DjVmDoc> doc=document.get_djvm_doc();
+  GP<ByteStream> input=ByteStream::create();
+  doc->write(input);
+  input->flush();
+  input->seek(0, SEEK_SET);
+  codec(input, target, !(const DjVmDir *)directory ||
+        directory->get_files_num()==1 || bundled);
+}
+
+// Only after a successful write can we discard custom pools. Active files
+// stay in the cache and follow the new URL or the new document format.
+static void
+refresh_saved_files(EditorFiles &files, const GURL &target, bool moved, bool bundled)
+{
+  for (GPosition pos=files; pos;)
+    {
+      const GP<DjVuDocEditor::File> entry=files[pos];
+      entry->pool=0;
+      if (!entry->file)
+        {
+          GPosition old=pos;
+          ++pos;
+          files.del(old);
+        }
+      else
+        {
+          if (moved)
+            {
+              if (bundled)
+                entry->file->move(target);
+              else
+                entry->file->move(target.base());
+            }
+          ++pos;
+        }
+    }
+}
+
 void
 DjVuDocEditor::save_as(const GURL &where, bool bundled)
 {
@@ -1996,12 +2089,7 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
      {
        G_THROW( ERR_MSG("DjVuDocEditor.no_codec") );
      }
-     const GP<DjVmDoc> doc(get_djvm_doc());
-     GP<ByteStream> mbs(ByteStream::create());
-     doc->write(mbs);
-     mbs->flush();
-     mbs->seek(0,SEEK_SET);
-     djvu_compress_codec(mbs,save_doc_url,(!(const DjVmDir *)djvm_dir)||(djvm_dir->get_files_num()==1)||(save_doc_type!=INDIRECT));
+     compress_document(*this, djvm_dir, save_doc_url, bundled, djvu_compress_codec);
      files_map.empty();
      doc_url=GURL();
    }else
@@ -2018,48 +2106,8 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
      {
        // Here 'bundled' has no effect: we will save it as one page.
        DEBUG_MSG("saving one file...\n");
-       GURL file_url=page_to_url(0);
-       const GUTF8String file_id(djvm_dir->page_to_file(0)->get_load_name());
-       GP<DataPool> file_pool;
-       GPosition pos=files_map.contains(file_id);
-       if (pos)
-       {
-         const GP<File> file_rec(files_map[pos]);
-         if (file_rec->pool && (!file_rec->file ||
-                                !file_rec->file->is_modified()))
-         {
-           file_pool=file_rec->pool;
-         }else if (file_rec->file)
-         {
-           file_pool=file_rec->file->get_djvu_data(false);
-         }
-       }
-       // Even if file has not been modified (pool==0) we still want
-       // to save it.
-       if (!file_pool)
-         file_pool=pcaster->request_data(this, file_url);
-       if (file_pool)
-       {
-         DEBUG_MSG("Saving '" << file_url << "' to '" << save_doc_url << "'\n");
-         DataPool::load_file(save_doc_url);
-         const GP<ByteStream> gstr_out(ByteStream::create(save_doc_url, "wb"));
-         ByteStream &str_out=*gstr_out;
-         str_out.writall(octets, 4);
-         const GP<ByteStream> str_in(file_pool->get_stream());
-         str_out.copy(*str_in);
-       }
-
-       // Update the document's DataPool (to save memory)
-       const GP<DjVmDoc> doc(get_djvm_doc());
-       const GP<ByteStream> gstr=ByteStream::create();// One page: we can do it in the memory
-       doc->write(gstr);
-       gstr->seek(0, SEEK_SET);
-       const GP<DataPool> pool(DataPool::create(gstr));
-       doc_pool=pool;
-       init_data_pool=pool;
-
-         // Also update DjVmDir (to reflect changes in offsets)
-       djvm_dir=doc->get_djvm_dir();
+       write_standalone_page(*this, djvm_dir, files_map, pcaster, save_doc_url);
+       store_bundle(*this, 0, doc_pool, init_data_pool, djvm_dir);
      } else if (save_doc_type==INDIRECT)
      {
        DEBUG_MSG("Saving in INDIRECT format to '" << save_doc_url << "'\n");
@@ -2101,59 +2149,14 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
      {
         DEBUG_MSG("Saving in BUNDLED format to '" << save_doc_url << "'\n");
 
-         // Can't be very smart here. Simply overwrite the file.
-        const GP<DjVmDoc> doc(get_djvm_doc());
-        DataPool::load_file(save_doc_url);
-        const GP<ByteStream> gstr(ByteStream::create(save_doc_url, "wb"));
-        doc->write(gstr);
-        gstr->flush();
-
-         // Update the document data pool (not required, but will save memory)
-        doc_pool=DataPool::create(save_doc_url);
-        init_data_pool=doc_pool;
-
-         // Also update DjVmDir (to reflect changes in offsets)
-        djvm_dir=doc->get_djvm_dir();
+        store_bundle(*this, &save_doc_url, doc_pool, init_data_pool, djvm_dir);
      } else
      {
        G_THROW( ERR_MSG("DjVuDocEditor.cant_save") );
      }
 
-        // Now, after we have saved the document w/o any error, detach DataPools,
-        // which are in the 'File's list to save memory. Detach everything.
-        // Even in the case when File->file is non-zero. If File->file is zero,
-        // remove the item from the list at all. If it's non-zero, it has
-        // to stay there because by definition files_map[] contains the list
-        // of all active files and customized DataPools
-        //
-        // In addition to it, look thru all active files and change their URLs
-        // to reflect changes in the document's URL (if there was a change)
-        // Another reason why file's URLs must be changed is that we may have
-        // saved the document in a different format, which changes the rules
-        // of file url composition.
-     for(GPosition pos=files_map;pos;)
-       {
-	 const GP<File> file_rec(files_map[pos]);
-	 file_rec->pool=0;
-	 if (file_rec->file==0)
-	   {
-	     GPosition this_pos=pos;
-	     ++pos;
-	     files_map.del(this_pos);
-	   } else
-	   {
-	     // Change the file's url;
-	     if (doc_url!=save_doc_url ||
-		 orig_doc_type!=save_doc_type)
-	       {
-		 if (save_doc_type==BUNDLED)
-		   file_rec->file->move(save_doc_url);
-		 else
-		   file_rec->file->move(save_doc_url.base());
-	       }
-	     ++pos;
-	   }
-       }
+     const bool moved=doc_url!=save_doc_url || orig_doc_type!=save_doc_type;
+     refresh_saved_files(files_map, save_doc_url, moved, bundled);
    }
    orig_doc_type=save_doc_type;
    properties.type=save_doc_type;
