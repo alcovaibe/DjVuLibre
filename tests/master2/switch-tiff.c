@@ -23,7 +23,7 @@ static int associate_alpha(const char *file)
 }
 
 /* Six tiles include a partial column, row and corner. */
-static int tiles(const char *file, int mono)
+static int tiles(const char *file, int mono, uint16_t compression, int orientation)
 {
     unsigned char pixels[16 * 16 * 3];
     int i, ok = 1;
@@ -38,11 +38,43 @@ static int tiles(const char *file, int mono)
     TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, mono ? 1 : 3);
     TIFFSetField(image, TIFFTAG_PHOTOMETRIC, mono ? PHOTOMETRIC_MINISBLACK : PHOTOMETRIC_RGB);
     TIFFSetField(image, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(image, TIFFTAG_COMPRESSION, compression);
+    if (orientation) {
+        TIFFSetField(image, TIFFTAG_ORIENTATION, orientation);
+        TIFFSetField(image, TIFFTAG_RESOLUTIONUNIT, RESUNIT_INCH);
+        TIFFSetField(image, TIFFTAG_XRESOLUTION, 72.0);
+        TIFFSetField(image, TIFFTAG_YRESOLUTION, 72.0);
+    }
     for (i = 0; i < 6; ++i) {
         int j;
         for (j = 0; j < (int)sizeof(pixels); ++j)
             pixels[j] = (unsigned char)(13 * j + 31 * i);
         if (TIFFWriteEncodedTile(image, i, pixels, TIFFTileSize(image)) < 0)
+            ok = 0;
+    }
+    TIFFClose(image);
+    return !ok;
+}
+
+/* Two complete tiles in each of the R, G and B planes. */
+static int planar_tiles(const char *file)
+{
+    unsigned char pixels[16 * 16];
+    int i, ok = 1;
+    TIFF *image = TIFFOpen(file, "w");
+    if (!image)
+        return 1;
+    TIFFSetField(image, TIFFTAG_IMAGEWIDTH, 32);
+    TIFFSetField(image, TIFFTAG_IMAGELENGTH, 16);
+    TIFFSetField(image, TIFFTAG_TILEWIDTH, 16);
+    TIFFSetField(image, TIFFTAG_TILELENGTH, 16);
+    TIFFSetField(image, TIFFTAG_BITSPERSAMPLE, 8);
+    TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, 3);
+    TIFFSetField(image, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+    TIFFSetField(image, TIFFTAG_PLANARCONFIG, PLANARCONFIG_SEPARATE);
+    for (i = 0; i < 6; ++i) {
+        memset(pixels, 10 + 20 * i, sizeof(pixels));
+        if (TIFFWriteEncodedTile(image, i, pixels, sizeof(pixels)) < 0)
             ok = 0;
     }
     TIFFClose(image);
@@ -94,9 +126,15 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "--associate") == 0)
         return associate_alpha(argv[2]);
     if (strcmp(argv[1], "--rgb-tiles") == 0)
-        return tiles(argv[2], 0);
+        return tiles(argv[2], 0, COMPRESSION_NONE, 0);
     if (strcmp(argv[1], "--mono-tiles") == 0)
-        return tiles(argv[2], 1);
+        return tiles(argv[2], 1, COMPRESSION_NONE, 0);
+    if (strcmp(argv[1], "--zip-tiles") == 0)
+        return tiles(argv[2], 0, COMPRESSION_ADOBE_DEFLATE, argc >= 4 ? atoi(argv[3]) : 1);
+    if (strcmp(argv[1], "--jpeg-tiles") == 0)
+        return tiles(argv[2], 0, COMPRESSION_JPEG, 1);
+    if (strcmp(argv[1], "--planar-tiles") == 0)
+        return planar_tiles(argv[2]);
     if (strcmp(argv[1], "--jpeg-strips") == 0)
         return jpeg_strips(argv[2], argc >= 4 ? atoi(argv[3]) : 41,
                            argc >= 5 ? atoi(argv[4]) : (JPEGTABLESMODE_QUANT | JPEGTABLESMODE_HUFF));

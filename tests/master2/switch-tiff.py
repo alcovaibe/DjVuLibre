@@ -121,6 +121,29 @@ def page_metadata():
     print("PASS rotated inch and metric pages, CalGray, CIELab and 16-bit rejection")
 
 
+def page_options():
+    Image.new("L", (108, 72), 103).save("options.tif", dpi=(144, 144))
+    page, = convert_pages("options.tif", "-p", "letter", "-F", "-b", "-f",
+                          "-e", "20250102030405", "-c", "App", "-a", "Author",
+                          "-t", "Title", "-s", "Subject", "-k", "Keys")
+    assert (page.mediabox.width, page.mediabox.height) == (612, 792)
+    assert page.pdf.trailer["/Root"]["/ViewerPreferences"]["/FitWindow"]
+    obj, = page["/Resources"]["/XObject"].values()
+    assert obj.get_object()["/Interpolate"]
+    assert b"612.0000 0.0000 0.0000 408.0000 0.0000 192.0000 cm" in page.get_contents().get_data()
+    for key, value in (("CreationDate", "D:20250102030405"), ("Creator", "App"),
+                       ("Author", "Author"), ("Title", "Title"), ("Subject", "Subject"),
+                       ("Keywords", "Keys")):
+        assert page.pdf.metadata["/" + key] == value
+
+    # Override both densities and use centimetres for the page dimensions.
+    page, = convert_pages("options.tif", "-u", "m", "-w", "5.08", "-l", "7.62",
+                          "-r", "o", "-x", "182.88", "-y", "182.88")
+    assert (page.mediabox.width, page.mediabox.height) == (144, 216)
+    assert b"108.0000 0.0000 0.0000 72.0000 18.0000 72.0000 cm" in page.get_contents().get_data()
+    print("PASS paper size, centring, metric overrides, viewer preferences and document metadata")
+
+
 def colors():
     base = Image.frombytes("RGB", (37, 29), bytes(range(256)) * 13)
     for mode, space in (("RGB", "/DeviceRGB"), ("RGBA", "/DeviceRGB"),
@@ -164,6 +187,50 @@ def jpeg_tiles():
             decoded.load()
             assert decoded.mode == "RGB" and decoded.size == size
     print("PASS JPEG tile encoding, full, right, bottom and corner tiles")
+
+
+def tile_orientation():
+    # Maps from unrotated PDF coordinates to each TIFF orientation.
+    transforms = [(1, 0, 0, 1, 0, 0), (-1, 0, 0, 1, 39, 0),
+                  (-1, 0, 0, -1, 39, 25), (1, 0, 0, -1, 0, 25),
+                  (0, -1, -1, 0, 25, 39), (0, -1, 1, 0, 0, 39),
+                  (0, 1, 1, 0, 0, 0), (0, 1, -1, 0, 25, 0)]
+    for orientation, (a, b, c, d, e, f) in enumerate(transforms, 1):
+        subprocess.run(["./current", "--zip-tiles", "zip.tif", str(orientation)], check=True)
+        page, = convert_pages("zip.tif")
+        size = (39, 25) if orientation <= 4 else (25, 39)
+        assert (page.mediabox.width, page.mediabox.height) == size
+        matrices = [args for args, op in page.get_contents().operations if op == b"cm"]
+        objects = page["/Resources"]["/XObject"]
+        assert len(matrices) == len(objects) == 6
+        for i, transform in enumerate(matrices):
+            x, y = 16 * (i % 3), 9 if i < 3 else 0
+            width, height = min(16, 39 - x), 16 if i < 3 else 9
+            assert transform == [a * width, b * width, c * height, d * height,
+                                 a * x + c * y + e, b * x + d * y + f]
+            obj = objects[f"/Im1_{i + 1}"]
+            assert obj["/Filter"] == "/FlateDecode"
+            assert obj.get_data() == bytes((13 * (row * 48 + col) + 31 * i) % 256
+                                           for row in range(height) for col in range(width * 3))
+    print("PASS all eight orientations, six tile transforms and exact cropped Deflate pixels")
+
+
+def tile_samples():
+    subprocess.run(["./current", "--planar-tiles", "planar.tif"], check=True)
+    left, right = convert("planar.tif", "-d")
+    assert left.get_data() == bytes([10, 50, 90]) * 256
+    assert right.get_data() == bytes([30, 70, 110]) * 256
+
+    subprocess.run(["./current", "--jpeg-tiles", "jpeg.tif"], check=True)
+    objects = convert("jpeg.tif")
+    with Image.open("jpeg.tif") as image:
+        offsets, lengths, tables = (image.tag_v2[tag] for tag in (324, 325, 347))
+    data = Path("jpeg.tif").read_bytes()
+    assert len(objects) == len(offsets) == len(lengths) == 6
+    for obj, offset, length in zip(objects, offsets, lengths):
+        assert obj["/Filter"] == "/DCTDecode"
+        assert obj.get_data() == tables[:-2] + data[offset + 2:offset + length]
+    print("PASS planar colour interleaving and byte-exact JPEG tile passthrough")
 
 
 def jpeg_frame():
@@ -272,10 +339,13 @@ if __name__ == "__main__":
         multipage()
         page_directories()
         page_metadata()
+        page_options()
         transfer_function()
         colors()
         jpeg_strips()
         jpeg_tiles()
+        tile_orientation()
+        tile_samples()
         jpeg_frame()
         jpeg_local_tables()
         split_tables()
