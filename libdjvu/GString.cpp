@@ -1042,52 +1042,51 @@ GStringRep::strdup(const char *s) const
   return retval;
 }
 
+// Positive bounds can describe a buffer without a trailing NUL.
+static const char *
+bounded_string_end(const char *s, int count)
+{
+  while (count > 0 && *s)
+    {
+      ++s;
+      --count;
+    }
+  return s;
+}
+
 GP<GStringRep>
 GStringRep::substr(const char *s,const int start,const int len) const
 {
-  GP<GStringRep> retval;
-  if(s && s[0])
-  {
-    const unsigned int length=(start<0 || len<0)?(unsigned int)strlen(s):(unsigned int)(-1);
-    const char *startptr, *endptr;
-    if(start<0)
+  GP<GStringRep> result;
+  if (!s || !len || !*s)
+    return result;
+  const size_t length = (start < 0 || len < 0) ? strlen(s) : 0;
+  const char *first;
+  if (start < 0)
     {
-      startptr=s+length+start;
-      if(startptr<s)
-        startptr=s;
-    }else
-    { 
-      startptr=s;
-      for(const char * const ptr=s+start;(startptr<ptr)&&*startptr;++startptr)
-        EMPTY_LOOP;
+      const size_t back = -(start + 1) + 1u;
+      first = back < length ? s + (length - back) : s;
     }
-    if(len<0)
+  else
+    first = bounded_string_end(s, start);
+
+  const char *last;
+  if (len < 0)
     {
-      if(s+length+1 < startptr+len)
-      {
-        endptr=startptr;
-      }else
-      {
-        endptr=s+length+1+len;
-      } 
-    }else
-    {
-      endptr=startptr;
-      for(const char * const ptr=startptr+len;(endptr<ptr)&&*endptr;++endptr)
-        EMPTY_LOOP;
+      // -1 includes the last byte, -2 omits it, and so on.
+      const size_t omit = -(len + 1);
+      last = omit < length ? s + (length - omit) : s;
     }
-    if(endptr>startptr)
+  else
+    last = bounded_string_end(first, len);
+  if (last > first)
     {
-      retval=blank((size_t)(endptr-startptr));
-      char *data=retval->data;
-      for(; (startptr<endptr) && *startptr; ++startptr,++data)
-      {
-        data[0]=startptr[0];
-      }
-      data[0]=0;
+      const size_t count = last - first;
+      result = blank(count);
+      memcpy(result->data, first, count);
+      result->data[count] = 0;
     }
-  }
-  return retval;
+  return result;
 }
 
 GP<GStringRep>

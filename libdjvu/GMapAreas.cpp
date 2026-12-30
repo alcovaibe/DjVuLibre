@@ -471,6 +471,14 @@ GMapRect::unmap(GRectMapper &mapper)
 inline int
 GMapPoly::sign(int x) { return x<0 ? -1 : x>0 ? 1 : 0; }
 
+// The polygon edge test includes the right and top edges, unlike
+// the half-open pixel bounds used by GRect::contains.
+static bool
+inside_closed_rect(const GRect &rect, int x, int y)
+{
+  return x >= rect.xmin && x <= rect.xmax && y >= rect.ymin && y <= rect.ymax;
+}
+
 bool
 GMapPoly::does_side_cross_rect(const GRect & grect, int side)
 {
@@ -486,8 +494,7 @@ GMapPoly::does_side_cross_rect(const GRect & grect, int side)
      return false;
 
    return
-     (x1>=grect.xmin && x1<=grect.xmax && y1>=grect.ymin && y1<=grect.ymax) ||
-     (x2>=grect.xmin && x2<=grect.xmax && y2>=grect.ymin && y2<=grect.ymax) ||
+     inside_closed_rect(grect, x1, y1) || inside_closed_rect(grect, x2, y2) ||
      do_segments_intersect(grect.xmin, grect.ymin, grect.xmax, grect.ymax,
 			   x1, y1, x2, y2) ||
      do_segments_intersect(grect.xmax, grect.ymin, grect.xmin, grect.ymax,

@@ -285,6 +285,29 @@ static displaysubr disproutines[] =
 // ---------- ROUTINES FOR DISPLAYING CHUNK STRUCTURE
 
 static void
+display_directory_entry(ByteStream &out_str, DjVmInfo &info, int offset)
+{
+  if (!info.dir)
+    return;
+  const GP<DjVmDir::File> rec = info.map[offset];
+  if (!rec)
+    return;
+  GUTF8String id = rec->get_load_name();
+  GUTF8String title = rec->get_title();
+  out_str.format( "{%s}", (const char*) id);
+  if (rec->is_include())
+    out_str.format(" [I]");
+  if (rec->is_thumbnails())
+    out_str.format(" [T]");
+  if (rec->is_shared_anno())
+    out_str.format(" [S]");
+  if (rec->is_page())
+    out_str.format(" [P%d]", rec->get_page_num()+1);
+  if (id != title)
+    out_str.format(" (%s)", (const char*)title);
+}
+
+static void
 display_chunks(ByteStream & out_str, IFFByteStream &iff,
 	       const GUTF8String &head, DjVmInfo djvminfo)
 {
@@ -303,27 +326,7 @@ display_chunks(ByteStream & out_str, IFFByteStream &iff,
     GUTF8String msg;
     msg.format("%s%s [%d] ", (const char *)head, (const char *)id, size);
     out_str.format( "%s", (const char *)msg);
-    // Display DJVM is when adequate
-    if (djvminfo.dir)
-    {
-      GP<DjVmDir::File> rec = djvminfo.map[rawoffset];
-      if (rec)
-        {
-          GUTF8String id = rec->get_load_name();
-          GUTF8String title = rec->get_title();
-          out_str.format( "{%s}", (const char*) id);
-          if (rec->is_include())
-            out_str.format(" [I]");
-          if (rec->is_thumbnails())
-            out_str.format(" [T]");
-          if (rec->is_shared_anno())
-            out_str.format(" [S]");
-          if (rec->is_page())
-            out_str.format(" [P%d]", rec->get_page_num()+1);
-          if (id != title)
-            out_str.format(" (%s)", (const char*)title);
-        }
-    }
+    display_directory_entry(out_str, djvminfo, rawoffset);
     // Test chunk type
     iff.full_id(fullid);
     for (int i=0; disproutines[i].id; i++)

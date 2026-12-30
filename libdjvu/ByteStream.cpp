@@ -598,22 +598,21 @@ ByteStream::Stdio::~Stdio()
     fclose(fp);
 }
 
-GUTF8String
-ByteStream::Stdio::init(const char mode[])
+// A mode can supply a default standard stream when no file was opened.
+// The first read or write flag determines that stream, even in update mode.
+static const char *
+parse_stdio_mode(const char *mode, FILE *&fp, bool &can_read, bool &can_write, bool &binary)
 {
-  char const *mesg=0;
-  bool binary=false;
-  if(!fp)
-    must_close=false;
+  const char *mesg = nullptr;
   for (const char *s=mode; s && *s; s++)
   {
-    switch(*s) 
+    switch(*s)
     {
       case 'r':
         can_read=true;
         if(!fp) fp=stdin;
         break;
-      case 'w': 
+      case 'w':
       case 'a':
         can_write=true;
         if(!fp) fp=stdout;
@@ -628,6 +627,16 @@ ByteStream::Stdio::init(const char mode[])
         mesg= ERR_MSG("ByteStream.bad_mode"); //  Illegal mode in Stdio
     }
   }
+  return mesg;
+}
+
+GUTF8String
+ByteStream::Stdio::init(const char mode[])
+{
+  bool binary = false;
+  if (!fp)
+    must_close = false;
+  const char *mesg = parse_stdio_mode(mode, fp, can_read, can_write, binary);
   if(binary && fp) {
 #if defined(__CYGWIN32__)
     setmode(fileno(fp), O_BINARY);
@@ -635,21 +644,19 @@ ByteStream::Stdio::init(const char mode[])
     _setmode(_fileno(fp), _O_BINARY);
 #endif
   }
-  GUTF8String retval;
-  if(!mesg)
-  {
-    tell();
-  }else
-  {
-    retval=mesg;
-  }
-  if(mesg &&(fp && must_close))
-  {
-    fclose(fp);
-    fp=0;
-    must_close=false;
-  }
-  return retval;
+  if (!mesg)
+    {
+      tell();
+      return GUTF8String();
+    }
+  GUTF8String error(mesg);
+  if (fp && must_close)
+    {
+      fclose(fp);
+      fp = nullptr;
+      must_close = false;
+    }
+  return error;
 }
 
 #ifdef _WIN32

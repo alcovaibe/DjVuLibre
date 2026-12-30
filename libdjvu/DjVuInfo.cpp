@@ -92,6 +92,18 @@ DjVuInfo::DjVuInfo()
 {
 }
 
+static int
+info_orientation(unsigned char flags)
+{
+  switch (flags & 7)
+    {
+    case 6: return 1;
+    case 2: return 2;
+    case 5: return 3;
+    default: return 0;
+    }
+}
+
 void 
 DjVuInfo::decode(ByteStream &bs)
 {
@@ -109,22 +121,18 @@ DjVuInfo::decode(ByteStream &bs)
     G_THROW( ByteStream::EndOfFile );
   if (size < 5)
     G_THROW( ERR_MSG("DjVuInfo.corrupt_file") );
-  // Analyze data with backward compatibility in mind!
-  if (size>=2)
-    width = (buffer[0]<<8) + buffer[1];
-  if (size>=4)
-    height = (buffer[2]<<8) + buffer[3];
-  if (size>=5)
-    version = buffer[4];
+  // Every valid INFO has the five-byte legacy header.
+  width = (buffer[0]<<8) + buffer[1];
+  height = (buffer[2]<<8) + buffer[3];
+  version = buffer[4];
   if (size>=6 && buffer[5]!=0xff)
     version = (buffer[5]<<8) + buffer[4];
   if (size>=8 && buffer[7]!=0xff)
     dpi = (buffer[7]<<8) + buffer[6];
   if (size>=9)
     gamma = 0.1 * buffer[8];
-  int flags=0;
   if (size>=10)
-    flags = buffer[9];
+    orientation = info_orientation(buffer[9]);
   // Fixup
   if (gamma<0.3)
     gamma=0.3;
@@ -132,13 +140,6 @@ DjVuInfo::decode(ByteStream &bs)
     gamma=5.0;
   if (dpi < 25 || dpi > 6000)
     dpi = 300;
-  switch (flags & 0x7)
-    {
-    case 6:  orientation=1; break; 
-    case 2:  orientation=2; break; 
-    case 5:  orientation=3; break;
-    default: orientation=0; break;
-    }
 }
 
 void 

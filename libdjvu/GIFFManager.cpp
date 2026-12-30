@@ -335,6 +335,30 @@ component_end(const char *cursor)
   return cursor;
 }
 
+// Parent components use occurrence numbers. Create any intervening
+// siblings before resolving the complete selector with get_chunk().
+static GP<GIFFChunk>
+ensure_parent(GIFFChunk &parent, const GUTF8String &name)
+{
+  GUTF8String id = name;
+  int number = 0;
+  const int open = name.search('[');
+  if (open >= 0)
+    {
+      const int close = name.search(']', open + 1);
+      if (close < 0)
+        G_THROW(ERR_MSG("GIFFManager.unmatched"));
+      number = name.substr(open + 1, close - open - 1).toInt();
+      id = name.substr(0, open);
+    }
+  for (int i=parent.get_chunks_number(id); i<number+1; ++i)
+    parent.add_chunk(GIFFChunk::create(id));
+  GP<GIFFChunk> child = parent.get_chunk(name);
+  if (!child)
+    G_THROW(ERR_MSG("GIFFManager.unknown") "\t"+name);
+  return child;
+}
+
 void
 GIFFManager::add_chunk(GUTF8String parent_name, const GP<GIFFChunk> & chunk,
 		       int pos)
@@ -390,31 +414,8 @@ GIFFManager::add_chunk(GUTF8String parent_name, const GP<GIFFChunk> & chunk,
   for (const char *start = parent_name; ; )
   {
     const char *end = component_end(start);
-    if (end>start)
-    {
-      GUTF8String name(start,end-start);
-      GUTF8String short_name;
-      int number=0;
-      const int obracket=name.search('[');
-      if (obracket >= 0)
-      {
-        const int cbracket=name.search(']',obracket+1);
-        if (cbracket < 0)
-          G_THROW( ERR_MSG("GIFFManager.unmatched") );
-//        number=atoi((const char *)name.substr(obracket+1,cbracket-obracket-1));
-        number = name.substr(obracket+1,cbracket-obracket-1).toInt();
-        short_name=name.substr(0,obracket);
-      }else
-      {
-        short_name=name;
-      }
-
-      for(int i=cur_sec->get_chunks_number(short_name);i<number+1;i++)
-        cur_sec->add_chunk(GIFFChunk::create(short_name));
-      cur_sec=cur_sec->get_chunk(name);
-      if (!cur_sec)
-        G_THROW( ERR_MSG("GIFFManager.unknown") "\t"+name);
-    }
+    if (end > start)
+      cur_sec = ensure_parent(*cur_sec, GUTF8String(start, end-start));
     if (!*end)
       break;
     start = end + 1;

@@ -1978,6 +1978,15 @@ read_quoted_symbol(miniexp_io_t *io, int &c)
   return r;
 }
 
+static bool
+symbol_delimiter(const miniexp_io_t *io, int c)
+{
+  if (c == EOF || c == '(' || c == ')' || c == '|' || c == '"' ||
+      isspace(c) || !isascii(c) || !isprint(c))
+    return true;
+  return io->p_macrochar && io->p_macroqueue && c < 128 && c >= 0 && io->p_macrochar[c];
+}
+
 static miniexp_t
 read_symbol_or_number(miniexp_io_t *io, int &c)
 {
@@ -1985,13 +1994,8 @@ read_symbol_or_number(miniexp_io_t *io, int &c)
   char *s = 0;
   size_t l = 0;
   size_t m = 0;
-  for(;;)
+  while (!symbol_delimiter(io, c))
     {
-      if (c==EOF || c=='(' || c==')' || c=='|' || c=='\"'  
-          || isspace(c) || !isascii(c) || !isprint(c) 
-          || (io->p_macrochar && io->p_macroqueue  
-              && c < 128 && c >= 0 && io->p_macrochar[c] ) )
-        break;
       append(c,s,l,m);
       c = io->fgetc(io);
     }

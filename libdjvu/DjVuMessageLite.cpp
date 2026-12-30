@@ -339,6 +339,24 @@ render_body(const GUTF8String &format, const char conv,
   }
 }
 
+// Parse the part after '%'. An incomplete field leaves its percent
+// sign literal, so scanning can continue at the next character.
+static int
+field_end(const GUTF8String &text, int &i, long &index)
+{
+  const int len = text.length();
+  const int start = i;
+  index = 0;
+  while (i < len && isdigit((unsigned char)text[i])) {
+    if (index < 1000000)
+      index = index * 10 + (text[i] - '0');
+    ++i;
+  }
+  if (i == start || i >= len || text[i] != '!')
+    return -1;
+  return text.search('!', i + 1);
+}
+
 //  Scans 'text' once from left to right and copies it to 'result',
 //  replacing each field description by the argument selected by its
 //  position indicator.  Index 0 selects 'msg_number'; index N selects
@@ -370,21 +388,8 @@ substitute_fields(const GUTF8String &text,
       result += text.substr(pos, pct - pos);
     //  A field description is '%', decimal digits, '!', body, '!'
     int i = pct + 1;
-    long index = 0;
-    int ndigits = 0;
-    while (i < len && isdigit((unsigned char)text[i])) {
-      if (index < 1000000)
-        index = index * 10 + (text[i] - '0');
-      ndigits += 1;
-      i += 1;
-    }
-    if (ndigits == 0 || i >= len || text[i] != '!') {
-      //  Not a field description.  Keep the percent sign verbatim.
-      result += '%';
-      pos = pct + 1;
-      continue;
-    }
-    const int body_end = text.search('!', i + 1);
+    long index;
+    const int body_end = field_end(text, i, index);
     if (body_end < 0) {
       result += '%';
       pos = pct + 1;

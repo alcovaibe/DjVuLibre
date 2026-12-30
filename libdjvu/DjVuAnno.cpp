@@ -1316,6 +1316,14 @@ DjVuANT::del_all_items(const char * name, GLParser & parser)
    }
 }
 
+static const char *
+alignment_name(DjVuANT::alignment value)
+{
+  if (value < DjVuANT::ALIGN_UNSPEC || value >= align_strings_size)
+    return align_strings[DjVuANT::ALIGN_UNSPEC];
+  return align_strings[value];
+}
+
 GUTF8String
 DjVuANT::encode_raw(void) const
 {
@@ -1362,11 +1370,8 @@ DjVuANT::encode_raw(void) const
    del_all_items(ALIGN_TAG, parser);
    if (hor_align!=ALIGN_UNSPEC || ver_align!=ALIGN_UNSPEC)
    {
-      buffer= GUTF8String("(" ALIGN_TAG " ")
-        +align_strings[((hor_align<ALIGN_UNSPEC)||
-                        (hor_align>=align_strings_size))?ALIGN_UNSPEC:hor_align]
-        +" "+align_strings[((ver_align<ALIGN_UNSPEC)||
-                            (ver_align>=align_strings_size))?ALIGN_UNSPEC:ver_align]+")";
+      buffer = GUTF8String("(" ALIGN_TAG " ") + alignment_name(hor_align)
+        + " " + alignment_name(ver_align) + ")";
       parser.parse(buffer);
    }
       //*** Metadata
