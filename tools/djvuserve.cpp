@@ -352,6 +352,62 @@ search_cgi_arg(const char *name)
 }
 
 
+// A command line path is equivalent to a GET request. CGI requests
+// also carry the desired representation and download disposition.
+static void
+read_request(int argc, char **argv, bool &bundled, bool &download)
+{
+  if (argc == 1)
+    {
+      cgi = true;
+      g().pathinfo = GNativeString(getenv("PATH_INFO"));
+      g().pathtranslated = GNativeString(getenv("PATH_TRANSLATED"));
+      if (! g().pathinfo)
+        usage();
+      if (! g().pathtranslated)
+        G_THROW("No path information");
+      g().requestmethod = GNativeString(getenv("REQUEST_METHOD"));
+      g().querystring = GUTF8String(getenv("QUERY_STRING"));
+      if (search_cgi_arg("bundled"))
+        bundled = true;
+      if (search_cgi_arg("download") || search_cgi_arg("bundle"))
+        bundled = download = true;
+    }
+  else if (argc == 2)
+    {
+      cgi = false;
+      g().pathtranslated = GNativeString(argv[1]);
+      g().requestmethod = "GET";
+    }
+  if (! g().pathtranslated)
+    usage();
+  head = false;
+  if (g().requestmethod == "HEAD")
+    head = true;
+  else if (g().requestmethod != "GET")
+    G_THROW("Only serve HEAD and GET requests");
+}
+
+static void
+serve_path(GURL pathurl, bool bundled, bool download)
+{
+  if (pathurl.is_file())
+    {
+      djvuserver_file(pathurl, bundled, download);
+      return;
+    }
+  const GUTF8String id = pathurl.name();
+  pathurl = pathurl.base();
+  if (!pathurl.is_file())
+    G_THROW("File not found");
+  if (id != "index" && id != "index.djvu")
+    djvuserver_component(pathurl, id);
+  else if (bundled)
+    djvuserver_file(pathurl, bundled, download);
+  else
+    djvuserver_directory(pathurl);
+}
+
 int
 main(int argc, char ** argv)
 {
@@ -361,54 +417,8 @@ main(int argc, char ** argv)
       // Obtain path
       bool bundled = false;
       bool download = false;
-      if (argc == 1)
-        {
-          cgi = true;
-          g().pathinfo = GNativeString(getenv("PATH_INFO"));
-          g().pathtranslated = GNativeString(getenv("PATH_TRANSLATED"));
-          if (! g().pathinfo)
-            usage();
-          if (! g().pathtranslated)
-            G_THROW("No path information");
-          g().requestmethod = GNativeString(getenv("REQUEST_METHOD"));
-          g().querystring = GUTF8String(getenv("QUERY_STRING"));
-          if (search_cgi_arg("bundled"))
-            bundled = true;
-          if (search_cgi_arg("download") || search_cgi_arg("bundle"))
-            bundled = download = true;
-        }
-      else if (argc == 2)
-        {
-          cgi = false;
-          g().pathtranslated = GNativeString(argv[1]);
-          g().requestmethod = "GET";
-        }
-      if (! g().pathtranslated)
-        usage();
-      head = false;
-      if (g().requestmethod == "HEAD")
-        head = true;
-      else if (g().requestmethod != "GET")
-        G_THROW("Only serve HEAD and GET requests");
-      // Do it.
-      GURL pathurl = GURL::Filename::UTF8(g().pathtranslated);
-      if (pathurl.is_file())
-        {
-          djvuserver_file(pathurl, bundled, download);
-        }
-      else
-        {
-          GUTF8String id = pathurl.name();
-          pathurl = pathurl.base();
-          if (! pathurl.is_file())
-            G_THROW("File not found");
-          if (id != "index" && id != "index.djvu")
-            djvuserver_component(pathurl, id);
-          else if (bundled)
-            djvuserver_file(pathurl, bundled, download);
-          else
-            djvuserver_directory(pathurl);
-        }
+      read_request(argc, argv, bundled, download);
+      serve_path(GURL::Filename::UTF8(g().pathtranslated), bundled, download);
     }
   G_CATCH(ex)
     {

@@ -114,6 +114,24 @@ usage(void)
   exit(1);
 }
 
+// The executable name supplies a default only when no mode was given.
+// Historically bare bzz uses 1100 KiB, while explicit -e uses 2048 KiB.
+static int
+block_size(const GUTF8String &name, const GUTF8String &option)
+{
+  if (option[0] != '-')
+    {
+      if (name == "bzz") return 1100;
+      if (name == "unbzz") return 0;
+    }
+  else if (option == "-d")
+    return 0;
+  else if (option[1] == 'e')
+    return option[2] ? option.substr(2, option.length()).toInt() : 2048;
+  usage();
+  return -1;
+}
+
 int 
 main(int argc, char **argv)
 {
@@ -127,37 +145,12 @@ main(int argc, char **argv)
         usage();
       // Get program name
       program=dargv[0]=GOS::basename(dargv[0]);
-      // Obtain default mode from program name
-      int blocksize = -1;
-      if (dargv[0] == "bzz")
-        blocksize = 1100;
-      else if (dargv[0] == "unbzz")
-        blocksize = 0;
-      // Parse arguments
-      if (argc>=2 && dargv[1][0]=='-')
-        {
-          if (dargv[1][1]=='d' && dargv[1][2]==0)
-            {
-              blocksize = 0;
-            }
-          else if (dargv[1][1]=='e')
-            {
-              blocksize = 2048;
-              if (dargv[1][2])
-                 blocksize = dargv[1].substr(2, dargv[1].length()).toInt(); //atoi(2+(const char *)dargv[1]);
-            }
-          else 
-            usage();
-          dargv.shift(-1);
-          argc--;
-        }
-      if (blocksize < 0)
+      const int blocksize = block_size(dargv[0], dargv[1]);
+      const int first = dargv[1][0] == '-' ? 2 : 1;
+      if (blocksize < 0 || argc > first + 2)
         usage();
-      // Obtain filenames
-      const GURL::Filename::UTF8 inurl((argc>=2)?dargv[1]:GUTF8String("-"));
-      const GURL::Filename::UTF8 outurl((argc>=3)?dargv[2]:GUTF8String("-"));
-      if (argc >= 4)
-        usage();
+      const GURL::Filename::UTF8 inurl(first < argc ? dargv[first] : GUTF8String("-"));
+      const GURL::Filename::UTF8 outurl(first+1 < argc ? dargv[first+1] : GUTF8String("-"));
       // Action
       GP<ByteStream> in=ByteStream::create(inurl,"rb");
       GP<ByteStream> out=ByteStream::create(outurl,"wb");

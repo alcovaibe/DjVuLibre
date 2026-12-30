@@ -549,6 +549,21 @@ command_dump(ParsingByteStream &)
   obs->writall((const char*)ns, ns.length());
 }
 
+// A standalone IW44 form stores its dimensions in the first layer.
+static void
+print_wavelet_size(IFFByteStream &iff)
+{
+  GUTF8String id;
+  while (iff.get_chunk(id) && id != "BM44" && id != "PM44")
+    iff.close_chunk();
+  if (id == "BM44" || id == "PM44")
+    {
+      GP<IW44Image> image = IW44Image::create_decode(IW44Image::COLOR);
+      image->decode_chunk(iff.get_bytestream());
+      fprintf(stdout, "width=%d height=%d\n", image->get_width(), image->get_height());
+    }
+}
+
 static void
 print_size(const GP<DjVuFile> &file)
 {
@@ -571,17 +586,7 @@ print_size(const GP<DjVuFile> &file)
             }
         }
       else if (chkid == "FORM:BM44" || chkid == "FORM:PM44")
-        {
-          while (iff->get_chunk(chkid) && chkid!="BM44" && chkid!="PM44")
-            iff->close_chunk();
-          if (chkid=="BM44" || chkid=="PM44")
-            {
-              GP<IW44Image> junk=IW44Image::create_decode(IW44Image::COLOR);
-              junk->decode_chunk(iff->get_bytestream());
-              fprintf(stdout,"width=%d height=%d\n", 
-                      junk->get_width(), junk->get_height());
-            }
-        }
+        print_wavelet_size(*iff);
     }
   if (info)
     {
@@ -2337,6 +2342,41 @@ execute(GP<ByteStream> commands)
 }
 
 
+static bool
+parse_arguments(int argc, char **argv, GUTF8String &djvufile, GP<ByteStream> &commands)
+{
+  bool save = false;
+  for (int i = 1; i < argc; ++i)
+    {
+      const char *arg = argv[i];
+      if (!strcmp(arg, "-v"))
+        verbose = true;
+      else if (!strcmp(arg, "-s"))
+        save = true;
+      else if (!strcmp(arg, "-n"))
+        nosave = true;
+      else if (!strcmp(arg, "-u"))
+        utf8 = true;
+      else if (!strcmp(arg, "-f") || !strcmp(arg, "-e"))
+        {
+          if (commands || i+1 >= argc)
+            usage();
+          const char *script = argv[++i];
+          if (arg[1] == 'f')
+            commands = ByteStream::create(GURL::Filename::UTF8(GNativeString(script)), "r");
+          else
+            commands = ByteStream::create_static(script, strlen(script));
+        }
+      else if (arg[0] != '-' && !djvufile)
+        djvufile = GNativeString(arg);
+      else
+        usage();
+    }
+  if (!djvufile)
+    usage();
+  return save;
+}
+
 int 
 main(int argc, char **argv)
 {
@@ -2345,28 +2385,7 @@ main(int argc, char **argv)
      {
       GUTF8String djvufile;
       GP<ByteStream> commands;
-      bool save = false;
-      { // extra nesting for windows
-        for (int i=1; i<argc; i++)
-          if (!strcmp(argv[i],"-v"))
-            verbose = true;
-          else if (!strcmp(argv[i],"-s"))
-            save = true; 
-          else if (!strcmp(argv[i],"-n"))
-            nosave = true;
-          else if (!strcmp(argv[i],"-u"))
-            utf8 = true;
-          else if (!strcmp(argv[i],"-f") && i+1<argc && !commands)
-            commands = ByteStream::create(GURL::Filename::UTF8(GNativeString(argv[++i])), "r");
-          else if (!strcmp(argv[i],"-e") && !commands && i+1<argc && ++i)
-            commands = ByteStream::create_static(argv[i],strlen(argv[i]));
-          else if (argv[i][0] != '-' && !djvufile)
-            djvufile = GNativeString(argv[i]);
-          else
-            usage();
-      }
-      if (!djvufile)
-        usage();
+      const bool save = parse_arguments(argc, argv, djvufile, commands);
       // BOM
 #ifdef _WIN32
       if (utf8)

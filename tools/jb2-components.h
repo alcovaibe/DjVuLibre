@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Connected-component operations shared by cjb2.cpp and cpaldjvu.cpp.
+// Connected-component operations shared by cjb2, cpaldjvu and csepdjvu.
 // See those files for the original copyright notices.
 #ifndef DJVU_TOOLS_JB2_COMPONENTS_H
 #define DJVU_TOOLS_JB2_COMPONENTS_H
@@ -11,37 +11,45 @@
 
 namespace jb2
 {
-// Pack live component IDs, then bucket the runs into contiguous ranges.
-// Preserve the boundary between regular components and grid fragments.
+// Map live component IDs onto a dense range, preserving the boundary
+// between regular components and grid fragments. Cleanup can remove
+// even the final regular ID, so the map must cover its original index.
+template<class Run>
+static int
+compact_component_ids(const GTArray<Run> &runs, GTArray<int> &map, int &nregularccs)
+{
+  int maxccid = nregularccs - 1;
+  for (int n = 0; n < runs.size(); ++n)
+    if (runs[n].ccid > maxccid)
+      maxccid = runs[n].ccid;
+  map.resize(0, maxccid);
+  for (int n = 0; n <= maxccid; ++n)
+    map[n] = -1;
+  for (int n = 0; n < runs.size(); ++n)
+    if (runs[n].ccid >= 0)
+      map[runs[n].ccid] = 1;
+  int count = 0;
+  for (int n = 0; n <= maxccid; ++n)
+    if (map[n] > 0)
+      map[n] = count++;
+  while (nregularccs > 0 && map[nregularccs-1] < 0)
+    --nregularccs;
+  if (nregularccs > 0)
+    nregularccs = 1 + map[nregularccs-1];
+  return count;
+}
+
+// Bucket the runs into contiguous component ranges. Once the labels
+// have been updated, reuse the map to hold the next free slot per ID.
 template<class Run, class CC>
 static void
 group_runs_by_ccid(GTArray<Run> &runs, GTArray<CC> &ccs, int &nregularccs)
 {
+  GTArray<int> armap;
+  const int nid = compact_component_ids(runs, armap, nregularccs);
+  int *rmap = armap;
   int n;
   Run *pruns = runs;
-  // Find maximal ccid
-  // Include regular IDs even when cleanup removed the last few (or all).
-  int maxccid = nregularccs-1;
-  for (n=0; n<=runs.hbound(); n++)
-    if (pruns[n].ccid > maxccid)
-      maxccid = runs[n].ccid;
-  GTArray<int> armap(0,maxccid);
-  int *rmap = armap;
-  // Renumber ccs
-  for (n=0; n<=maxccid; n++)
-    armap[n] = -1;
-  for (n=0; n<=runs.hbound(); n++)
-    if (pruns[n].ccid >= 0)
-      rmap[ pruns[n].ccid ] = 1;
-  int nid = 0;
-  for (n=0; n<=maxccid; n++)
-    if (rmap[n] > 0)
-      rmap[n] = nid++;
-  // Adjust nregularccs (since ccs are renumbered)
-  while (nregularccs>0 && rmap[nregularccs-1]<0)
-    nregularccs -= 1;
-  if (nregularccs>0)
-    nregularccs = 1 + rmap[nregularccs-1];
   // Prepare cc descriptors
   ccs.resize(0,nid-1);
   for (n=0; n<nid; n++)

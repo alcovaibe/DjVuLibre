@@ -126,6 +126,43 @@ struct SecondaryHeader {
 } secondary;
 
 
+// Rebuild the standalone IW44 form. Only the first layer has the
+// secondary header that distinguishes color from grayscale.
+static void
+extract_wavelet(IFFByteStream &iff, const GUTF8String &id, GP<ByteStream> out)
+{
+  GUTF8String chkid;
+  GP<IFFByteStream> giffout=IFFByteStream::create(out);
+  IFFByteStream &iffout=*giffout;
+  int color_bg = -1;
+  while (iff.get_chunk(chkid))
+    {
+      if (chkid == id)
+        {
+          GP<ByteStream> gtemp=ByteStream::create();
+          ByteStream &temp=*gtemp;
+          temp.copy(*iff.get_bytestream());
+          temp.seek(0);
+          if (temp.readall((void*)&primary, sizeof(primary))<sizeof(primary))
+            G_THROW("Cannot read primary header in BG44 chunk");
+          if (primary.serial == 0)
+            {
+              if (temp.readall((void*)&secondary, sizeof(secondary))<sizeof(secondary))
+                G_THROW("Cannot read secondary header in BG44 chunk");
+              color_bg = ! (secondary.major & 0x80);
+              iffout.put_chunk(color_bg ? "FORM:PM44" : "FORM:BM44");
+            }
+          if (color_bg < 0)
+            G_THROW("IW44 chunks are not in proper order");
+          temp.seek(0);
+          iffout.put_chunk(color_bg ? "PM44" : "BM44");
+          iffout.copy(temp);
+          iffout.close_chunk();
+        }
+      iff.close_chunk();
+    }
+}
+
 static void
 extract_chunk(GP<ByteStream> ibs, const GUTF8String &id, GP<ByteStream> out)
 {
@@ -137,51 +174,18 @@ extract_chunk(GP<ByteStream> ibs, const GUTF8String &id, GP<ByteStream> out)
     G_THROW("Malformed DJVU file");
   if (chkid != "FORM:DJVU" && chkid != "FORM:DJVI" )
     G_THROW("This is not a layered DJVU file");
-  
 
-  // Special case for FG44 and BG44
   if (id == "BG44" || id == "FG44")
     {
-      // Rebuild IW44 file
-      GP<IFFByteStream> giffout=IFFByteStream::create(out);
-      IFFByteStream &iffout=*giffout;
-      int color_bg = -1;
-      while (iff.get_chunk(chkid))
-        {
-          if (chkid == id)
-            {
-              GP<ByteStream> gtemp=ByteStream::create();
-              ByteStream &temp=*gtemp;
-              temp.copy(*iff.get_bytestream());
-              temp.seek(0);
-              if (temp.readall((void*)&primary, sizeof(primary))<sizeof(primary))
-                G_THROW("Cannot read primary header in BG44 chunk");
-              if (primary.serial == 0)
-                {
-                  if (temp.readall((void*)&secondary, sizeof(secondary))<sizeof(secondary))
-                    G_THROW("Cannot read secondary header in BG44 chunk");
-                  color_bg = ! (secondary.major & 0x80);
-                  iffout.put_chunk(color_bg ? "FORM:PM44" : "FORM:BM44");
-                }
-              if (color_bg < 0)
-                G_THROW("IW44 chunks are not in proper order");
-              temp.seek(0);
-              iffout.put_chunk(color_bg ? "PM44" : "BM44");
-              iffout.copy(temp);
-              iffout.close_chunk();
-            }
-          iff.close_chunk();
-        }
+      extract_wavelet(iff, id, out);
+      return;
     }
-  else
+  // Concatenate all matching chunks.
+  while (iff.get_chunk(chkid))
     {
-      // Just concatenates all matching chunks
-      while (iff.get_chunk(chkid))
-        {
-          if (chkid == id)
-            out->copy(*iff.get_bytestream());
-          iff.close_chunk();
-        }
+      if (chkid == id)
+        out->copy(*iff.get_bytestream());
+      iff.close_chunk();
     }
 }
 

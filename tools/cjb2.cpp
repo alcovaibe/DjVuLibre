@@ -475,6 +475,39 @@ static int mapproc(thandle_t, tdata_t*, toff_t*) {
 static void unmapproc(thandle_t, tdata_t, toff_t) { 
 }
 
+// TIFF rows are packed most significant bit first. Uniform bytes can
+// be skipped when they continue the current run.
+static void
+add_tiff_runs(CCImage &rimg, const unsigned char *scanline, int width, int y)
+{
+  int lastx=0, off=0;
+  unsigned char mask=0, c=0, b=0;
+  for (int x=0; x<width; x++)
+    {
+      if (! mask)
+        {
+          b = scanline[off++];
+          while (b==c && x+8<width )
+            {
+              x = x + 8;  // speedup
+              b = scanline[off++];
+            }
+          mask = 0x80;
+        }
+      if ( (b ^ c) & mask )
+        {
+          c ^= 0xff;
+          if (c)
+            lastx = x;
+          else
+            rimg.add_single_run(y, lastx, x-1);
+        }
+      mask >>= 1;
+    }
+  if (c)
+    rimg.add_single_run(y, lastx, width-1);
+}
+
 static void
 read_tiff_page(CCImage &rimg, TIFF *tiff, cjb2opts &opts)
 {
@@ -518,32 +551,7 @@ read_tiff_page(CCImage &rimg, TIFF *tiff, cjb2opts &opts)
       if (photo != PHOTOMETRIC_MINISWHITE)
         for (int i=0; i<(int)scanlinesize; i++)
           scanline[i] ^= 0xff;
-      int lastx=0, off=0;
-      unsigned char mask=0, c=0, b=0;
-      for (int x=0; x<(int)w; x++)
-        {
-          if (! mask) 
-            {
-              b = scanline[off++];
-              while (b==c && x+8<(int)w )
-                {
-                  x = x + 8;  // speedup
-                  b = scanline[off++];
-                }
-              mask = 0x80;
-            }
-          if ( (b ^ c) & mask ) 
-            {
-              c ^= 0xff;
-              if (c)
-                lastx = x;
-              else
-                rimg.add_single_run(yy, lastx, x-1);
-            }
-          mask >>= 1;
-        }
-      if (c)
-        rimg.add_single_run(yy, lastx, w-1);
+      add_tiff_runs(rimg, scanline, w, yy);
     }
 }
 

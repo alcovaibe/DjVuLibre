@@ -405,6 +405,30 @@ add_to_string(GUTF8String &s, char *buffer, int len, int &bom)
     s += GUTF8String((const char*)buffer, len);
 }
 
+static int
+read_ps_escape(BufferByteStream &bs)
+{
+  int c = bs.get();
+  switch (c)
+    {
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case 'b': return '\b';
+    case 'f': return '\f';
+    }
+  if (c < '0' || c > '7')
+    return c;
+  int value = 0;
+  for (int n = 0; n < 3 && c >= '0' && c <= '7'; ++n)
+    {
+      value = value * 8 + c - '0';
+      c = bs.get();
+    }
+  bs.unget(c);
+  return value;
+}
+
 bool 
 BufferByteStream::read_ps_string(GUTF8String &s)
 {
@@ -422,37 +446,7 @@ BufferByteStream::read_ps_string(GUTF8String &s)
       if (c == ')')
         break;
       if (c == '\\')
-        {
-          c = get();
-          switch (c) 
-            {
-            case 'n': 
-              c='\n' ; break;
-            case 'r': 
-              c='\r' ; break;
-            case 't': 
-              c='\t' ; break;
-            case 'b': 
-              c='\b' ; break;
-            case 'f': 
-              c='\f' ; break;
-            default:
-              if (c>='0' && c<='7') 
-                {
-                  int n = 0;
-                  int x = 0;
-                  while (c>='0' && c<='7' && n<3)
-                    {
-                      x = (x * 8) + c - '0';
-                      c = get();
-                      n++;
-                    }
-                  unget(c);
-                  c = x;
-                }
-              break;
-            }
-        }
+        c = read_ps_escape(*this);
       if (c == EOF)
         return false;
       if (pos >= (int)sizeof(buffer))
@@ -522,8 +516,30 @@ public:
 private:
   unsigned int read_integer(BufferByteStream &bs);
   void insert_runs(int y, const short *x1x2color, int nruns);
+  void read_bitonal_runs(BufferByteStream &bs, short *row);
+  void read_color_runs(BufferByteStream &bs, short *row, int ncolors);
 };
 
+
+// A single comment may describe both layers. The last recognized
+// setting for each layer wins, even across consecutive comments.
+static void
+read_layer_flags(const char *comment, char &bg, char &fg)
+{
+  for (const char *s = comment; *s; ++s)
+    {
+      if (strncmp(s, "bg-", 3) && strncmp(s, "fg-", 3))
+        continue;
+      if (!strncmp(s+3, "bw", 2) || !strncmp(s+3, "gray", 4) ||
+          !strncmp(s+3, "color", 5))
+        {
+          if (*s == 'b')
+            bg = s[3];
+          else
+            fg = s[3];
+        }
+    }
+}
 
 // -- Helper for CRLEImage::CRLEImage(ByteStream &bs)
 unsigned int 
@@ -541,23 +557,7 @@ CRLEImage::read_integer(BufferByteStream &bs)
           c = bs.get();
         }
       *s = 0;
-      for(s = buffer; *s; s++)
-        {
-          if (!strncmp(s, "bg-", 3))
-            {
-              if (!strncmp(s+3,"bw",2)   ||
-                  !strncmp(s+3,"gray",4) ||
-                  !strncmp(s+3,"color",5)  )
-                bg_flags = s[3];
-            }
-          if (!strncmp(s, "fg-", 3))
-            {
-              if (!strncmp(s+3,"bw",2)   ||
-                  !strncmp(s+3,"gray",4) ||
-                  !strncmp(s+3,"color",5)  )
-                fg_flags = s[3];
-            }
-        }
+      read_layer_flags(buffer, bg_flags, fg_flags);
     }
   if (! bs.read_integer(x) )
     G_THROW("csepdjvu: corrupted input file (bad file header)");
@@ -587,7 +587,84 @@ CRLEImage::insert_runs(int y, const short *x1x2color, int count)
 }
 
 
-// -- Constructs CRLEImage from a run lenght encoded file,
+// R4 alternates white and black runs, starting with white on every row.
+void
+CRLEImage::read_bitonal_runs(BufferByteStream &bs, short *row)
+{
+  int x, c, n;
+  unsigned char p = 0;
+  short *px = row;
+  n = height - 1;
+  c = 0;
+  while (n >= 0)
+    {
+      if (bs.eof())
+        G_THROW( ByteStream::EndOfFile );
+      x = bs.get();
+      if (x >= 0xc0)
+        x = (bs.get()) + ((x - 0xc0) << 8);
+      if (c+x > width)
+        G_THROW("csepdjvu: corrupted input file (lost RLE sync.)");
+      if (p)
+        {
+          px[0] = c;
+          px[1] = c+x-1;
+          px[2] = 0;
+          px += 3;
+        }
+      c += x;
+      p = 1 - p;
+      if (c >= width)
+        {
+          insert_runs(n, row, (px-row)/3);
+          c = 0;
+          p = 0;
+          n -= 1;
+          px = row;
+        }
+    }
+}
+
+// R6 packs a 12-bit palette index and a 20-bit length in each run.
+void
+CRLEImage::read_color_runs(BufferByteStream &bs, short *row, int ncolors)
+{
+  int x, c, n, p;
+  n = height - 1;
+  c = 0;
+  short *px = row;
+  while (n >= 0)
+    {
+      if (bs.eof())
+        G_THROW( ByteStream::EndOfFile );
+      x  = (bs.get() << 24);
+      x  |= (bs.get() << 16);
+      x  |= (bs.get() << 8);
+      x  |= (bs.get());
+      p = (x >> 20) & 0xfff;
+      x = (x & 0xfffff);
+      if (c+x > width)
+        G_THROW("csepdjvu: corrupted input file (lost RLE sync.)");
+      if (p >= 0 && p < ncolors)
+        {
+          px[0] = c;
+          px[1] = c+x-1;
+          px[2] = p;
+          px += 3;
+        }
+      c += x;
+      if (c >= width)
+        {
+          insert_runs(n, row, (px-row)/3);
+          c = 0;
+          p = 0;
+          n -= 1;
+          px = row;
+        }
+    }
+}
+
+// -- Constructs CRLEImage from a run length encoded file,
 //    making sure that runs are properly sorted.
 CRLEImage::CRLEImage(BufferByteStream &bs)
   : height(0), width(0), nregularccs(0), bg_flags(0), fg_flags(0)
@@ -610,39 +687,7 @@ CRLEImage::CRLEImage(BufferByteStream &bs)
       GP<ByteStream> gzbs=ByteStream::create_static(zeroes,4);
       ByteStream &zbs=*gzbs;
       pal->decode_rgb_entries(zbs, 1);
-      // RLE format
-      int x, c, n;
-      unsigned char p = 0;
-      short *px = ax;
-      n = height - 1;
-      c = 0;
-      while (n >= 0)
-        {
-          if (bs.eof())
-            G_THROW( ByteStream::EndOfFile );
-          x = bs.get();
-          if (x >= 0xc0)
-            x = (bs.get()) + ((x - 0xc0) << 8);
-          if (c+x > width)
-            G_THROW("csepdjvu: corrupted input file (lost RLE sync.)");
-          if (p)
-            {
-              px[0] = c;
-              px[1] = c+x-1;
-              px[2] = 0;
-              px += 3;
-            }
-          c += x;
-          p = 1 - p;
-          if (c >= width)
-            {
-              insert_runs(n, ax, (px-ax)/3);
-              c = 0;
-              p = 0;
-              n -= 1; 
-              px = ax;
-            }
-        }
+      read_bitonal_runs(bs, ax);
     } else if (magic == 0x5236) { // Color-RLE data 
       // Read ncolors and skip one character.
       int ncolors = read_integer(bs);
@@ -653,40 +698,7 @@ CRLEImage::CRLEImage(BufferByteStream &bs)
 
       pal = DjVuPalette::create();
       pal->decode_rgb_entries(bs, ncolors);
-      // RLE format
-      int x, c, n, p;
-      n = height - 1;
-      c = 0;
-      short *px = ax;
-      while (n >= 0)
-        {
-          if (bs.eof())
-            G_THROW( ByteStream::EndOfFile );
-          x  = (bs.get() << 24);
-          x  |= (bs.get() << 16);
-          x  |= (bs.get() << 8);
-          x  |= (bs.get());
-          p = (x >> 20) & 0xfff;
-          x = (x & 0xfffff);
-          if (c+x > width)
-            G_THROW("csepdjvu: corrupted input file (lost RLE sync.)");
-          if (p >= 0 && p < ncolors)
-            {
-              px[0] = c;
-              px[1] = c+x-1;
-              px[2] = p;
-              px += 3;
-            }
-          c += x;
-          if (c >= width)
-            {
-              insert_runs(n, ax, (px-ax)/3);
-              c = 0;
-              p = 0;
-              n -= 1; 
-              px = ax;
-            }
-        }
+      read_color_runs(bs, ax, ncolors);
     } else { // Unrecognized file
       G_THROW("csepdjvu: corrupted input file (bad file header)");
     }
@@ -988,6 +1000,7 @@ protected:
   bool allspace(const TxtMark *mark);
   void textmark(GP<TxtMark> mark);
   void textflush(void);
+  void append_text_line(const GPList<TxtMark> &words);
 };
 
 Comments::Comments(int w, int h, const csepdjvuopts &opts)
@@ -1187,6 +1200,49 @@ Comments::textmark(GP<TxtMark> mark)
   lasty = mark->y + mark->dy;
 }
 
+void
+Comments::append_text_line(const GPList<TxtMark> &words)
+{
+  if (!words.size())
+    return;
+  if (! txt)
+    {
+      txt = DjVuTXT::create();
+      txt->page_zone.ztype = DjVuTXT::PAGE;
+      txt->page_zone.rect = GRect(0,0,w,h);
+      txt->page_zone.text_start = 0;
+      txt->page_zone.text_length = 0;
+    }
+  DjVuTXT::Zone *lzone = txt->page_zone.append_child();
+  lzone->ztype = DjVuTXT::LINE;
+  lzone->text_start = txt->textUTF8.length();
+  lzone->text_length = 0;
+  for (GPosition p = words; p; ++p)
+    {
+      GP<TxtMark> word = words[p];
+      mapper.map(word->r);
+      if (detail >= DjVuTXT::WORD)
+        {
+          DjVuTXT::Zone *wzone = lzone->append_child();
+          wzone->ztype = DjVuTXT::WORD;
+          wzone->text_start = txt->textUTF8.length();
+          txt->textUTF8 += word->s;
+          wzone->text_length =
+            txt->textUTF8.length() - wzone->text_start;
+          wzone->rect = word->r;
+          lzone->rect.recthull(lzone->rect, word->r);
+        }
+      else
+        {
+          if (lzone->text_length > 0) txt->textUTF8 += " ";
+          txt->textUTF8 += word->s;
+          lzone->text_length =
+            txt->textUTF8.length() - lzone->text_start;
+          lzone->rect.recthull(lzone->rect, word->r);
+        }
+    }
+}
+
 void 
 Comments::textflush(void)
 {
@@ -1232,51 +1288,7 @@ Comments::textflush(void)
             words.append(word);
           word = 0;
         }
-      // create text data
-      int size = words.size();
-      if (size)
-        {
-          DjVuTXT::Zone *lzone = 0;
-          for (GPosition p = words; p; ++p)
-            {
-              word = words[p];
-              mapper.map(word->r);
-              if (! lzone)
-                {
-                  if (! txt)
-                    {
-                      txt = DjVuTXT::create();
-                      txt->page_zone.ztype = DjVuTXT::PAGE;
-                      txt->page_zone.rect = GRect(0,0,w,h);
-                      txt->page_zone.text_start = 0;
-                      txt->page_zone.text_length = 0;
-                    }
-                  lzone = txt->page_zone.append_child();
-                  lzone->ztype = DjVuTXT::LINE;
-                  lzone->text_start = txt->textUTF8.length();
-                  lzone->text_length = 0;
-                }
-              if (detail >= DjVuTXT::WORD)
-                {
-                  DjVuTXT::Zone *wzone = lzone->append_child();
-                  wzone->ztype = DjVuTXT::WORD;
-                  wzone->text_start = txt->textUTF8.length();
-                  txt->textUTF8 += word->s;
-                  wzone->text_length = 
-                    txt->textUTF8.length() - wzone->text_start;
-                  wzone->rect = word->r;
-                  lzone->rect.recthull(lzone->rect, word->r);
-                }
-              else
-                {
-                  if (lzone->text_length > 0) txt->textUTF8 += " ";
-                  txt->textUTF8 += word->s;
-                  lzone->text_length = 
-                    txt->textUTF8.length() - lzone->text_start;
-                  lzone->rect.recthull(lzone->rect, word->r);
-                }
-            }
-        }
+      append_text_line(words);
     }
   lastline.empty();
 }
