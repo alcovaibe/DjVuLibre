@@ -28,7 +28,42 @@ static void profile(const char *expected)
   check(first && paths[first] == GURL::Filename::UTF8(expected), "Message catalog priority");
   GList<GURL> cached = DjVuMessage::GetProfilePaths();
   check(cached.size() == paths.size() && cached[cached] == paths[first], "Cached catalog path");
-  puts("PASS profile directory and locale precedence");
+  const GUTF8String message = DjVuMessage::LookUpUTF8(ERR_MSG("DjVmDir.bad_file") "\tpage01");
+  check(message.search("12001") >= 0 && message.search("page01") >= 0 &&
+        message.search(GURL::Filename::UTF8(expected).fname() == "de" ? "Datei-ID" : "File ID") >= 0,
+        "Localized catalog and message arguments");
+  check(&DjVuMessage::create_full() == &DjVuMessageLite::create_lite() &&
+        DjVuMessage::LookUpUTF8(ERR_MSG("DjVmDir.bad_file") "\tpage01") == message,
+        "Reuse the loaded catalog");
+  GP<ByteStream> output = ByteStream::create();
+  output->formatmessage(ERR_MSG("DjVmDir.bad_file") "\t%s", "page01");
+  output->writemessage(ERR_MSG("DjVmDir.bad_file") "\tpage01");
+  output->seek(0);
+  check(output->getAsUTF8() == message + message, "Formatted and direct message output");
+  puts("PASS profile directory, locale precedence and catalog lookup");
+}
+
+static void component_names()
+{
+  typedef DjVmDir::File File;
+  GP<File> file = File::create("part\\nested/page.djvu", "", "", File::PAGE);
+  check(file->get_load_name() == "page.djvu" && file->get_save_name() == "page.djvu" &&
+        file->get_title() == "page.djvu" && file->is_page(), "Default component name");
+  check(file->check_save_name(true) == "page.djvu" && !file->valid_name,
+        "Bundled components skip native conversion");
+  check(file->check_save_name(false) == "page.djvu" && file->valid_name &&
+        file->check_save_name(false) == "page.djvu", "Cached native name");
+  file = File::create("id", "file:///tmp/other.djvu", "Chapter", File::INCLUDE);
+  check(file->get_load_name() == "id" && file->get_save_name() == "other.djvu" &&
+        file->get_title() == "Chapter" && file->is_include(), "Separate id, URL and title");
+  file = File::create("id", "chapter/first page.djvu", "", File::PAGE);
+  check(file->get_save_name() == "first page.djvu", "Relative filename with spaces");
+  bool rejected = false;
+  G_TRY { File::safe_component("part\\.."); }
+  G_CATCH(ex) { rejected = true; }
+  G_ENDCATCH;
+  check(rejected, "Degenerate component");
+  puts("PASS bundled, indirect and native component names");
 }
 
 static void unicode()
@@ -127,6 +162,54 @@ static void native_exceptions()
     }
   check(caught, "G_RETHROW to C++ catch");
   puts("PASS native C++ exceptions and legacy handlers");
+}
+
+static void stream_factories()
+{
+  char data[] = "abcdef";
+  GP<ByteStream> copy = ByteStream::create(data, 6);
+  GP<ByteStream> view = ByteStream::create_static(data, 6);
+  data[0] = 'z';
+  check(copy->read8() == 'a' && view->read8() == 'z', "Copied and borrowed input");
+  const TArray<char> snapshot = copy->get_data();
+  check(snapshot.size() == 6 && !memcmp((const char *)snapshot, "abcdef", 6) &&
+        copy->tell() == 1, "Snapshot must preserve stream position");
+  GP<ByteStream> out = ByteStream::create();
+  check(!out->get_data().size() && out->copy(*view, 2) == 2 && out->copy(*view) == 3,
+        "Empty snapshot and bounded copy");
+  out->seek(0);
+  check(out->getAsUTF8() == "bcdef", "Read copied bytes as UTF-8");
+  out->seek(0);
+  check(out->getAsNative() == "bcdef", "Read copied bytes in native encoding");
+
+  GP<ByteStream> raw = ByteStream::create();
+  raw->cp = ByteStream::RAW;
+  raw->writestring(GUTF8String("raw"));
+  raw->writestring(GNativeString(" bytes"));
+  raw->seek(0);
+  check(raw->cp == ByteStream::RAW && raw->getAsUTF8() == "raw bytes", "Raw string output");
+  GP<ByteStream> utf = ByteStream::create(), native = ByteStream::create();
+  utf->writestring(GUTF8String("left"));
+  utf->writestring(GNativeString("right"));
+  native->writestring(GNativeString("left"));
+  native->writestring(GUTF8String("right"));
+  check(utf->cp == ByteStream::UTF8 && native->cp == ByteStream::NATIVE,
+        "First write chooses encoding");
+  utf->seek(0);
+  native->seek(0);
+  check(utf->getAsUTF8() == "leftright" && native->getAsNative() == "leftright",
+        "Mixed string encodings");
+  FILE *file = tmpfile();
+  check(file != nullptr, "Stdio fixture");
+  {
+    GP<ByteStream> writer = ByteStream::create(file, "wb", false);
+    check(writer->format("n=%d", 17) == 4, "Formatted output");
+    writer->flush();
+  }
+  rewind(file);
+  GP<ByteStream> reader = ByteStream::create(file, "rb", true);
+  check(reader->getAsUTF8() == "n=17", "Stdio ownership and readback");
+  puts("PASS memory, views, snapshots, encoding and stdio streams");
 }
 
 static void descriptors()
@@ -240,10 +323,12 @@ int main(int argc, char **argv)
         profile(argv[1]);
       else
         {
+          component_names();
           unicode();
           iff_chunks();
           compare_chunks();
           native_exceptions();
+          stream_factories();
           descriptors();
           for (int format = 0; format < 4; ++format)
             directory(format & 1, format & 2);

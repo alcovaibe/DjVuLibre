@@ -36,6 +36,15 @@ def cases():
     yield "palette zero", 300, 280, 400, [(10, 5, 21, 380, RED), (50, 360, 1, 1, b"\0\0\0")]
     yield "separate bars", 300, 280, 400, [(10, 5, 21, 380, RED), (50, 10, 21, 380, RED)]
 
+    # Bottom-up analysis gives each red leg its own ID before the bridge
+    # joins them. The blue interior touches both legs but stays separate.
+    yield "color bridge", 300, 64, 48, [
+        (4, 10, 5, 20, RED), (20, 10, 5, 20, RED),
+        (4, 6, 21, 4, RED), (9, 10, 11, 14, BLUE)]
+    # Eight-connectivity joins the two red squares at one corner.
+    yield "diagonal colors", 300, 64, 48, [
+        (4, 4, 8, 8, RED), (12, 12, 8, 8, RED), (20, 20, 8, 8, GREEN)]
+
 
 def check_case(run, folder, name, dpi, width, height, bars):
     pixels = bytearray(b"\xff" * (width * height * 3))
@@ -63,15 +72,17 @@ def check_case(run, folder, name, dpi, width, height, bars):
             raise ValueError(f"{mode}: ({x}, {y}) expected RGB {tuple(pixels[k:k+3])}, "
                              f"got {tuple(decoded[k:k+3])}")
 
-    if name == "separate bars":
-        # Two disconnected, same-color bars each span two grid cells.
+    # Each separate bar spans two grid cells. Both connectivity examples
+    # should encode exactly one blit per color.
+    expected = {"separate bars": 4, "color bridge": 2, "diagonal colors": 2}
+    if name in expected:
         # FGbz stores one 24-bit count after the palette, one entry per blit.
         run("djvuextract", "image.djvu", "FGbz=colors")
         palette = (folder / "colors").read_bytes()
         offset = 3 + 3 * int.from_bytes(palette[1:3], "big")
         count = int.from_bytes(palette[offset:offset+3], "big")
-        if count != 4:
-            raise ValueError(f"expected four separate blits, got {count}")
+        if count != expected[name]:
+            raise ValueError(f"expected {expected[name]} blits, got {count}")
 
 
 def main():

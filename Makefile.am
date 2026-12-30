@@ -89,6 +89,31 @@ check_PROGRAMS = tests/master2/cxx11 tests/master2/decoder-limits tests/master2/
 check_PROGRAMS += tests/master2/stream-structures tests/master2/switch-unicode \
  tests/master2/codec-roundtrip tests/master2/tiff-page
 
+check_PROGRAMS += tests/master2/annotation-io
+tests_master2_annotation_io_SOURCES = tests/master2/annotation-io.cpp
+tests_master2_annotation_io_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_annotation_io_LDADD = libdjvu/libdjvulibre.la
+
+check_PROGRAMS += tests/master2/cache-port
+tests_master2_cache_port_SOURCES = tests/master2/cache-port.cpp
+tests_master2_cache_port_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_cache_port_LDADD = libdjvu/libdjvulibre.la
+
+check_PROGRAMS += tests/master2/string-conversion
+tests_master2_string_conversion_SOURCES = tests/master2/string-conversion.cpp
+tests_master2_string_conversion_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_string_conversion_LDADD = libdjvu/libdjvulibre.la
+
+check_PROGRAMS += tests/master2/iff-manager
+tests_master2_iff_manager_SOURCES = tests/master2/iff-manager.cpp
+tests_master2_iff_manager_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_iff_manager_LDADD = libdjvu/libdjvulibre.la
+
+check_PROGRAMS += tests/master2/iw44-chunks
+tests_master2_iw44_chunks_SOURCES = tests/master2/iw44-chunks.cpp
+tests_master2_iw44_chunks_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_iw44_chunks_LDADD = libdjvu/libdjvulibre.la
+
 tests_master2_stream_structures_SOURCES = tests/master2/stream-structures.cpp
 tests_master2_stream_structures_CPPFLAGS = -I$(top_srcdir)/libdjvu
 tests_master2_stream_structures_LDADD = libdjvu/libdjvulibre.la
@@ -163,6 +188,11 @@ endif
 	  ./tests/master2/cxx11$(EXEEXT) || exit 1; \
 	  ./tests/master2/reading-order$(EXEEXT) || exit 1; \
 	  ./tests/master2/codec-roundtrip$(EXEEXT) || exit 1; \
+	  ./tests/master2/annotation-io$(EXEEXT) || exit 1; \
+	  ./tests/master2/cache-port$(EXEEXT) || exit 1; \
+	  ./tests/master2/string-conversion$(EXEEXT) || exit 1; \
+	  ./tests/master2/iff-manager$(EXEEXT) || exit 1; \
+	  ./tests/master2/iw44-chunks$(EXEEXT) || exit 1; \
 	  ./tests/master2/stream-structures$(EXEEXT) || exit 1; \
 	  profiles="$(abs_top_srcdir)/share/djvu/osi"; \
 	  DJVU_CONFIG_DIR="$$profiles" LANGUAGE=DE_DE.UTF-8 \

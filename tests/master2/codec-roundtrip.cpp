@@ -3,6 +3,8 @@
 #include "config.h"
 #include "BSByteStream.h"
 #include "GBitmap.h"
+#include "GPixmap.h"
+#include "GRect.h"
 #include "IW44Image.h"
 #include "JB2Image.h"
 #include "MMRDecoder.h"
@@ -62,6 +64,86 @@ void bzz()
     rejected = true;
   G_ENDCATCH
   check(rejected, "BZZ oversized block");
+}
+
+template<size_t N>
+GP<GPixmap> read_pnm(const char (&bytes)[N])
+{
+  GP<ByteStream> stream = ByteStream::create(bytes, N-1);
+  return GPixmap::create(*stream);
+}
+
+void pixmap()
+{
+  GP<GPixmap> image = read_pnm("P3\n# RGB\n3 2\n15\n15 0 0  0 15 0  0 0 15\n"
+                               "0 0 0  15 15 15  1 2 3\n");
+  check(image->columns() == 3 && image->rows() == 2 &&
+        (*image)[1][0] == GPixel::RED && (*image)[1][1] == GPixel::GREEN &&
+        (*image)[1][2] == GPixel::BLUE && (*image)[0][0] == GPixel::BLACK &&
+        (*image)[0][1] == GPixel::WHITE && (*image)[0][2].b == 51,
+        "ASCII pixmap row and channel order");
+  for (int raw = 0; raw <= 1; ++raw)
+    {
+      GP<ByteStream> stream = ByteStream::create();
+      image->save_ppm(*stream, raw);
+      stream->seek(0);
+      const char text[] = "P3\n3 2\n255\n255 0 0  0 255 0  0 0 255  \n"
+                          "0 0 0  255 255 255  17 34 51  \n";
+      const char binary[] = "P6\n3 2\n255\n\xff\0\0\0\xff\0\0\0\xff"
+                            "\0\0\0\xff\xff\xff\x11\x22\x33";
+      const size_t size = (raw ? sizeof(binary) : sizeof(text)) - 1;
+      char bytes[sizeof(text)];
+      check(stream->size() == (long)size && stream->readall(bytes, size) == size &&
+            !std::memcmp(bytes, raw ? binary : text, size), "PPM encoded bytes");
+      stream->seek(0);
+      GP<GPixmap> copy = GPixmap::create(*stream);
+      check(copy->rows() == 2 && copy->columns() == 3, "PPM dimensions");
+      for (int y=0; y<2; ++y)
+        for (int x=0; x<3; ++x)
+          check((*copy)[y][x] == (*image)[y][x], "PPM round trip");
+    }
+  GP<GPixmap> wide = read_pnm("P6\n1 1\n65535\n\xff\xff\x80\x00\x00\x00");
+  check((*wide)[0][0].r == 255 && (*wide)[0][0].g == 128 && !(*wide)[0][0].b,
+        "16-bit PPM samples");
+  GP<GPixmap> gray = read_pnm("P2\n2 1\n2\n1 2\n");
+  GP<GPixmap> gray8 = read_pnm("P5\n2 1\n255\n\x80\xff");
+  GP<GPixmap> gray16 = read_pnm("P5\n2 1\n65535\n\x80\x00\xff\xff");
+  check((*gray)[0][0].g == 128 && (*gray)[0][0] == (*gray8)[0][0] &&
+        (*gray)[0][0] == (*gray16)[0][0] && (*gray16)[0][1] == GPixel::WHITE,
+        "Gray depth scaling");
+  GP<GPixmap> mono = read_pnm("P1\n2 1\n0 1\n");
+  GP<GPixmap> bits = read_pnm("P4\n2 1\n\x40");
+  check((*mono)[0][0] == GPixel::WHITE && (*mono)[0][1] == GPixel::BLACK &&
+        (*bits)[0][0] == GPixel::WHITE && (*bits)[0][1] == GPixel::BLACK,
+        "Bitmap polarity");
+  GP<GBitmap> mask = GBitmap::create(1, 2);
+  (*mask)[0][0] = 0;
+  (*mask)[0][1] = 1;
+  const GPixel palette[] = {GPixel::BLUE, GPixel::RED};
+  mono->init(*mask, GRect(-1, 0, 3, 1), palette);
+  check(mono->columns() == 3 && (*mono)[0][1] == GPixel::BLUE &&
+        (*mono)[0][2] == GPixel::RED, "Clipped bitmap palette");
+
+  GP<GPixmap> one = image->rotate(1);
+  GP<GPixmap> two = image->rotate(2);
+  GP<GPixmap> three = image->rotate(-1);
+  check(image->rotate(4) == image && one->rows() == 3 && one->columns() == 2 &&
+        two->rows() == 2 && two->columns() == 3 && three->rows() == 3 &&
+        three->columns() == 2, "Rotation geometry");
+  for (int y=0; y<2; ++y)
+    for (int x=0; x<3; ++x)
+      check((*image)[y][x] == (*one)[x][1-y] && (*image)[y][x] == (*two)[1-y][2-x] &&
+            (*image)[y][x] == (*three)[2-x][y], "Rotation samples");
+
+  bool truncated = false;
+  try { read_pnm("P6\n1 1\n255\n\x00\xff"); }
+  catch (const GException &ex)
+    {
+      if (std::strcmp(ex.get_cause(), ByteStream::EndOfFile))
+        throw;
+      truncated = true;
+    }
+  check(truncated, "Short PPM scanline");
 }
 
 void mmr()
@@ -205,6 +287,7 @@ int main()
     {
       bzz();
       mmr();
+      pixmap();
       jb2(false);
       jb2(true);
       iw44_reference();
@@ -217,6 +300,6 @@ int main()
       ex.perror();
       return 1;
     }
-  std::puts("PASS BZZ blocks, MMR runs, JB2 coordinates and progressive IW44");
+  std::puts("PASS BZZ blocks, MMR runs, PNM and rotation, JB2 coordinates and progressive IW44");
   return 0;
 }

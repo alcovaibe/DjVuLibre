@@ -47,6 +47,36 @@ static void area(GMapArea &shape, GMapArea::MapAreaType type,
   check(shape.print().search(annotation) >= 0, "Copy modified the original");
 }
 
+static void link_annotation()
+{
+  GP<GMapRect> link = GMapRect::create(GRect(10, 20, 20, 20));
+  link->url = "#2";
+  link->target = "page";
+  link->comment = "a\n\"b\"";
+  link->border_type = GMapArea::SOLID_BORDER;
+  link->border_color = 0x1234ab;
+  link->border_always_visible = true;
+  link->hilite_color = 0x00ff01;
+  check(link->print() ==
+        "(maparea (url \"#2\" \"page\") \"a\\n\\\"b\\\"\" (rect 10 20 20 20) "
+        "(border #1234AB) (border_avis) (hilite #00FF01))", "Exact link encoding");
+  GList<int> coords;
+  coords.append(-1);
+  link->get_coords(coords);
+  const int expected[] = {-1, 10, 20, 30, 40};
+  check(coords.size() == 5, "Append without clearing coordinates");
+  int i = 0;
+  for (GPosition pos = coords; pos; ++pos)
+    check(coords[pos] == expected[i++], "Ordered corner coordinates");
+  GP<GMapOval> oval = GMapOval::create(GRect(0, 0, 20, 20));
+  oval->hilite_color = 1;
+  bool rejected = false;
+  G_TRY { oval->print(); }
+  G_CATCH(ex) { rejected = true; }
+  G_ENDCATCH;
+  check(rejected, "Invalid area cannot be printed");
+}
+
 struct Wrapped : public ByteStream::Wrapper
 {
   explicit Wrapped(const GP<ByteStream> &stream) : Wrapper(stream) {}
@@ -89,6 +119,7 @@ int main()
            "(oval 10 20 20 20)", "coords=\"10,59,30,79\" shape=\"oval\"");
       area(*GMapPoly::create(x, y, 3), GMapArea::POLY,
            "(poly 10 20 29 20 10 39)", "coords=\"10,79,29,79,10,60\" shape=\"poly\"");
+      link_annotation();
       chunks();
     }
   G_CATCH(ex) { ex.perror(); return 1; }

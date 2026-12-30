@@ -84,7 +84,7 @@ def compare(name, a, b):
         raise ValueError(f'{name}, first difference at offset {offset}, sizes {len(a)}, {len(b)}')
 
 
-def convert(prefix, path, output, tool, fmt, flag, dpi):
+def convert(prefix, path, output, tool, fmt, flag, dpi, *options):
     env = dict(os.environ, LC_ALL='C.UTF-8')
     env['LD_LIBRARY_PATH'] = os.pathsep.join(filter(None, (
         str(prefix / 'lib'), str(prefix / 'lib64'), env.get('LD_LIBRARY_PATH'))))
@@ -95,9 +95,26 @@ def convert(prefix, path, output, tool, fmt, flag, dpi):
             raise RuntimeError(f'{result.args} failed ({result.returncode}): {result.stderr!r}')
         return result.stdout
     target = f'{output}-{tool}.djvu'
-    run(tool, flag, str(dpi), f'input.{fmt}', target)
+    run(tool, flag, str(dpi), *options, f'input.{fmt}', target)
     render = ('-mode=foreground', '-format=ppm') if fmt == 'ppm' else ('-mode=mask', '-format=pgm')
     return (path / target).read_bytes(), run('ddjvu', '-1', *render, target, '-')
+
+
+def check_cleanup(before, after):
+    # At 300 dpi cjb2 -clean removes components of at most three pixels.
+    # Exercise a removed final ID and a page with no surviving components.
+    for kept in ([(8, 24, 8, 9), (24, 14, 2, 2)], []):
+        with TemporaryDirectory(prefix='order-clean-') as tmp:
+            directory = Path(tmp)
+            expected, _ = inputs(directory, 64, 40, kept)
+            inputs(directory, 64, 40, kept + [(40, 4, 3, 1), (12, 2, 1, 1)])
+            opts = ('cjb2', 'pbm', '-dpi', 300, '-clean')
+            old, a = convert(before.resolve(), directory, 'old', *opts)
+            new, b = convert(after.resolve(), directory, 'new', *opts)
+            compare('cjb2 cleanup file', old, new)
+            compare('cjb2 cleanup raster', a, b)
+            compare('cjb2 cleanup expected pixels', b, expected)
+    print('PASS cjb2 cleanup with surviving components and an empty result')
 
 
 def main():
@@ -105,6 +122,7 @@ def main():
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
     args = parser.parse_args()
+    check_cleanup(args.before, args.after)
     count = 0
     for name, w, h, dpi, boxes in cases():
         with TemporaryDirectory(prefix='order-') as tmp:

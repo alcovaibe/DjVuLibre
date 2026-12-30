@@ -92,6 +92,25 @@ static void pool_ranges()
   puts("PASS data pool ranges, trigger and stop modes");
 }
 
+static void file_pools(const char *path)
+{
+  const GURL url = GURL::Filename::UTF8(path);
+  GP<DataPool> head = DataPool::create(url, 0, 4);
+  GP<DataPool> form = DataPool::create(url, 4, 4);
+  GP<DataPool> both = DataPool::create(url, 0, 8);
+  check(head != form && both != head && head == DataPool::create(url, 0, 4) &&
+        form == DataPool::create(url, 4, -1), "Pool selection by URL, offset and length");
+  char bytes[8];
+  check(form->get_data(bytes, 0, 4) == 4 && !memcmp(bytes, "FORM", 4), "File offset");
+  // Each load unregisters a pool while the registry is iterating.
+  DataPool::load_file(url);
+  check(head != DataPool::create(url, 0, 4) && form != DataPool::create(url, 4, 4) &&
+        both != DataPool::create(url, 0, 8), "Detach all live pools for this file");
+  check(head->get_data(bytes, 0, 4) == 4 && !memcmp(bytes, "AT&T", 4),
+        "Detached file contents");
+  puts("PASS shared file ranges and reentrant pool removal");
+}
+
 static void zp_roundtrip()
 {
   for (int compat = 0; compat <= 1; ++compat)
@@ -263,6 +282,7 @@ int main(int argc, char **argv)
       jb2_roundtrip();
       if (argc == 2)
         {
+          file_pools(argv[1]);
           document(argv[1]);
           page_files(argv[1]);
           editor_roundtrip(argv[1]);
