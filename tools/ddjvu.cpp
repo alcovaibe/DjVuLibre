@@ -419,6 +419,127 @@ select_tiff_compression(ddjvu_format_style_t style, char format, int quality)
 #endif
 
 
+static void
+write_rle(const char *image, int rowsize, ddjvu_rect_t rrect)
+{
+  int i;
+  const unsigned char *s = (const unsigned char *)image;
+  if (flag_verbose)
+    fprintf(stderr,i18n("Producing RLE file.\n"));
+  fprintf(fout,"R4\n%d %d\n", rrect.w, rrect.h);
+  for (i=0; i<(int)rrect.h; i++,s+=rowsize)
+    {
+      int j = 0;
+      int c = 0xff;
+      while (j < (int)rrect.w)
+        {
+          int l = j;
+          while ((j<(int)rrect.w) && ((s[j]^c)<128))
+            j += 1;
+          c = c ^ 0xff;
+          l = j - l;
+          while (l > 0x3fff) {
+            putc( 0xff, fout);
+            putc( 0xff, fout);
+            putc( 0x00, fout);
+            l -= 0x3fff;
+          }
+          if (l > 0xbf) {
+            putc( (l >> 8) + 0xc0, fout);
+            putc( (l & 0xff), fout);
+          } else {
+            putc( l, fout);
+          }
+        }
+    }
+  if (ferror(fout))
+    die(i18n("writing rle file: %s"), strerror(errno));
+}
+
+
+#if HAVE_TIFF
+static void
+report_tiff_compression(int compression)
+{
+  if (compression == COMPRESSION_NONE)
+    fprintf(stderr,i18n("Producing uncompressed TIFF file.\n"));
+# ifdef CCITT_SUPPORT
+  else if (compression == COMPRESSION_CCITT_T6)
+    fprintf(stderr,i18n("Producing TIFF/G4 file.\n"));
+# endif
+# ifdef JPEG_SUPPORT
+  else if (compression == COMPRESSION_JPEG)
+    fprintf(stderr,i18n("Producing TIFF/JPEG file.\n"));
+# endif
+# ifdef ZIP_SUPPORT
+  else if (compression == COMPRESSION_DEFLATE)
+    fprintf(stderr,i18n("Producing TIFF/DEFLATE file.\n"));
+# endif
+# ifdef PACKBITS_SUPPORT
+  else if (compression == COMPRESSION_PACKBITS)
+    fprintf(stderr,i18n("Producing TIFF/PACKBITS file.\n"));
+# endif
+  else
+    fprintf(stderr,i18n("Producing TIFF file.\n"));
+}
+
+static void
+write_tiff(char *image, int rowsize, ddjvu_rect_t rrect,
+           ddjvu_format_style_t style, int compression, float xres, float yres)
+{
+  int i;
+  char *s = image;
+  TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, (uint32)rrect.w);
+  TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, (uint32)rrect.h);
+  TIFFSetField(tiff, TIFFTAG_XRESOLUTION, xres);
+  TIFFSetField(tiff, TIFFTAG_YRESOLUTION, yres);
+  TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+  TIFFSetField(tiff, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+# ifdef CCITT_SUPPORT
+  if (compression != COMPRESSION_CCITT_T6)
+# endif
+# ifdef JPEG_SUPPORT
+    if (compression != COMPRESSION_JPEG)
+# endif
+# ifdef ZIP_SUPPORT
+      if (compression != COMPRESSION_DEFLATE)
+# endif
+        TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, (uint32)64);
+  if (style == DDJVU_FORMAT_MSBTOLSB) {
+    TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, (uint16)1);
+    TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)1);
+    TIFFSetField(tiff, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
+    TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
+    TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISWHITE);
+  } else {
+    TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, (uint16)8);
+    if (style == DDJVU_FORMAT_GREY8) {
+      TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)1);
+      TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
+      TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+    } else {
+      TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)3);
+      TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
+# ifdef JPEG_SUPPORT
+      if (compression == COMPRESSION_JPEG) {
+        TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR);
+        TIFFSetField(tiff, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
+        TIFFSetField(tiff, TIFFTAG_JPEGQUALITY, flag_quality);
+      } else
+# endif
+        TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+    }
+  }
+  if (flag_verbose)
+    report_tiff_compression(compression);
+  if (rowsize != TIFFScanlineSize(tiff))
+    die("internal error (%d!=%d)", rowsize, (int)TIFFScanlineSize(tiff));
+  for (i=0; i<(int)rrect.h; i++,s+=rowsize)
+    TIFFWriteScanline(tiff, s, i, 0);
+}
+#endif
+
+
 void
 render(ddjvu_page_t *page, int pageno)
 {
@@ -592,121 +713,19 @@ render(ddjvu_page_t *page, int pageno)
       }
       /* -------------- RLE output */
     case 'r':
-      {
-        int i;
-        unsigned char *s = (unsigned char *)image;
-        if (flag_verbose)
-          fprintf(stderr,i18n("Producing RLE file.\n"));
-        fprintf(fout,"R4\n%d %d\n", rrect.w, rrect.h);
-        for (i=0; i<(int)rrect.h; i++,s+=rowsize)
-          {
-            int j = 0;
-            int c = 0xff;
-            while (j < (int)rrect.w)
-              {
-                int l = j;
-                while ((j<(int)rrect.w) && ((s[j]^c)<128))
-                  j += 1;
-                c = c ^ 0xff;
-                l = j - l;
-                while (l > 0x3fff) {
-                  putc( 0xff, fout);
-                  putc( 0xff, fout);
-                  putc( 0x00, fout);
-                  l -= 0x3fff;
-                }
-                if (l > 0xbf) {
-                  putc( (l >> 8) + 0xc0, fout);
-                  putc( (l & 0xff), fout);
-                } else {
-                  putc( l, fout);
-                }
-              }
-          }
-        if (ferror(fout))
-          die(i18n("writing rle file: %s"), strerror(errno));
-        break;
-      }
+      write_rle(image, rowsize, rrect);
+      break;
       /* -------------- TIFF or PDF output */
     case 't':
     case 'f':
-      {
 #if HAVE_TIFF
-        int i;
-        char *s = image;
-        TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, (uint32)rrect.w);
-        TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, (uint32)rrect.h);
-        TIFFSetField(tiff, TIFFTAG_XRESOLUTION, 
-		     (float)((dpi*prect.w+iw/2)/iw));
-        TIFFSetField(tiff, TIFFTAG_YRESOLUTION, 
-		     (float)((dpi*prect.h+ih/2)/ih));
-        TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
-        TIFFSetField(tiff, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
-# ifdef CCITT_SUPPORT
-        if (compression != COMPRESSION_CCITT_T6)
-# endif
-# ifdef JPEG_SUPPORT
-          if (compression != COMPRESSION_JPEG)
-# endif
-# ifdef ZIP_SUPPORT
-            if (compression != COMPRESSION_DEFLATE)
-# endif
-              TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, (uint32)64);
-        if (style == DDJVU_FORMAT_MSBTOLSB) {
-          TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, (uint16)1);
-          TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)1);
-          TIFFSetField(tiff, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
-          TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
-          TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISWHITE);
-        } else {
-          TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, (uint16)8);
-          if (style == DDJVU_FORMAT_GREY8) {
-            TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)1);
-            TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
-            TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
-          } else {
-            TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)3);
-            TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
-# ifdef JPEG_SUPPORT
-            if (compression == COMPRESSION_JPEG) {
-              TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR);
-              TIFFSetField(tiff, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
-              TIFFSetField(tiff, TIFFTAG_JPEGQUALITY, flag_quality);
-            } else 
-# endif
-              TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
-          }
-        }
-        if (flag_verbose) {
-          if (compression == COMPRESSION_NONE)
-            fprintf(stderr,i18n("Producing uncompressed TIFF file.\n"));
-# ifdef CCITT_SUPPORT
-          else if (compression == COMPRESSION_CCITT_T6)
-            fprintf(stderr,i18n("Producing TIFF/G4 file.\n"));
-# endif
-# ifdef JPEG_SUPPORT
-          else if (compression == COMPRESSION_JPEG)
-            fprintf(stderr,i18n("Producing TIFF/JPEG file.\n"));
-# endif
-# ifdef ZIP_SUPPORT
-          else if (compression == COMPRESSION_DEFLATE)
-            fprintf(stderr,i18n("Producing TIFF/DEFLATE file.\n"));
-# endif
-# ifdef PACKBITS_SUPPORT
-          else if (compression == COMPRESSION_PACKBITS)
-            fprintf(stderr,i18n("Producing TIFF/PACKBITS file.\n"));
-# endif
-          else
-            fprintf(stderr,i18n("Producing TIFF file.\n"));
-        }
-        if (rowsize != TIFFScanlineSize(tiff))
-          die("internal error (%d!=%d)", rowsize, (int)TIFFScanlineSize(tiff));
-        for (i=0; i<(int)rrect.h; i++,s+=rowsize)
-          TIFFWriteScanline(tiff, s, i, 0);
+      write_tiff(image, rowsize, rrect, style, compression,
+                 (float)((dpi*prect.w+iw/2)/iw),
+                 (float)((dpi*prect.h+ih/2)/ih));
 #else
-        die(i18n("TIFF output is not compiled"));
+      die(i18n("TIFF output is not compiled"));
 #endif
-      }
+      break;
     }
 
   /* Free */

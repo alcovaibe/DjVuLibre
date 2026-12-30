@@ -83,3 +83,15 @@ in the small profile. Run with the matching installation for each.
 python3 tests/master2/switch-ddjvu.py "$PREFIX" full
 python3 tests/master2/switch-ddjvu.py "$SMALL_PREFIX" small
 ```
+
+## Give ddjvu dedicated R4 and TIFF output functions
+
+[ddjvu.cpp, line 567](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/ddjvu.cpp#L567)
+contained two long branches (36 and 77 lines). The format switch now
+delegates R4 runs to `write_rle` and both TIFF and PDF raster output to
+`write_tiff`. Repeat the two commands above. Seven R4 rows exercise
+zero-length leading runs and the 191/192 and 16383/16384 transitions.
+The full profile also compares cropped TIFF scanlines with PBM, PGM
+and PPM output and checks the TIFF metadata. Against 46a91b3, output
+bytes and verbose format messages matched in 34 full and 22 small
+cases at each of the two ddjvu revisions.
