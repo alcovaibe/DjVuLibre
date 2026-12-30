@@ -215,7 +215,63 @@ hash(const double & x)
 #endif
 
 
-// GPEnabled inhertenced removed again so the code works on more machines.
+// LLVM-MinGW auto-exports out-of-line copies of inline functions.
+// Keep the new construction helpers inside the existing DLL entry points.
+#if defined(__MINGW32__) && defined(__clang__)
+# define GCONTAINER_FORCE_INLINE __attribute__((always_inline))
+#else
+# define GCONTAINER_FORCE_INLINE
+#endif
+
+namespace GContainerDetail
+{
+  // Array offsets are measured in elements, including negative offsets.
+  template<class T> inline T *element(void *base, int i)
+  {
+    return static_cast<T *>(base) + i;
+  }
+
+  // A null source default-constructs the new range. When relocating a
+  // range, destroy each original only after constructing its replacement.
+  template<class T>
+  GCONTAINER_FORCE_INLINE inline void construct(void *dst, const void *src, int n, int zap)
+  {
+    for (int i = 0; i < n; ++i)
+      {
+        void *target = element<T>(dst, i);
+        if (!src)
+          ::new (target) T;
+        else
+          {
+            T *source = element<T>(const_cast<void *>(src), i);
+            ::new (target) T(*source);
+            if (zap)
+              source->~T();
+          }
+      }
+  }
+
+  // Construct all members together, preserving the optional zero fill.
+  // No node is linked into a container until construction succeeds.
+  template<class N, class V>
+  GCONTAINER_FORCE_INLINE inline typename N::Link *make_node(const V &value)
+  {
+    return new N(value);
+  }
+
+  // Lists and maps have different links but the same typed payload access.
+  template<class N> inline typename N::Value &value(typename N::Link *link)
+  {
+    return static_cast<N *>(link)->val;
+  }
+
+  template<class N> inline const typename N::Value &value(const typename N::Link *link)
+  {
+    return static_cast<const N *>(link)->val;
+  }
+}
+
+
 class GCont
 #if GCONTAINER_NO_MEMBER_TEMPLATES
 {
@@ -261,49 +317,80 @@ protected:
     static const Traits & traits();
     // Offset in an array of T
     static void * lea(void* base, int n)
-      { return (void*)( ((T*)base) + n ); }
-    // Template based default constructor
-    static void init(void* dst, int n) 
-      { T* d = (T*)dst; while (--n>=0) { new ((void*)d) T; d++; } }
-    // Template based copy constructor
+      { return GContainerDetail::element<T>(base, n); }
+    static void init(void* dst, int n)
+      { GContainerDetail::construct<T>(dst, 0, n, 0); }
     static void copy(void* dst, const void* src, int n, int zap)
-      { T* d = (T*)dst; T* s = (T*)src; while (--n>=0) { 
-          new ((void*)d) T(*s); if (zap) { s->~T(); }; d++; s++; } }
-    // Template based destructor
-    static void fini(void* dst, int n) 
-      { T* d = (T*)dst; while (--n>=0) { d->~T(); d++; } }
+      { GContainerDetail::construct<T>(dst, src, n, zap); }
+    static void fini(void* dst, int n)
+    {
+      for (int i = 0; i < n; ++i)
+        GContainerDetail::element<T>(dst, i)->~T();
+    }
   };
   // --- Base class for list nodes
   struct Node
   {
+    typedef Node Link;
     Node *next;
     Node *prev;
+    static void *operator new(size_t size)
+    {
+      void *p = ::operator new(size);
+#if GCONTAINER_ZERO_FILL
+      memset(p, 0, size);
+#endif
+      return p;
+    }
+    static void operator delete(void *p)
+      { ::operator delete(p); }
   };
   // -- Class for list nodes
   template <class T> struct ListNode : public Node
-  { 
+  {
+    typedef T Value;
     T val;
+    ListNode() = default;
+    GCONTAINER_FORCE_INLINE explicit ListNode(const T &value) : val(value) {}
   };
   // -- Class for map nodes showing the hash
   struct HNode : public Node
   {
+    typedef HNode Link;
     HNode *hprev;
     unsigned int hashcode;
   };
   // -- Class for map nodes showing the hash and the key
   template <class K> struct SetNode : public HNode
-  { 
+  {
     K key;
+    SetNode() = default;
+    GCONTAINER_FORCE_INLINE explicit SetNode(const K &k) : key(k) {}
+    static unsigned int key_hash(const K &k)
+      { return hash(k); }
+    static const K &key_of(const HNode *node)
+      { return static_cast<const SetNode *>(node)->key; }
+    static HNode *find(HNode *bucket, unsigned int code, const K &k)
+    {
+      for (HNode *n = bucket; n; n = n->hprev)
+        if (n->hashcode == code && static_cast<SetNode *>(n)->key == k)
+          return n;
+      return 0;
+    }
   };
   // -- Class for map nodes with everything
   template <class K, class T> struct MapNode : public SetNode<K>
   {
+    typedef T Value;
     T val;
+    MapNode() = default;
+    GCONTAINER_FORCE_INLINE explicit MapNode(const K &k) : SetNode<K>(k), val() {}
   };
 #if !GCONTAINER_NO_MEMBER_TEMPLATES
 };
 #endif
 
+#undef GCONTAINER_FORCE_INLINE
 
 #if !GCONTAINER_NO_MEMBER_TEMPLATES
 #define GCONT GCont::
@@ -832,29 +919,25 @@ public:
 template<class TI>
 class GListImpl : public GListBase
 {
-  typedef GCONT ListNode<TI> LNode;
 protected:
   GListImpl();
   static Node * newnode(const TI &elt);
+  static TI &value(Node *node)
+    { return GContainerDetail::value<GCONT ListNode<TI> >(node); }
   int operator==(const GListImpl<TI> &l2) const;
   int search(const TI &elt, GPosition &pos) const;
 };
 
 template<class TI> 
 GListImpl<TI>::GListImpl() 
-  : GListBase( GCONT NormTraits<LNode>::traits() ) 
+  : GListBase(GCONT NormTraits<GCONT ListNode<TI> >::traits())
 { 
 }
 
 template<class TI> GCONT Node *
 GListImpl<TI>::newnode(const TI &elt)
 {
-  LNode  *n = (LNode *) operator new (sizeof(LNode ));
-#if GCONTAINER_ZERO_FILL
-  memset((void*)n, 0, sizeof(LNode ));
-#endif
-  new ((void*)&(n->val)) TI(elt);
-  return (Node*) n;
+  return GContainerDetail::make_node<GCONT ListNode<TI> >(elt);
 }
 
 template<class TI> int
@@ -862,7 +945,7 @@ GListImpl<TI>::operator==(const GListImpl<TI> &l2) const
 {
   Node *p, *q;
   for (p=head.next, q=l2.head.next; p && q; p=p->next, q=q->next )
-    if (((LNode*)p)->val != ((LNode*)q)->val)
+    if (value(p) != value(q))
       return 0;
   return p==0 && q==0;
 }
@@ -872,7 +955,7 @@ GListImpl<TI>::search(const TI &elt, GPosition &pos) const
 {
   Node *n = (pos ? pos.check((void*)this) : head.next);
   for (; n; n=n->next) 
-    if ( ((LNode *)n)->val == elt ) 
+    if (value(n) == elt)
       break;
   if (n) pos = GPosition(n, (void*)this);
   return (n != 0);
@@ -887,7 +970,6 @@ GListImpl<TI>::search(const TI &elt, GPosition &pos) const
 template <class TYPE, class TI>
 class GListTemplate : protected GListImpl<TI>
 {
-  typedef GCONT ListNode<TI> LNode;
 public:
   // -- ACCESS
   /** Returns the number of elements in the list. */
@@ -901,14 +983,14 @@ public:
     { return GListImpl<TI>::lastpos(); }
   /** Implicit notation for GList::firstpos(). */
   operator GPosition() const
-    { return firstpos(); }    
+    { return GListImpl<TI>::firstpos(); }
   /** Returns a reference to the list element at position #pos#.  This
       reference can be used for both reading (as "#a[n]#") and modifying (as
       "#a[n]=v#") a list element.  Using an invalid position will cause a
       segmentation violation. See \Ref{GPosition} for efficient operations on
       positions. */
   TYPE& operator[](GPosition pos)
-    { return (TYPE&) (((LNode *)pos.check((void*)this))->val); }
+    { return (TYPE&)this->value(pos.check((void*)this)); }
   /** Returns a constant reference to the list element at position #pos#.
       This reference only be used for reading a list element.  An exception
       \Ref{GException} is thrown if #pos# is not a valid position. This
@@ -916,7 +998,7 @@ public:
       GList<TYPE>#.  See \Ref{GPosition} for efficient operations on
       positions. */
   const TYPE& operator[](GPosition pos) const
-    { return (const TYPE&) (((const LNode *)pos.check((void*)this))->val); }
+    { return (const TYPE&)this->value(pos.check((void*)this)); }
   // -- TEST
   /** Tests whether a list is empty.  
       Returns a non zero value if the list contains no elements. */
@@ -1034,8 +1116,7 @@ class GPList : public GListTemplate<GP<TYPE>,GPBase>
 public:
   /** Null Constructor. Constructs a list with zero elements. */
   GPList() : GListTemplate<GP<TYPE>,GPBase>() {}
-  GPList& operator=(const GPList &r) 
-    { GListBase::operator=(r); return *this; }
+  GPList& operator=(const GPList &r) = default;
 };
 
 
@@ -1103,11 +1184,24 @@ public:
 template <class K>
 class GSetImpl : public GSetBase
 {
-  typedef GCONT SetNode<K> SNode;
 protected:
   GSetImpl();
   GSetImpl(const Traits &traits);
   HNode *get(const K &key) const;
+  const HNode *entry_at(const GPosition &pos) const
+    { return static_cast<const HNode *>(pos.check((void*)this)); }
+  HNode *entry_at(const GPosition &pos)
+  {
+    // The position is read-only. Its checked node belongs to this mutable set.
+    return const_cast<HNode *>(static_cast<const HNode *>(pos.check(this)));
+  }
+  const K &key_at(const GPosition &pos) const
+    { return GCONT SetNode<K>::key_of(entry_at(pos)); }
+  HNode *install(HNode *entry)
+  {
+    entry->hashcode = GCONT SetNode<K>::key_hash(GCONT SetNode<K>::key_of(entry));
+    return installnode(entry);
+  }
   HNode *get_or_throw(const K &key) const;
   HNode *get_or_create(const K &key);
 public:
@@ -1132,10 +1226,8 @@ GSetImpl<K>::GSetImpl(const Traits &traits)
 template<class K> GCONT HNode *
 GSetImpl<K>::get(const K &key) const
 { 
-  unsigned int hashcode = hash(key);
-  for (SNode *s=(SNode*)hashnode(hashcode); s; s=(SNode*)(s->hprev))
-    if (s->hashcode == hashcode && s->key == key) return s;
-  return 0;
+  const unsigned int code = GCONT SetNode<K>::key_hash(key);
+  return GCONT SetNode<K>::find(hashnode(code), code, key);
 }
 
 #if GCONTAINER_BOUNDS_CHECK
@@ -1162,20 +1254,12 @@ GSetImpl<K>::get_or_create(const K &key)
 {
   HNode *m = get(key);
   if (m) return m;
-  SNode *n = (SNode*) operator new (sizeof(SNode));
-#if GCONTAINER_ZERO_FILL
-  memset((void*)n, 0, sizeof(SNode));
-#endif
-  new ((void*)&(n->key)) K ( key );
-  n->hashcode = hash((const K&)(n->key));
-  installnode(n);
-  return n;
+  return install(GContainerDetail::make_node<GCONT SetNode<K> >(key));
 }
 
 template <class K, class TI>
 class GMapImpl : public GSetImpl<K>
 {
-  typedef GCONT MapNode<K,TI> MNode;
 protected:
   GMapImpl();
   GMapImpl(const GCONT Traits &traits);
@@ -1199,15 +1283,7 @@ GMapImpl<K,TI>::get_or_create(const K &key)
 {
   GCONT HNode *m = this->get(key);
   if (m) return m;
-  MNode *n = (MNode*) operator new (sizeof(MNode));
-#if GCONTAINER_ZERO_FILL
-  memset((void*)n, 0, sizeof(MNode));
-#endif
-  new ((void*)&(n->key)) K  (key);
-  new ((void*)&(n->val)) TI ();
-  n->hashcode = hash((const K&)(n->key));
-  this->installnode(n);
-  return n;
+  return this->install(GContainerDetail::make_node<GCONT MapNode<K,TI> >(key));
 }
 
 
@@ -1221,7 +1297,6 @@ GMapImpl<K,TI>::get_or_create(const K &key)
 template <class KTYPE, class VTYPE, class TI>
 class GMapTemplate : protected GMapImpl<KTYPE,TI>
 {
-  typedef GCONT MapNode<KTYPE,TI> MNode;
 public:
   /** Returns the number of elements in the map. */
   int size() const
@@ -1231,7 +1306,7 @@ public:
     { return GMapImpl<KTYPE,TI>::firstpos(); }
   /** Implicit notation for GMap::firstpos(). */
   operator GPosition() const
-    { return firstpos(); }    
+    { return GMapImpl<KTYPE,TI>::firstpos(); }
   /** Tests whether the associative map is empty.  
       Returns a non zero value if and only if the map contains zero entries. */
   bool isempty() const
@@ -1254,32 +1329,32 @@ public:
       #pos#.  An exception \Ref{GException} is thrown if position #pos# is not
       valid.  There is no direct way to change the key of a map entry. */
   const KTYPE &key(const GPosition &pos) const
-    { return (const KTYPE&)(((MNode*)(pos.check((void*)this)))->key); }
+    { return this->key_at(pos); }
   /** Returns a reference to the value of the map entry at position #pos#.
       This reference can be used for both reading (as "#a[n]#") and modifying
       (as "#a[n]=v#").  An exception \Ref{GException} is thrown if position
       #pos# is not valid. */
   VTYPE& operator[](const GPosition &pos)
-    { return (VTYPE&)(((MNode*)(pos.check((void*)this)))->val); }
+    { return (VTYPE&)GContainerDetail::value<GCONT MapNode<KTYPE,TI> >(this->entry_at(pos)); }
   /** Returns a constant reference to the value of the map entry at position
       #pos#.  This reference can only be used for reading (as "#a[n]#") the
       entry value.  An exception \Ref{GException} is thrown if position #pos#
       is not valid. */
   const VTYPE& operator[](const GPosition &pos) const
-    { return (const VTYPE&)(((MNode*)(pos.check((void*)this)))->val); }
+    { return (const VTYPE&)GContainerDetail::value<GCONT MapNode<KTYPE,TI> >(this->entry_at(pos)); }
   /** Returns a constant reference to the value of the map entry for key
       #key#.  This reference can only be used for reading (as "#a[n]#") the
       entry value.  An exception \Ref{GException} is thrown if no entry
       contains key #key#. This variant of #operator[]# is necessary when
       dealing with a #const GMAP<KTYPE,VTYPE>#. */
   const VTYPE& operator[](const KTYPE &key) const
-    { return (const VTYPE&)(((const MNode*)(this->get_or_throw(key)))->val); }
+    { return (const VTYPE&)GContainerDetail::value<GCONT MapNode<KTYPE,TI> >(this->get_or_throw(key)); }
   /** Returns a reference to the value of the map entry for key #key#.  This
       reference can be used for both reading (as "#a[n]#") and modifying (as
       "#a[n]=v#"). If there is no entry for key #key#, a new entry is created
       for that key with the null constructor #VTYPE::VTYPE()#. */
   VTYPE& operator[](const KTYPE &key)
-    { return (VTYPE&)(((MNode*)(this->get_or_create(key)))->val); }
+    { return (VTYPE&)GContainerDetail::value<GCONT MapNode<KTYPE,TI> >(this->get_or_create(key)); }
   /** Destroys the map entry for position #pos#.  
       Nothing is done if position #pos# is not a valid position. */
   void del(GPosition &pos)
