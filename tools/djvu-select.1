@@ -24,6 +24,38 @@ an existing path. The destination filesystem must support hard links.
 djvu-select.py locate book.djvu \-\-page 2 \-\-line 2 \-\-word 3
 djvu-select.py highlight book.djvu new.djvu \-\-page 2 \-\-line 2\-3
 .fi
+.SH ANNOTATION EDITING
+.B view
+.I input
+.RI [ "\-\-page P" ]
+opens the optional Tk window. Select Rectangle and drag, or choose Word
+or Line and click or drag between OCR zones. Locate uses the line field
+and optional column and word. Pick a list entry to update or delete it.
+Each edit saves a fresh copy which becomes the active document.
+.PP
+.B highlight
+also accepts
+.BI "\-\-rect " x,y,width,height
+instead of OCR coordinates. Set
+.BI "\-\-color " "#RRGGBB"
+and
+.BI "\-\-opacity " "0..100"
+as needed. Quote the color in a shell.
+.PP
+.B list
+.I input
+.BI "\-\-page " P
+prints editable highlights as JSON, with one-based IDs local to that page.
+Use
+.B edit
+or
+.B remove
+with input, new output,
+.BI "\-\-page " P
+and
+.BI "\-\-id " N.
+Edit accepts comment, color and opacity like highlight.
+Shared annotations and hyperlinks are excluded from the list.
 .SH SEE ALSO
 .BR djvused (1),
 .BR djvmcvt (1)

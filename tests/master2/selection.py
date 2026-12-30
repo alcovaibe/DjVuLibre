@@ -14,6 +14,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("prefix", type=Path)
 parser.add_argument("source", type=Path)
 parser.add_argument("--helper", type=Path)
+parser.add_argument("--gui", action="store_true")
 args = parser.parse_args()
 prefix = args.prefix.resolve()
 helper = (args.helper or prefix / "bin/djvu-select.py").resolve()
@@ -70,3 +71,66 @@ with tempfile.TemporaryDirectory() as work:
                 ["1", "--column", "3"], ["1", "--page", "0"]]:
         run(*locate, *bad, fail=True)
     print("PASS OCR coordinates, column order, ranges, failed selections and copy isolation")
+
+    assert json.loads(run(helper, "list", new, "--page", "2"))[0]["comment"] == note
+    edit = [helper, "edit", new, "edited.djvu", "--page", "2", "--id", "1"]
+    for bad in [["--opacity", "101"], ["--color", "#zzz"], ["--comment", "\na"],
+                ["--id", "2", "--comment", "bad"]]:
+        run(*edit, *bad, fail=True)
+        assert not Path("edited.djvu").exists()
+    updated = json.loads(run(*edit, "--color", "#33AA22", "--comment", "Иван", "--opacity", "23"))
+    assert updated == [dict(id=1, comment="Иван", rect=[456, 4223, 689, 84],
+                            color="#33AA22", opacity=23)]
+    run(helper, "remove", "edited.djvu", "clean.djvu", "--page", "2", "--id", "1")
+    assert areas("clean.djvu") == areas(book)
+    run(helper, "highlight", book, "box.djvu", "--page", "2", "--rect", "0,0,20,20")
+    assert json.loads(run(helper, "list", "box.djvu", "--page", "2"))[0]["rect"] == [0, 0, 20, 20]
+    assert areas("box.djvu")[:-1] == areas(book)
+    run(helper, "highlight", book, "bad.djvu", "--page", "2", "--rect", "0,0,4000,20", fail=True)
+    assert not Path("bad.djvu").exists()
+    print("PASS page-local comment editing, removal and preserved links")
+
+    if args.gui:
+        import tkinter as tk
+        from types import SimpleNamespace
+        root = tk.Tk()
+        viewer = api["Viewer"](root, book, 2)
+        root.update()
+        viewer.line.set("2")
+        viewer.word.set("3")
+        viewer.locate()
+        assert viewer.selection["text"] == "программе"
+        viewer.mode.set("Word")
+
+        def click_word():
+            x, y, u, v = viewer.display((456, 4223, 689, 84))
+            event = SimpleNamespace(x=round((x+u)/2), y=round((y+v)/2))
+            viewer.press(event)
+            viewer.release(event)
+            assert viewer.selection["text"] == "программе"
+
+        click_word()
+        viewer.comment.set(note)
+        viewer.write("Add", "gui.djvu")
+        assert viewer.saved[0]["comment"] == note
+        viewer.listbox.selection_set(0)
+        viewer.pick(None)
+        viewer.comment.set("замена")
+        viewer.write("Update", "gui2.djvu")
+        assert viewer.saved[0]["comment"] == "замена"
+        viewer.listbox.selection_set(0)
+        viewer.pick(None)
+        viewer.write("Delete", "gui3.djvu")
+        assert not viewer.saved and areas("gui3.djvu") == areas(book)
+        viewer.mode.set("Rectangle")
+        viewer.press(SimpleNamespace(x=10, y=15))
+        viewer.drag(SimpleNamespace(x=80, y=65))
+        viewer.release(SimpleNamespace(x=80, y=65))
+        assert len(viewer.selection["rects"]) == 1
+        for rotation in range(1, 4):
+            run("djvused", "-s", "-e", f"select 2; set-rotation {rotation}", "gui3.djvu")
+            viewer.load()
+            viewer.mode.set("Word")
+            click_word()
+        root.destroy()
+        print("PASS Tk display, OCR hit testing at four rotations, rectangle, add, update, delete")

@@ -31,6 +31,10 @@ interface is a separate DjView request.
 
 ## Highlight an OCR word · [#9](https://github.com/alcovaibe/DjVuLibre/issues/9) and [#13](https://github.com/alcovaibe/DjVuLibre/issues/13)
 
+The [selection editor](selections.md) adds an installed CLI and Tk window.
+Use `djvu-select.py view book.djvu --page 2` to see or change highlights.
+The older example below also serves as a regression check.
+
 Use a bundled document with OCR line and word boxes. In the sample book,
 page 2, line 2, word 3 contains “программе”. Numbers start at 1 and follow
 the stored OCR order, including headers and footers.

@@ -24,3 +24,27 @@ requested annotation forms and original OCR before publishing it with a
 non-replacing hard link on the destination filesystem. Choose a fresh
 filename. To edit an indirect document first use `djvmcvt -b` to bundle it.
 A highlight is a page-local map area. Its appearance depends on the viewer.
+
+## Inspect and edit a page
+
+```sh
+djvu-select.py view marked.djvu --page 2
+djvu-select.py list marked.djvu --page 2
+djvu-select.py edit marked.djvu edited.djvu --page 2 --id 1 --comment "Reviewed" --color '#88CCFF' --opacity 35
+djvu-select.py remove edited.djvu removed.djvu --page 2 --id 1
+djvu-select.py highlight book.djvu area.djvu --page 2 --rect 456,4223,689,84
+```
+
+The optional **view** command uses Python Tk and `ddjvu`. Enter a page
+and press **Go**. Drag a rectangle even without OCR, or choose **Word**
+or **Line** and click or drag between text zones. **Locate** also accepts
+the numbers and ranges above. The blue outline marks the selection.
+Enter a comment, color and opacity, then choose **Add and save as**.
+Pick a saved highlight in the list to update or delete it. Each successful
+edit opens the new file in the same window. Undo by reopening the previous
+copy. The preview approximates opacity with a stipple pattern.
+
+The list contains only page-local rectangular highlights with an empty
+link target. IDs start at one and can change after deletion. Reread the
+list after edits. Links, shared annotations and other forms are outside
+the editor. The original viewer in the separate DjView project is unchanged.
