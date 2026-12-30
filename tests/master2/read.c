@@ -5,7 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(DDJVUAPI_VERSION >= 24, "missing length-aware string API");
+#ifdef DJVU_TEST_UPSTREAM_23
+_Static_assert(DDJVUAPI_VERSION == 23, "expected original DjVuLibre headers");
+#else
+_Static_assert(DDJVUAPI_VERSION >= 24, "expected master2 headers");
+#endif
 
 static void pump(ddjvu_context_t *ctx) {
   ddjvu_message_t *msg;
@@ -39,6 +43,9 @@ int main(int argc, char **argv){
     ddjvu_rect_t rect={0,0,96,128};
     char buf[128*96];
     if(!ddjvu_page_render(page,DDJVU_RENDER_COLOR,&rect,&rect,fmt,96,buf)) return 11;
+#ifdef DJVU_TEST_RENDER_OUTPUT
+    if (fwrite(buf, 1, sizeof(buf), stdout) != sizeof(buf)) return 13;
+#endif
     ddjvu_page_release(page);
   }
   ddjvu_format_release(fmt);

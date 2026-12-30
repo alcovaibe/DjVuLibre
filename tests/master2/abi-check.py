@@ -32,13 +32,16 @@ def soname(library):
     require(found == ["libdjvulibre.so.21"], f"Unexpected SONAME in {library}: {found}")
 
 
-def check_clients(old, new):
+def check_clients(old, new, upstream=False, reference=None):
     # Link just once against the first prefix. Use the same binary with each DSO.
     with tempfile.TemporaryDirectory() as work:
         read = Path(work) / "read"
         legacy = Path(work) / "legacy"
         flags = [f"-I{old / 'include'}", f"-L{old / 'lib'}"]
-        subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11",
+        cflags = ["-DDJVU_TEST_RENDER_OUTPUT"]
+        if upstream:
+            cflags.append("-DDJVU_TEST_UPSTREAM_23")
+        subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", *cflags,
                         *flags, ROOT / "tests/master2/read.c", "-ldjvulibre", "-o", read],
                        check=True)
         subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), "-std=c++98",
@@ -53,11 +56,15 @@ int main() {
   ddjvu_message_set_callback(ctx, 0, 0);
   ddjvu_context_release(ctx);
   const char *data = 0;
-  return miniexp_to_lstr(miniexp_lstring(3, "a\0b"), &data) != 3 ||
+  minivar_t original(miniexp_lstring(3, "a\0b"));
+  minivar_t copy(original);
+  return miniexp_to_lstr(copy, &data) != 3 ||
          !data || memcmp(data, "a\0b", 3);
 }
 """)
-        for prefix in (old, new):
+        if reference is None:
+            reference = {}
+        for prefix in dict.fromkeys((old, new)):
             dirs = [str(prefix / "lib"), os.environ.get("LD_LIBRARY_PATH", "")]
             env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, dirs)))
             for client in (legacy, read):
@@ -68,9 +75,85 @@ int main() {
             for name, count in (("djvu2spec", 39), ("djvu3spec", 71),
                                 ("djvulibre-book-en", 57), ("djvulibre-book-ru", 48),
                                 ("lizard2002", 2), ("lizard2007", 2)):
-                subprocess.run([read, ROOT / "doc" / (name + ".djvu"), str(count)],
-                               env=env, check=True, timeout=90)
-            print(f"PASS C++98 and C11 clients with {prefix}")
+                pixels = subprocess.check_output(
+                    [read, ROOT / "doc" / (name + ".djvu"), str(count)], env=env, timeout=90)
+                require(len(pixels) == count * 96 * 128, f"Incomplete output for {name}")
+                require(pixels == reference.setdefault(name, pixels), f"Pixels changed for {name}")
+            print(f"PASS C++98 and C11 clients built with {old} running with {prefix}")
+        return reference
+
+
+def api_layout(prefix):
+    """Measure the C objects shared across the API 23/24 boundary."""
+    fields = {
+        "ddjvu_message_any_t": "tag context document page job",
+        "struct ddjvu_message_error_s": "any message function filename lineno",
+        "struct ddjvu_message_info_s": "any message",
+        "struct ddjvu_message_newstream_s": "any streamid name url",
+        "struct ddjvu_message_docinfo_s": "any",
+        "struct ddjvu_message_pageinfo_s": "any",
+        "struct ddjvu_message_relayout_s": "any",
+        "struct ddjvu_message_redisplay_s": "any",
+        "struct ddjvu_message_chunk_s": "any chunkid",
+        "struct ddjvu_message_thumbnail_s": "any pagenum",
+        "struct ddjvu_message_progress_s": "any status percent",
+        "ddjvu_message_t": ("m_any m_error m_info m_newstream m_docinfo m_pageinfo "
+                            "m_chunk m_relayout m_redisplay m_thumbnail m_progress"),
+        "ddjvu_rect_t": "x y w h",
+        "ddjvu_fileinfo_t": "type pageno size id name title",
+        "ddjvu_pageinfo_t": "width height dpi rotation version",
+        "miniexp_io_t": ("fputs fgetc ungetc data p_flags p_macrochar p_diezechar "
+                         "p_macroqueue p_reserved"),
+    }
+    source = ["#include <stdio.h>", "#include <stddef.h>", "#include <libdjvu/ddjvuapi.h>",
+              "#include <libdjvu/miniexp.h>", "int main(void) {"]
+    for name, members in fields.items():
+        source.append(f'printf("{name} %zu %zu", sizeof({name}), _Alignof({name}));')
+        for field in members.split():
+            source.append(f'printf(" %zu", offsetof({name}, {field}));')
+        source.append('puts("");')
+    source.append("return 0; }")
+    with tempfile.TemporaryDirectory() as work:
+        probe = Path(work) / "layout"
+        subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11",
+                        f"-I{prefix / 'include'}", "-x", "c", "-", "-o", probe],
+                       input="\n".join(source), text=True, check=True)
+        return subprocess.check_output([probe], text=True).splitlines()
+
+
+def check_upstream(old, new, previous, current):
+    """Check all C symbols and the C++ MiniExp interface of an upstream ELF build."""
+    soname(old / "lib/libdjvulibre.so")
+    soname(new / "lib/libdjvulibre.so")
+    before, after = api_layout(old), api_layout(new)
+    require(before == after, f"Public layouts changed: {set(before) ^ set(after)}")
+    print(f"PASS {len(before)} C sizes, alignments and sets of field offsets")
+    names = sorted(previous)
+    # The installed C++ MiniExp classes have global names. Other DJVU::
+    # implementation types are outside the installed-header contract.
+    decoded = subprocess.check_output(
+        ["c++filt"], input="".join(name + "\n" for name, _ in names), text=True).splitlines()
+    require(len(names) == len(decoded), "Incomplete symbol demangling")
+    native = {s for s in names if not s[0].startswith("_Z")}
+    mini = {s for s, label in zip(names, decoded) if s[0].startswith("_Z")
+            and "DJVU::" not in label and re.search(r"\b(?:minivar_t|miniobj_t|miniexp_\w+)", label)}
+    require(mini, "Missing C++ MiniExp symbols in baseline")
+    required = native | mini
+    require(required <= current, f"Missing installed interface: {sorted(required - current)}")
+    print(f"PASS {len(native)} C and {len(mini)} C++ MiniExp definitions")
+    print(f"Other upstream definitions absent or changed: {len(previous - current)}")
+    pixels = check_clients(old, new, upstream=True)
+    # Exercise the original job and callback types against the new implementation.
+    with tempfile.TemporaryDirectory() as work:
+        client = Path(work) / "print-options"
+        subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11",
+                        f"-I{old / 'include'}", ROOT / "tests/master2/print-options.c",
+                        f"-L{old / 'lib'}", "-ldjvulibre", "-o", client], check=True)
+        env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, (
+            str(new / "lib"), os.environ.get("LD_LIBRARY_PATH")))))
+        subprocess.run([client, ROOT / "doc/lizard2002.djvu"], env=env, check=True, timeout=90)
+    # Recompile exactly the same application sources with the new headers.
+    check_clients(new, new, reference=pixels)
 
 
 def check_layout(baseline, build):
@@ -110,9 +193,18 @@ def main():
     parser.add_argument("--static", action="store_true", help="compare two .a installations")
     parser.add_argument("--layout", type=Path, nargs=2, metavar=("OLD_SOURCE", "BUILD"),
                         help="also compare internal C++ class dumps using GCC")
+    parser.add_argument("--from-api-23", action="store_true",
+                        help="compare an upstream API 23 shared build with master2")
     args = parser.parse_args()
+    if args.from_api_23 and (args.static or args.layout):
+        parser.error("--from-api-23 needs two installed shared libraries")
     old, new = args.baseline.resolve(), args.candidate.resolve()
     os.environ["LC_ALL"] = "C"
+    if args.from_api_23:
+        before, after = (p / "lib/libdjvulibre.so" for p in (old, new))
+        require(not before.samefile(after), "Expected two separate installations")
+        check_upstream(old, new, symbols(before, False), symbols(after, False))
+        return
     for name in ("ddjvuapi.h", "miniexp.h"):
         header = "include/libdjvu/" + name
         require((old / header).read_bytes() == (new / header).read_bytes(), f"Changed {name}")
