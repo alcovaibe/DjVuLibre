@@ -48,3 +48,23 @@ The list contains only page-local rectangular highlights with an empty
 link target. IDs start at one and can change after deletion. Reread the
 list after edits. Links, shared annotations and other forms are outside
 the editor. The original viewer in the separate DjView project is unchanged.
+
+## Bookmark a selection
+
+Choose **Word** or **Line**, drag across OCR zones, then check the
+prefilled **Bookmark title**. Edit the text and click **Add bookmark
+and save as**. The window appends a top-level entry to the embedded
+outline. A typed title also works on a page without OCR.
+
+```sh
+djvu-select.py bookmark book.djvu new.djvu --page 2 --line 2 --word 2-3
+djvu-select.py bookmark new.djvu nested.djvu --page 2 --title "Introduction" --parent 1.2
+djvused -u -e print-outline nested.djvu
+```
+
+The optional parent is a one-based path through the existing outline.
+For example, `1.2` means the second child of the first top-level item.
+An absent parent fails. The destination is the physical page (`#2`
+here), without a file path or a precise scroll position. Moving the
+book keeps the link. A later page reorder may need new page targets.
+The editor checks both the saved outline and the local annotations.

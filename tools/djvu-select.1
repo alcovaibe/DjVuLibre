@@ -56,6 +56,17 @@ and
 .BI "\-\-id " N.
 Edit accepts comment, color and opacity like highlight.
 Shared annotations and hyperlinks are excluded from the list.
+.SH BOOKMARKS
+.B bookmark
+.I input output
+.BI "\-\-page " P
+takes the same text selection as locate and appends an embedded page target.
+The optional
+.BI "\-\-title " TEXT
+overrides the selected text and also works without OCR.
+.BI "\-\-parent " 1.2
+inserts the new bookmark under the second child of the first top-level item.
+In the window, select text and adjust the title before saving.
 .SH SEE ALSO
 .BR djvused (1),
 .BR djvmcvt (1)

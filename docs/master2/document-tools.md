@@ -26,8 +26,8 @@ djvused -u -e print-outline book.djvu
 ```
 
 The bookmarks travel with the DjVu file. Use `remove-outline` in place of
-`set-outline outline.txt` to delete them. The viewer's selection-to-bookmark
-interface is a separate DjView request.
+`set-outline outline.txt` to delete them. The [selection editor](selections.md#bookmark-a-selection) can append to
+the current tree and populate a title from OCR.
 
 ## Highlight an OCR word · [#9](https://github.com/alcovaibe/DjVuLibre/issues/9) and [#13](https://github.com/alcovaibe/DjVuLibre/issues/13)
 

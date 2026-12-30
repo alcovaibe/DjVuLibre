@@ -140,7 +140,7 @@ def select(path, page, column, line, word):
             "rects": [checked(box, dims) for box in boxes]}
 
 
-def save(path, output, page, items):
+def save(path, output, page, items, *, outline=False):
     with path.open("rb") as stream:
         header = stream.read(25)
     if not (header[12:16] == b"DJVU" or
@@ -151,12 +151,37 @@ def save(path, output, page, items):
         copy = work / "copy.djvu"
         shutil.copyfile(path, copy)
         (work / "data").write_text("\n".join(map(serialize, items)) + "\n", encoding="utf-8")
-        command("djvused", "-s", "-u", "-e", f"select {page}; set-ant data", copy, cwd=work)
-        if forms(read(copy, "print-ant", page)) != items:
-            raise ValueError("Saved annotations differ from the requested annotations")
+        script = "set-outline data" if outline else f"select {page}; set-ant data"
+        command("djvused", "-s", "-u", "-e", script, copy, cwd=work)
+        for query, number in (("print-outline", None), ("print-ant", page)):
+            changed = outline if number is None else not outline
+            expected = items if changed else forms(read(path, query, number))
+            if forms(read(copy, query, number)) != expected:
+                raise ValueError(f"Saved document differs from requested data ({query})")
         if read(copy, "print-txt", page) != read(path, "print-txt", page):
             raise ValueError("Saving changed OCR")
         os.link(copy, output)
+
+
+def bookmark(path, output, selection, title, parent=None):
+    text = selection["text"] if title is None else title
+    if not text.strip():
+        raise ValueError("Enter a bookmark title or choose OCR text")
+    items = forms(read(path, "print-outline")) or [["bookmarks"]]
+    if len(items) != 1 or items[0][:1] != ["bookmarks"]:
+        raise ValueError("Unrecognized outline")
+    node = items[0]
+    if parent is not None:
+        if not re.fullmatch(r"[1-9][0-9]*(\.[1-9][0-9]*)*", parent):
+            raise ValueError("Use a one-based outline path such as 1.2")
+        for part in parent.split("."):
+            children = node[1:] if node is items[0] else node[2:]
+            if int(part) > len(children):
+                raise ValueError("Missing parent bookmark")
+            node = children[int(part)-1]
+    page = selection["page"]
+    node.append([quote(text), quote(f"#{page}")])
+    save(path, output, page, items, outline=True)
 
 
 def marks(items):
@@ -273,6 +298,11 @@ class Viewer:
         for action in ("Add", "Update", "Delete"):
             ttk.Button(side, text=action + " and save as…",
                        command=lambda a=action: self.attempt(lambda: self.write(a))).pack(fill="x")
+        self.title = tk.StringVar()
+        ttk.Label(side, text="Bookmark title").pack(anchor="w", pady=(12, 0))
+        ttk.Entry(side, textvariable=self.title).pack(fill="x")
+        ttk.Button(side, text="Add bookmark and save as…",
+                   command=lambda: self.attempt(self.add_bookmark)).pack(fill="x")
         self.load()
 
     def attempt(self, operation):
@@ -325,6 +355,7 @@ class Viewer:
     def choose(self, boxes, text, index):
         self.selection = {"page": self.number, "rects": boxes, "text": text}
         self.index = index
+        self.title.set(text)
         self.caption.set(text[:120] or ("Selected area" if boxes else "Drag or select text"))
         self.canvas.delete("focus")
         for box in boxes:
@@ -378,6 +409,18 @@ class Viewer:
         self.choose([checked(rect(z), self.dims) for z in chosen],
                     " ".join(map(content, chosen)), None)
 
+    def add_bookmark(self, output=None):
+        from tkinter import filedialog
+        if self.page.get() != self.number:
+            raise ValueError("Press Go to load the requested page first")
+        if not self.title.get().strip():
+            raise ValueError("Select text or enter a bookmark title")
+        output = output or filedialog.asksaveasfilename(parent=self.root, defaultextension=".djvu")
+        if output:
+            bookmark(self.path, Path(output), self.selection, self.title.get())
+            self.path = Path(output)
+            self.load()
+
     def write(self, action, output=None):
         from tkinter import filedialog
         if self.page.get() != self.number:
@@ -409,11 +452,11 @@ def view(path, page):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("locate", "highlight", "view", "list", "edit", "remove"):
+    for name in ("locate", "highlight", "view", "list", "edit", "remove", "bookmark"):
         sub = commands.add_parser(name)
         sub.add_argument("input", type=Path)
         sub.add_argument("--page", type=int, required=name != "view", default=1)
-        if name in ("highlight", "edit", "remove"):
+        if name in ("highlight", "edit", "remove", "bookmark"):
             sub.add_argument("output", type=Path)
         if name in ("highlight", "edit"):
             sub.add_argument("--comment")
@@ -421,7 +464,10 @@ def main():
             sub.add_argument("--opacity", type=int)
         if name in ("edit", "remove"):
             sub.add_argument("--id", type=int, required=True)
-        if name in ("locate", "highlight"):
+        if name == "bookmark":
+            sub.add_argument("--title")
+            sub.add_argument("--parent", help="one-based outline path, e.g. 1.2")
+        if name in ("locate", "highlight", "bookmark"):
             sub.add_argument("--column")
             sub.add_argument("--line")
             sub.add_argument("--word")
@@ -442,14 +488,21 @@ def main():
             result = marks(forms(read(args.input if args.action == "list" else args.output,
                                       "print-ant", args.page)))
         else:
-            if args.rect is None:
+            if (args.action == "bookmark" and args.title is not None and
+                    all(v is None for v in (args.line, args.column, args.word, args.rect))):
+                size(args.input, args.page)
+                result = {"page": args.page, "rects": [], "text": ""}
+            elif args.rect is None:
                 result = select(args.input, args.page, args.column, args.line, args.word)
             else:
                 if any(x is not None for x in (args.line, args.column, args.word)):
                     raise ValueError("Choose either --rect or OCR")
                 box = rectangle(args.rect, size(args.input, args.page))
                 result = {"page": args.page, "rects": [box], "text": ""}
-            if args.action == "highlight":
+            if args.action == "bookmark":
+                bookmark(args.input, args.output, result, args.title, args.parent)
+                result["title"] = result["text"] if args.title is None else args.title
+            elif args.action == "highlight":
                 annotate(args.input, args.output, result, args.comment, args.color, args.opacity)
         print(json.dumps(result, ensure_ascii=False))
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:

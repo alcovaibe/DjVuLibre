@@ -90,6 +90,26 @@ with tempfile.TemporaryDirectory() as work:
     assert not Path("bad.djvu").exists()
     print("PASS page-local comment editing, removal and preserved links")
 
+    def outline(path):
+        return api["forms"](run("djvused", "-u", "-e", "print-outline", path).decode())[0]
+
+    run(helper, "bookmark", new, "outline.djvu", *word)
+    Path("moved").mkdir()
+    renamed = Path("outline.djvu").rename("moved/renamed.djvu")
+    assert outline(renamed) == outline(new) + [['"программе"', '"#2"']]
+    assert areas(renamed) == areas(new)
+    run(helper, "bookmark", renamed, "nested.djvu", *word, "--parent", "1.2", "--title", note)
+    expected = outline(renamed)
+    expected[1][3].append([api["quote"](note), '"#2"'])
+    assert outline("nested.djvu") == expected
+    run(helper, "bookmark", book, "missing.djvu", *word, "--parent", "1.999", fail=True)
+    assert not Path("missing.djvu").exists()
+    shutil.copyfile(book, "empty.djvu")
+    run("djvused", "-s", "-e", "remove-outline", "empty.djvu")
+    run(helper, "bookmark", "empty.djvu", "first.djvu", "--page", "3", "--title", "Start")
+    assert outline("first.djvu") == ["bookmarks", ['"Start"', '"#3"']]
+    print("PASS embedded outline after rename, nested and empty outlines, titles and links")
+
     if args.gui:
         import tkinter as tk
         from types import SimpleNamespace
@@ -132,5 +152,10 @@ with tempfile.TemporaryDirectory() as work:
             viewer.load()
             viewer.mode.set("Word")
             click_word()
+        assert viewer.title.get() == "программе"
+        viewer.title.set(note)
+        viewer.add_bookmark("bookmarked.djvu")
+        assert outline("bookmarked.djvu") == outline(book) + [[api["quote"](note), '"#2"']]
+        print("PASS Tk bookmark from selected OCR with an edited title")
         root.destroy()
         print("PASS Tk display, OCR hit testing at four rotations, rectangle, add, update, delete")
