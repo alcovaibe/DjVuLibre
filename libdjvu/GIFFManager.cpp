@@ -215,10 +215,9 @@ remove_child(GPList<GIFFChunk> &children, const GUTF8String &id,
              int occurrence, const char *parent)
 {
   GPosition pos = find_child(children, id, occurrence, nullptr);
-  if (pos)
-    children.del(pos);
   if (!pos)
     G_THROW( ERR_MSG("GIFFManager.no_chunk") "\t"+id+"\t"+GUTF8String(occurrence)+"\t"+GUTF8String(parent, 4));
+  children.del(pos);
 }
 
 static int

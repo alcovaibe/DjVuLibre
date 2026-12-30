@@ -89,6 +89,32 @@ void paths_and_io()
   check(tree->get_chunks_number() == 0, "root deletion");
 }
 
+void child_deletion()
+{
+  GP<GIFFChunk> root = GIFFChunk::create("FORM:TEST");
+  root->add_chunk(leaf("DATA", 'a'));
+  root->del_chunk("DATA");
+  check(root->get_chunks_number() == 0, "only child removed");
+  expect_error([&] { root->del_chunk("DATA"); }, "GIFFManager.no_chunk");
+
+  GP<GIFFManager> tree = GIFFManager::create("FORM:TEST");
+  tree->add_chunk("FORM:PAGE", leaf("DATA", 'a'));
+  tree->add_chunk("PAGE", leaf("INFO", 'i'));
+  tree->add_chunk("PAGE", leaf("DATA", 'b'));
+  tree->add_chunk("PAGE", leaf("DATA", 'c'));
+  tree->del_chunk(".TEST.PAGE.DATA[1]");
+  expect_error([&] { tree->del_chunk("PAGE.DATA[2]"); }, "GIFFManager.no_chunk");
+  int position = -1;
+  GP<GIFFChunk> next = tree->get_chunk("PAGE.DATA[1]", &position);
+  check(next && position == 2 && next->get_data()[0] == 'c' &&
+        tree->get_chunks_number("PAGE.DATA") == 2, "delete by occurrence");
+  tree->del_chunk("PAGE.DATA");
+  tree->del_chunk("PAGE.DATA");
+  check(tree->get_chunk("PAGE")->get_chunks_number() == 1 &&
+        tree->get_chunk("PAGE.INFO", &position) && position == 0,
+        "unrelated sibling survives first and last deletion");
+}
+
 void property_order()
 {
   GP<GIFFManager> tree = GIFFManager::create("FORM:TEST");
@@ -116,6 +142,7 @@ int main()
 {
   G_TRY {
     paths_and_io();
+    child_deletion();
     property_order();
   } G_CATCH(ex) {
     std::fprintf(stderr, "%s\n", ex.get_cause());
