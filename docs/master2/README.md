@@ -148,14 +148,20 @@ dependencies above. Use simple directory names without spaces.
 
 | Tool and tested version | Scope | Output |
 | --- | --- | --- |
-| [CodeQL CLI](https://docs.github.com/en/code-security/concepts/code-scanning/codeql/codeql-cli) 2.27.7, C++ bundle with `codeql/cpp-queries` 1.10.2 | [Five maintainability queries](../../tests/master2/quality.qls) for class dependencies, fields, complexity, conditions and long switch cases | `quality.sarif`, `database/`, `codeql.log` |
+| [CodeQL CLI](https://docs.github.com/en/code-security/concepts/code-scanning/codeql/codeql-cli) 2.27.7, C++ bundle with `codeql/cpp-queries` 1.10.2 (previously tested for quality) | [Five maintainability queries](../../tests/master2/quality.qls) and the standard [extended security suite](https://docs.github.com/en/code-security/concepts/code-scanning/codeql/codeql-query-suites) | `quality.sarif`, `security.sarif`, `database/`, `codeql.log`, `codeql-security.log` |
 | clang-tidy 19.1.7 with `run-clang-tidy` and Bear 3.1.6 | Duplicate includes, redundant declarations, missing override specifiers and copies in range loops | `compile_commands.json`, `clang-tidy.log` |
 | Lizard 1.26.2 | Function metrics under `libdjvu`, `tools` and `xmltools` | `complexity.csv` with cyclomatic complexity in column 2 |
 | ShellCheck 0.10.0 | `autogen.sh` and the fork's shell tests | `shellcheck.log` |
 
 Use the standalone CodeQL distribution with its matching C++ pack.
 `codeql resolve queries tests/master2/quality.qls` should list five queries.
-The profile is limited to maintainability. It does not assess security.
+The driver now also runs the built-in `cpp-security-extended.qls` suite
+from the matching C++ query pack against the same compiled database. It
+keeps the existing `codeql` summary counts for quality and adds separate
+`codeql-security` counts for security. Review `security.sarif` locally;
+a finding is not confirmation of a vulnerability. A clean report does not
+establish that all code or build configurations are secure. The security
+profile has not yet been run against the library in this change.
 CodeQL and Bear trace separate clean compilations. This keeps the compiler
 interception independent. Build logs and the database contain local paths
 and source information. Keep the output private.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run local maintainability checks on tracked files, without uploads or source edits."""
+"""Run local quality and security checks on tracked files, without uploads or source edits."""
 import argparse
 from collections import Counter
 import csv
@@ -33,17 +33,26 @@ def run(cwd, log, *args):
 
 def codeql(src, out, jobs):
     db = out / 'database'
-    sarif = out / 'quality.sarif'
     run(src, out / 'codeql-build.log', 'codeql', 'database', 'create', db,
         '--language=cpp', f'--source-root={src}', f'--command=make -j{jobs}',
         f'--threads={jobs}')
-    run(src, out / 'codeql.log', 'codeql', 'database', 'analyze', db,
-        'tests/master2/quality.qls', '--format=sarifv2.1.0', f'--output={sarif}',
-        f'--threads={jobs}')
-    runs = json.loads(sarif.read_text())['runs']
-    if not runs:
-        raise ValueError('CodeQL returned no runs')
-    return dict(Counter(item['ruleId'] for r in runs for item in r['results']))
+    profiles = (
+        ('quality', 'tests/master2/quality.qls', 'codeql.log'),
+        ('security', 'codeql/cpp-queries:codeql-suites/cpp-security-extended.qls',
+         'codeql-security.log'),
+    )
+    counts = {}
+    for name, suite, log in profiles:
+        sarif = out / f'{name}.sarif'
+        run(src, out / log, 'codeql', 'database', 'analyze', db,
+            suite, '--format=sarifv2.1.0', f'--output={sarif}',
+            f'--threads={jobs}')
+        runs = json.loads(sarif.read_text())['runs']
+        if not runs:
+            raise ValueError(f'CodeQL returned no runs for {name}')
+        counts[name] = dict(Counter(item['ruleId'] for r in runs
+                                    for item in r.get('results', [])))
+    return counts['quality'], counts['security']
 
 
 def tidy(src, out, jobs):
@@ -109,7 +118,7 @@ def main():
     if 'codeql' in tools or 'clang-tidy' in tools:
         run(src, out / 'configure.log', './autogen.sh', f'--prefix={out}/install')
     if 'codeql' in tools:
-        summary['codeql'] = codeql(src, out, args.jobs)
+        summary['codeql'], summary['codeql-security'] = codeql(src, out, args.jobs)
     if 'clang-tidy' in tools:
         if 'codeql' in tools:
             run(src, out / 'clean.log', 'make', 'clean')
