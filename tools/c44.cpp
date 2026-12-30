@@ -421,8 +421,8 @@ parse_decibel(const char *q)
 }
 
 
-int 
-resolve_quality(int npix)
+static void
+convert_bitrate(int npix)
 {
   // Convert ratio specification into size specification
   if (flag_bpp)
@@ -434,6 +434,13 @@ resolve_quality(int npix)
       for (int i=0; i<argc_bpp; i++)
         argv_size[i] = (int)(npix*argv_bpp[i]/8.0+0.5);
     }
+}
+
+
+int
+resolve_quality(int npix)
+{
+  convert_bitrate(npix);
   // Compute number of chunks
   int nchunk = 0;
   if (flag_slice && nchunk<argc_slice)
@@ -480,6 +487,153 @@ resolve_quality(int npix)
 }
 
 
+// A missing argument takes precedence over a duplicate option.
+static const GUTF8String &
+option_value(const GArray<GUTF8String> &argv, int &i, const char *missing)
+{
+  if (++i > argv.hbound())
+    G_THROW(missing);
+  return argv[i];
+}
+
+
+static void
+parse_dbfrac(const char *value)
+{
+  if (flag_dbfrac>0)
+    G_THROW( ERR_MSG("c44.multiple_dbfrac") );
+  char *ptr;
+  flag_dbfrac = strtod(value, &ptr);
+  if (flag_dbfrac<=0 || flag_dbfrac>1 || *ptr)
+    G_THROW( ERR_MSG("c44.illegal_dbfrac") );
+}
+
+
+static bool
+parse_quality_option(const GArray<GUTF8String> &argv, int &i)
+{
+  const GUTF8String &opt = argv[i];
+  if (opt == "-percent" || opt == "-bpp")
+    {
+      // -percent shares the bitrate diagnostics but takes integer sizes.
+      const char *value = option_value(argv, i, ERR_MSG("c44.no_bpp_arg"));
+      if (flag_bpp || flag_size)
+        G_THROW( ERR_MSG("c44.multiple_bitrate") );
+      if (opt == "-percent")
+        {
+          parse_size(value);
+          flag_percent = 1;
+        }
+      else
+        parse_bpp(value);
+    }
+  else if (opt == "-size")
+    {
+      const char *value = option_value(argv, i, ERR_MSG("c44.no_size_arg"));
+      if (flag_bpp || flag_size)
+        G_THROW( ERR_MSG("c44.multiple_size") );
+      parse_size(value);
+    }
+  else if (opt == "-decibel")
+    {
+      const char *value = option_value(argv, i, ERR_MSG("c44.no_decibel_arg"));
+      if (flag_decibel)
+        G_THROW( ERR_MSG("c44.multiple_decibel") );
+      parse_decibel(value);
+    }
+  else if (opt == "-slice")
+    {
+      const char *value = option_value(argv, i, ERR_MSG("c44.no_slice_arg"));
+      if (flag_slice)
+        G_THROW( ERR_MSG("c44.multiple_slice") );
+      parse_slice(value);
+    }
+  else if (opt == "-dbfrac")
+    parse_dbfrac(option_value(argv, i, ERR_MSG("c44.no_dbfrac_arg")));
+  else
+    return false;
+  return true;
+}
+
+
+static void
+set_chrominance(IW44Image::CRCBMode mode)
+{
+  const bool fixed_delay = mode == IW44Image::CRCBnone || mode == IW44Image::CRCBfull;
+  if (flag_crcbmode>=0 || (fixed_delay && flag_crcbdelay>=0))
+    G_THROW( ERR_MSG("c44.incompatable_chrominance") );
+  if (fixed_delay)
+    flag_crcbdelay = 0;
+  flag_crcbmode = 0;
+  arg_crcbmode = mode;
+}
+
+
+static bool
+parse_chrominance_option(const GArray<GUTF8String> &argv, int &i)
+{
+  const GUTF8String &opt = argv[i];
+  if (opt == "-crcbnone")
+    set_chrominance(IW44Image::CRCBnone);
+  else if (opt == "-crcbhalf")
+    set_chrominance(IW44Image::CRCBhalf);
+  else if (opt == "-crcbnormal")
+    set_chrominance(IW44Image::CRCBnormal);
+  else if (opt == "-crcbfull")
+    set_chrominance(IW44Image::CRCBfull);
+  else if (opt == "-crcbdelay")
+    {
+      const char *value = option_value(argv, i, ERR_MSG("c44.no_crcbdelay_arg"));
+      if (flag_crcbdelay>=0)
+        G_THROW( ERR_MSG("c44.incompatable_chrominance") );
+      char *ptr;
+      flag_crcbdelay = strtol(value, &ptr, 10);
+      if (*ptr || flag_crcbdelay<0 || flag_crcbdelay>=100)
+        G_THROW( ERR_MSG("c44.illegal_crcbdelay") );
+    }
+  else
+    return false;
+  return true;
+}
+
+
+static bool
+parse_image_option(const GArray<GUTF8String> &argv, int &i)
+{
+  const GUTF8String &opt = argv[i];
+  if (opt == "-mask")
+    {
+      const GUTF8String &value = option_value(argv, i, ERR_MSG("c44.no_mask_arg"));
+      if (!g().mskurl.is_empty())
+        G_THROW( ERR_MSG("c44.multiple_mask") );
+      g().mskurl = GURL::Filename::UTF8(value);
+    }
+  else if (opt == "-dpi")
+    {
+      const char *value = option_value(argv, i, ERR_MSG("c44.no_dpi_arg"));
+      if (flag_dpi>0)
+        G_THROW( ERR_MSG("c44.duplicate_dpi") );
+      char *ptr;
+      flag_dpi = strtol(value, &ptr, 10);
+      if (*ptr || flag_dpi<25 || flag_dpi>4800)
+        G_THROW( ERR_MSG("c44.illegal_dpi") );
+    }
+  else if (opt == "-gamma")
+    {
+      const char *value = option_value(argv, i, ERR_MSG("c44.no_gamma_arg"));
+      if (flag_gamma>0)
+        G_THROW( ERR_MSG("c44.duplicate_gamma") );
+      char *ptr;
+      flag_gamma = strtod(value, &ptr);
+      if (*ptr || flag_gamma<=0.25 || flag_gamma>=5)
+        G_THROW( ERR_MSG("c44.illegal_gamma") );
+    }
+  else
+    return false;
+  return true;
+}
+
+
 void
 parse(GArray<GUTF8String> &argv)
 {
@@ -488,128 +642,9 @@ parse(GArray<GUTF8String> &argv)
     {
       if (argv[i][0] == '-')
         {
-          if (argv[i] == "-percent")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_bpp_arg") );
-              if (flag_bpp || flag_size)
-                G_THROW( ERR_MSG("c44.multiple_bitrate") );
-              parse_size(argv[i]);
-              flag_percent = 1;
-            }
-          else if (argv[i] == "-bpp")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_bpp_arg") );
-              if (flag_bpp || flag_size)
-                G_THROW( ERR_MSG("c44.multiple_bitrate") );
-              parse_bpp(argv[i]);
-            }
-          else if (argv[i] == "-size")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_size_arg") );
-              if (flag_bpp || flag_size)
-                G_THROW( ERR_MSG("c44.multiple_size") );
-              parse_size(argv[i]);
-            }
-          else if (argv[i] == "-decibel")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_decibel_arg") );
-              if (flag_decibel)
-                G_THROW( ERR_MSG("c44.multiple_decibel") );
-              parse_decibel(argv[i]);
-            }
-          else if (argv[i] == "-slice")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_slice_arg") );
-              if (flag_slice)
-                G_THROW( ERR_MSG("c44.multiple_slice") );
-              parse_slice(argv[i]);
-            }
-          else if (argv[i] == "-mask")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_mask_arg") );
-              if (! g().mskurl.is_empty())
-                G_THROW( ERR_MSG("c44.multiple_mask") );
-              g().mskurl = GURL::Filename::UTF8(argv[i]);
-            }
-          else if (argv[i] == "-dbfrac")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_dbfrac_arg") );
-              if (flag_dbfrac>0)
-                G_THROW( ERR_MSG("c44.multiple_dbfrac") );
-              char *ptr;
-              flag_dbfrac = strtod(argv[i], &ptr);
-              if (flag_dbfrac<=0 || flag_dbfrac>1 || *ptr)
-                G_THROW( ERR_MSG("c44.illegal_dbfrac") );
-            }
-          else if (argv[i] == "-crcbnone")
-            {
-              if (flag_crcbmode>=0 || flag_crcbdelay>=0)
-                G_THROW( ERR_MSG("c44.incompatable_chrominance") );
-              flag_crcbdelay = flag_crcbmode = 0;
-              arg_crcbmode = IW44Image::CRCBnone;
-            }
-          else if (argv[i] == "-crcbhalf")
-            {
-              if (flag_crcbmode>=0)
-                G_THROW( ERR_MSG("c44.incompatable_chrominance") );
-              flag_crcbmode = 0;
-              arg_crcbmode = IW44Image::CRCBhalf;
-            }
-          else if (argv[i] == "-crcbnormal")
-            {
-              if (flag_crcbmode>=0)
-                G_THROW( ERR_MSG("c44.incompatable_chrominance") );
-              flag_crcbmode = 0;
-              arg_crcbmode = IW44Image::CRCBnormal;
-            }
-          else if (argv[i] == "-crcbfull")
-            {
-              if (flag_crcbmode>=0 || flag_crcbdelay>=0)
-                G_THROW( ERR_MSG("c44.incompatable_chrominance") );
-              flag_crcbdelay = flag_crcbmode = 0;
-              arg_crcbmode = IW44Image::CRCBfull;
-            }
-          else if (argv[i] == "-crcbdelay")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_crcbdelay_arg") );
-              if (flag_crcbdelay>=0)
-                G_THROW( ERR_MSG("c44.incompatable_chrominance") );
-              char *ptr; 
-              flag_crcbdelay = strtol(argv[i], &ptr, 10);
-              if (*ptr || flag_crcbdelay<0 || flag_crcbdelay>=100)
-                G_THROW( ERR_MSG("c44.illegal_crcbdelay") );
-            }
-          else if (argv[i] == "-dpi")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_dpi_arg") );
-              if (flag_dpi>0)
-                G_THROW( ERR_MSG("c44.duplicate_dpi") );
-              char *ptr; 
-              flag_dpi = strtol(argv[i], &ptr, 10);
-              if (*ptr || flag_dpi<25 || flag_dpi>4800)
-                G_THROW( ERR_MSG("c44.illegal_dpi") );
-            }
-          else if (argv[i] == "-gamma")
-            {
-              if (++i >= argc)
-                G_THROW( ERR_MSG("c44.no_gamma_arg") );
-              if (flag_gamma > 0)
-                G_THROW( ERR_MSG("c44.duplicate_gamma") );
-              char *ptr; 
-              flag_gamma = strtod(argv[i], &ptr);
-              if (*ptr || flag_gamma<=0.25 || flag_gamma>=5)
-                G_THROW( ERR_MSG("c44.illegal_gamma") );
-            }
-          else
+          if (!parse_quality_option(argv, i) &&
+              !parse_chrominance_option(argv, i) &&
+              !parse_image_option(argv, i))
             usage();
         }
       else if (g().pnmurl.is_empty())
@@ -680,6 +715,73 @@ create_photo_djvu_file(IW44Image &iw, int w, int h,
 }
 
 
+#ifdef DEFAULT_JPEG_TO_HALF_SIZE
+// Disabled by default because JPEG detection and quality estimates are unreliable.
+static void
+default_jpeg_quality(char first)
+{
+  if (first!='P' && first!='A' && first!='F' &&
+      !flag_mask && !flag_bpp && !flag_size &&
+      !flag_slice && !flag_decibel)
+    {
+      parse_size("10,20,30,50");
+      flag_size = flag_percent = 1;
+    }
+}
+#endif
+
+
+static GP<IW44Image>
+load_iff_image(const GP<ByteStream> &stream, const char *type, int &w, int &h)
+{
+  GP<IFFByteStream> iff = IFFByteStream::create(stream);
+  if (GStringRep::cmp(type, "PM44", 4) && GStringRep::cmp(type, "BM44", 4))
+    G_THROW( ERR_MSG("c44.unrecognized") );
+  GP<IW44Image> iw = IW44Image::create_encode(IW44Image::COLOR);
+  iw->decode_iff(*iff);
+  w = iw->get_width();
+  h = iw->get_height();
+  if (!g().mskurl.is_empty())
+    G_THROW( ERR_MSG("c44.failed_mask") );
+  return iw;
+}
+
+
+static GP<IW44Image>
+load_image(int &w, int &h)
+{
+  GP<ByteStream> stream = ByteStream::create(g().pnmurl, "rb");
+  char prefix[16] = {};
+  if (stream->readall(prefix, sizeof(prefix)) < sizeof(prefix))
+    G_THROW( ERR_MSG("c44.failed_pnm_header") );
+#ifdef DEFAULT_JPEG_TO_HALF_SIZE
+  default_jpeg_quality(prefix[0]);
+#endif
+  if (flag_size && flag_percent)
+    for (int i=0; i<argc_size; i++)
+      argv_size[i] = (argv_size[i]*stream->size()) / 100;
+  flag_percent = 0;
+
+  stream->seek(0);
+  if (prefix[0]=='P' && (prefix[1]=='2' || prefix[1]=='5'))
+    {
+      GP<GBitmap> gray = GBitmap::create(*stream);
+      w = gray->columns();
+      h = gray->rows();
+      return IW44Image::create_encode(*gray, getmask(w,h));
+    }
+  if (!GStringRep::cmp(prefix, "AT&TFORM", 8) ||
+      !GStringRep::cmp(prefix, "FORM", 4))
+    return load_iff_image(stream, prefix + (prefix[0]=='F' ? 8 : 12), w, h);
+
+  // Color PNM or JPEG.
+  GP<GPixmap> color = GPixmap::create(*stream);
+  w = color->columns();
+  h = color->rows();
+  return IW44Image::create_encode(*color, getmask(w,h), arg_crcbmode);
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -691,78 +793,11 @@ main(int argc, char **argv)
     {
       // Parse arguments
       parse(dargv);
-      // Check input file
-      GP<ByteStream> gibs=ByteStream::create(g().pnmurl,"rb");
-      ByteStream &ibs=*gibs;
-      char prefix[16];
-      memset(prefix, 0, sizeof(prefix));
-      if (ibs.readall((void*)prefix, sizeof(prefix)) < sizeof(prefix))
-        G_THROW( ERR_MSG("c44.failed_pnm_header") );
-#ifdef DEFAULT_JPEG_TO_HALF_SIZE
-      // Default specification for jpeg files
-      // This is disabled because
-      // -1- jpeg detection is unreliable.
-      // -2- quality is very difficult to predict.
-      if(prefix[0]!='P' &&prefix[0]!='A' && prefix[0]!='F' && 
-	 !flag_mask && !flag_bpp && !flag_size && 
-	 !flag_slice && !flag_decibel)
-        {
-          parse_size("10,20,30,50");
-	  flag_size = flag_percent = 1;
-        }
-#endif
-      // Change percent specification into size specification
-      if (flag_size && flag_percent)
-	for (int i=0; i<argc_size; i++)
-	  argv_size[i] = (argv_size[i]*gibs->size())/ 100;
-      flag_percent = 0;
-      // Load images
       int w = 0;
       int h = 0;
-      ibs.seek(0);
-      GP<IW44Image> iw;
-      // Check color vs gray
-      if (prefix[0]=='P' && (prefix[1]=='2' || prefix[1]=='5'))
-        {
-          // gray file
-          GP<GBitmap> gibm=GBitmap::create(ibs);
-          GBitmap &ibm=*gibm;
-          w = ibm.columns();
-          h = ibm.rows();
-          iw = IW44Image::create_encode(ibm, getmask(w,h));
-        }
-      else if (!GStringRep::cmp(prefix,"AT&TFORM",8) || 
-	       !GStringRep::cmp(prefix,"FORM",4))
-        {
-          char *s = (prefix[0]=='F' ? prefix+8 : prefix+12);
-          GP<IFFByteStream> giff=IFFByteStream::create(gibs);
-          IFFByteStream &iff=*giff;
-          const bool color=!GStringRep::cmp(s,"PM44",4);
-          if (color || !GStringRep::cmp(s,"BM44",4))
-            {
-              iw = IW44Image::create_encode(IW44Image::COLOR);
-              iw->decode_iff(iff);
-              w = iw->get_width();
-              h = iw->get_height();
-            }
-          else
-            G_THROW( ERR_MSG("c44.unrecognized") );
-          // Check that no mask has been specified.
-          if (! g().mskurl.is_empty())
-            G_THROW( ERR_MSG("c44.failed_mask") );
-        }
-      else  // just for kicks, try jpeg.
-        {
-          // color file
-          const GP<GPixmap> gipm(GPixmap::create(ibs));
-          GPixmap &ipm=*gipm;
-          w = ipm.columns();
-          h = ipm.rows();
-          iw = IW44Image::create_encode(ipm, getmask(w,h), arg_crcbmode);
-        }
-      // Call destructor on input file
-      gibs=0;
-              
+      // Close the input before creating the output, even for identical paths.
+      GP<IW44Image> iw = load_image(w,h);
+
       // Perform compression PM44 or BM44 as required
       if (iw)
         {

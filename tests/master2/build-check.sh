@@ -19,6 +19,18 @@ printf 'DjVuLibre round trip\n' > "$work/text"
 cmp "$work/text" "$work/restored"
 echo "PASS: djvused page count and bzz round trip"
 
+sample="$src/doc/lizard2002.djvu"
+"$tools/ddjvu$ext" -format=ppm -mode=foreground -subsample=2 -page=1 \
+    "$sample" "$work/explicit.ppm"
+"$tools/ddjvu$ext" --format=ppm -foreground -2 -page 1 \
+    "$sample" "$work/short.ppm"
+cmp "$work/explicit.ppm" "$work/short.ppm"
+if "$tools/ddjvu$ext" -scale=50 -size=10x10 "$sample" "$work/conflict.pnm" 2>/dev/null; then
+    echo "ddjvu accepted conflicting size options" >&2
+    exit 1
+fi
+echo "PASS: ddjvu aliases, arguments and conflicting size options"
+
 # Ask the configured C probe so a failed ddjvu cannot look like disabled TIFF.
 probe=$1/tests/master2/tiff-types$ext
 tiff=$("$probe")
@@ -85,3 +97,20 @@ for encoder in cjb2 cpaldjvu csepdjvu; do
     cmp "$work/marks.jb2" "$work/$encoder.jb2"
 done
 echo 'PASS: cjb2, cpaldjvu and csepdjvu two-line masks and JB2 order'
+
+"$tools/c44$ext" -crcbhalf -crcbdelay 2 -slice 50+20 -dpi 240 "$work/marks.ppm" "$work/add.djvu"
+"$tools/c44$ext" -crcbdelay 2 -crcbhalf -slice 50,70 -dpi 240 "$work/marks.ppm" "$work/list.djvu"
+cmp "$work/add.djvu" "$work/list.djvu"
+if "$tools/c44$ext" -crcbfull -crcbdelay 2 "$work/marks.ppm" "$work/bad.djvu" 2>/dev/null; then
+    echo "c44 accepted incompatible chroma settings" >&2
+    exit 1
+fi
+echo "PASS: c44 slice lists, increments and chroma conflicts"
+
+# A foreground color may precede the mask from which geometry is inferred.
+"$tools/djvumake$ext" "$work/color-last.djvu" INFO=,,240 "Sjbz=$work/cjb2.djvu" \
+    'FGbz=#ff0000' 2>"$work/last.log"
+"$tools/djvumake$ext" "$work/color-first.djvu" INFO=,,240 'FGbz=#ff0000' \
+    "Sjbz=$work/cjb2.djvu" 2>"$work/first.log"
+cmp "$work/color-last.djvu" "$work/color-first.djvu"
+echo "PASS: djvumake foreground before and after the mask"

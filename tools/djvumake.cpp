@@ -422,70 +422,80 @@ automatic_ppm(const GArray<GUTF8String> &argv)
 
 // -- Create info chunk from specification or mask
 
+static void
+parse_info(const char *ptr)
+{
+  // Empty fields preserve the original defaults, as in INFO=,,450.
+  int *const fields[] = { &w, &h, &dpi };
+  int index = 0;
+  while (*ptr)
+    {
+      if (*ptr != ',')
+        {
+          if (index >= 3)
+            G_THROW("djvumake: incorrect 'INFO' chunk specification\n");
+          char *end;
+          *fields[index] = strtol(ptr, &end, 10);
+          ptr = end;
+        }
+      ++index;
+      if (*ptr && *ptr++ != ',')
+        G_THROW("djvumake: comma expected in 'INFO' chunk specification\n");
+    }
+  if (w >= 32768)
+    G_THROW("djvumake: incorrect width in 'INFO' chunk specification\n");
+  if (h >= 32768)
+    G_THROW("djvumake: incorrect height in 'INFO' chunk specification\n");
+  if (dpi > 0 && (dpi < 25 || dpi > 6000))
+    G_THROW("djvumake: incorrect dpi in 'INFO' chunk specification\n");
+}
+
+
+static void
+use_page_dimensions(const GPixmap &page)
+{
+  if (w < 0) w = page.columns();
+  if (h < 0) h = page.rows();
+  if (w < 1 || h < 1 || w >= 32768 || h >= 32768 ||
+      w != (int)page.columns() || h != (int)page.rows())
+    G_THROW("djvumake: PPM dimensions invalid or inconsistent with INFO");
+}
+
+
+static void
+use_mask_dimensions(const GArray<GUTF8String> &argv)
+{
+  for (int i=2; i<=argv.hbound(); i++)
+    {
+      if (!argv[i].cmp("Sjbz=",5))
+        {
+          analyze_jb2_chunk(GURL::Filename::UTF8(5+(const char *)argv[i]));
+          return;
+        }
+      if (!argv[i].cmp("Smmr=",5))
+        {
+          analyze_mmr_chunk(GURL::Filename::UTF8(5+(const char *)argv[i]));
+          return;
+        }
+    }
+}
+
+
 void
 create_info_chunk(IFFByteStream &iff, GArray<GUTF8String> &argv,
                   const GPixmap *page)
 {
-  const int argc=argv.hbound()+1;
-  // Process info specification
-  for (int i=2; i<argc; i++)
+  for (int i=2; i<=argv.hbound(); i++)
     if (!argv[i].cmp("INFO=",5))
       {
-        int   narg = 0;
-        const char *ptr = 5+(const char *)argv[i];
-        while (*ptr)
-          {
-            if (*ptr != ',')
-              {
-                int x = strtol((char *)ptr, (char **)&ptr, 10);
-                switch(narg)
-                  {
-                  case 0: 
-                    w = x; break;
-                  case 1: 
-                    h = x; break;
-                  case 2: 
-                    dpi = x; break;
-                  default:  
-                    G_THROW("djvumake: incorrect 'INFO' chunk specification\n");
-                  }
-              }
-            narg++;
-            if (*ptr && *ptr++!=',')
-              G_THROW("djvumake: comma expected in 'INFO' chunk specification\n");
-          }
-          break;
+        parse_info(5+(const char *)argv[i]);
+        break;
       }
-  if (w>0 && (w<=0 || w>=32768))
-    G_THROW("djvumake: incorrect width in 'INFO' chunk specification\n");
-  if (h>0 && (h<=0 || h>=32768))
-    G_THROW("djvumake: incorrect height in 'INFO' chunk specification\n");
-  if (dpi>0 && (dpi<25 || dpi>6000))
-    G_THROW("djvumake: incorrect dpi in 'INFO' chunk specification\n");
   if (page)
-    {
-      if (w < 0) w = page->columns();
-      if (h < 0) h = page->rows();
-      if (w < 1 || h < 1 || w >= 32768 || h >= 32768 ||
-          w != (int)page->columns() || h != (int)page->rows())
-        G_THROW("djvumake: PPM dimensions invalid or inconsistent with INFO");
-    }
-  // Search first mask chunks if size is still unknown
+    use_page_dimensions(*page);
   if (h<0 || w<0)
-    {
-      for (int i=2; i<argc; i++)
-        if (!argv[i].cmp("Sjbz=",5))
-          {
-            analyze_jb2_chunk(GURL::Filename::UTF8(5+(const char *)argv[i]));
-            break;
-          }
-        else if (!argv[i].cmp("Smmr=",5))
-          {
-            analyze_mmr_chunk(GURL::Filename::UTF8(5+(const char *)argv[i]));
-            break;
-          }
-    }
-  
+    use_mask_dimensions(argv);
+
   // Check that we have everything
   if (w<0 || h<0)
     G_THROW("djvumake: cannot determine image size\n");
@@ -646,50 +656,87 @@ create_fg44_chunk(IFFByteStream &iff, const char *ckid, const GURL &url)
 
 // -- Create and check BG44 chunk
 
-void 
+// A numeric suffix limits the number of chunks. Other colons belong
+// to the filename, including a Windows drive separator.
+static int
+open_bg44(GP<IFFByteStream> &input, const GUTF8String &filespec)
+{
+  if (flag_contains_bg)
+    DjVuPrintErrorUTF8("%s","djvumake: Duplicate BGxx chunk\n");
+  int i = filespec.rsearch(':');
+  for (int j=i+1; i>0 && j<(int)filespec.length(); j++)
+    if (filespec[j] < '0' || filespec[j] > '9')
+      i = -1;
+  if (!i)
+    G_THROW("djvumake: no filename specified in first BG44 specification");
+  GUTF8String filename = (i<0) ? filespec : GUTF8String(filespec, i);
+  const GURL::Filename::UTF8 url(filename);
+  const GP<ByteStream> gbs(ByteStream::create(url,"rb"));
+  if (!gbs)
+    G_THROW("djvumake: no such file as"+filename);
+  input = IFFByteStream::create(gbs);
+  GUTF8String chkid;
+  input->get_chunk(chkid);
+  if (chkid != "FORM:PM44" && chkid != "FORM:BM44")
+    G_THROW("djvumake: BG44 file has incorrect format (wrong IFF header)");
+  return i;
+}
+
+
+static int
+bg44_chunk_count(GP<IFFByteStream> &input, const GUTF8String &filespec)
+{
+  const char *s = filespec;
+  if (!input)
+    {
+      int colon = open_bg44(input, filespec);
+      if (colon < 0)
+        return 99;
+      s += colon + 1;
+    }
+  else if (*s)
+    {
+      if (*s != ':')
+        G_THROW("djvumake: filename specified in BG44 refinement");
+      ++s;
+    }
+  char *end;
+  int nchunks = strtol(s, &end, 10);
+  if (nchunks<1 || nchunks>99)
+    G_THROW("djvumake: invalid number of chunks in BG44 specification");
+  if (*end)
+    G_THROW("djvumake: invalid BG44 specification (syntax error)");
+  return nchunks;
+}
+
+
+static void
+check_bg44_header(ByteStream &mbs)
+{
+  if (mbs.readall((void*)&primary, sizeof(primary)) != sizeof(primary))
+    G_THROW("djvumake: BG44 file is corrupted (cannot read primary header)\n");
+  if (primary.serial == 0)
+    {
+      if (mbs.readall((void*)&secondary, sizeof(secondary)) != sizeof(secondary))
+        G_THROW("djvumake: BG44 file is corrupted (cannot read secondary header)\n");
+      int iw = (secondary.xhi<<8) + secondary.xlo;
+      int ih = (secondary.yhi<<8) + secondary.ylo;
+      int red;
+      for (red=1; red<=12; red++)
+        if (iw==(w+red-1)/red && ih==(h+red-1)/red)
+          break;
+      flag_contains_bg = red;
+      if (red>12)
+        DjVuPrintErrorUTF8("%s","djvumake: BG44 subsampling is not in [1..12] range\n");
+    }
+}
+
+
+void
 create_bg44_chunk(IFFByteStream &iff, const char *ckid, GUTF8String filespec)
 {
   static GP<IFFByteStream> bg44iff;
-  if (! bg44iff)
-    {
-      if (flag_contains_bg)
-        DjVuPrintErrorUTF8("%s","djvumake: Duplicate BGxx chunk\n");
-      int i=filespec.rsearch(':');
-      for (int j=i+1; i>0 && j<(int)filespec.length(); j++)
-        if (filespec[j] < '0' || filespec[j] > '9')
-          i = -1;
-      if (!i)
-        G_THROW("djvumake: no filename specified in first BG44 specification");
-      GUTF8String filename=(i<0)?filespec:GUTF8String(filespec, i);
-      const GURL::Filename::UTF8 url(filename);
-      const GP<ByteStream> gbs(ByteStream::create(url,"rb"));
-      if(!gbs)
-      {
-        G_THROW("djvumake: no such file as"+filename);
-      }
-      bg44iff = IFFByteStream::create(gbs);
-      GUTF8String chkid;
-      bg44iff->get_chunk(chkid);
-      if (chkid != "FORM:PM44" && chkid != "FORM:BM44")
-        G_THROW("djvumake: BG44 file has incorrect format (wrong IFF header)");        
-      if (i>=0)
-        filespec = i+1+(const char *)filespec;
-      else 
-        filespec = "99";
-    }
-  else
-    {
-      if (filespec.length() && filespec[0]!=':')
-        G_THROW("djvumake: filename specified in BG44 refinement");
-      filespec = 1+(const char *)filespec;
-    }
-  const char *s=filespec;
-  int nchunks = strtol((char *)s, (char **)&s, 10);
-  if (nchunks<1 || nchunks>99)
-    G_THROW("djvumake: invalid number of chunks in BG44 specification");    
-  if (*s)
-    G_THROW("djvumake: invalid BG44 specification (syntax error)");
-  
+  int nchunks = bg44_chunk_count(bg44iff, filespec);
   int flag = (nchunks>=99);
   GUTF8String chkid;
   while (nchunks-->0 && bg44iff->get_chunk(chkid))
@@ -704,24 +751,9 @@ create_bg44_chunk(IFFByteStream &iff, const char *ckid, GUTF8String filespec)
       GP<ByteStream> gmbs=ByteStream::create();
       ByteStream &mbs=*gmbs;
       mbs.copy(*(bg44iff->get_bytestream()));
-      bg44iff->close_chunk();  
+      bg44iff->close_chunk();
       mbs.seek(0);
-      if (mbs.readall((void*)&primary, sizeof(primary)) != sizeof(primary))
-        G_THROW("djvumake: BG44 file is corrupted (cannot read primary header)\n");    
-      if (primary.serial == 0)
-        {
-          if (mbs.readall((void*)&secondary, sizeof(secondary)) != sizeof(secondary))
-            G_THROW("djvumake: BG44 file is corrupted (cannot read secondary header)\n");    
-          int iw = (secondary.xhi<<8) + secondary.xlo;
-          int ih = (secondary.yhi<<8) + secondary.ylo;
-          int red;
-          for (red=1; red<=12; red++)
-            if (iw==(w+red-1)/red && ih==(h+red-1)/red)
-              break;
-          flag_contains_bg = red;
-          if (red>12)
-            DjVuPrintErrorUTF8("%s","djvumake: BG44 subsampling is not in [1..12] range\n");
-        }
+      check_bg44_header(mbs);
       mbs.seek(0);
       iff.put_chunk(ckid);
       iff.copy(mbs);
@@ -753,14 +785,11 @@ color_distance(const GPixel &p, const GPixel &q)
   return dr*dr + dg*dg + db*db;
 }
 
-// Seed each region with the page's lightest and darkest colors. Refine
-// these estimates using local RGB means. An empty class retains its seed
-// so a solid region can be entirely ink or entirely paper.
-static GP<GBitmap>
-separate_page(const GPixmap &image)
+// Seed each region with the page's lightest and darkest colors.
+static int
+page_contrast(const GPixmap &image, GPixel &paper, GPixel &ink)
 {
   const int width = image.columns(), height = image.rows();
-  GPixel paper = GPixel::BLACK, ink = GPixel::WHITE;
   int light = -1, dark = 256;
   for (int y=0; y<height; ++y)
     {
@@ -773,9 +802,21 @@ separate_page(const GPixmap &image)
           if (level < dark) { dark = level; ink = p; }
         }
     }
+  return light - dark;
+}
+
+
+// Refine the seeds using local RGB means. An empty class retains its seed
+// so a solid region can be entirely ink or entirely paper.
+static GP<GBitmap>
+separate_page(const GPixmap &image)
+{
+  const int width = image.columns(), height = image.rows();
+  GPixel paper = GPixel::BLACK, ink = GPixel::WHITE;
+  const int contrast = page_contrast(image, paper, ink);
   GP<GBitmap> mask = GBitmap::create(height, width);
   // Avoid promoting small variations on nearly uniform paper to ink.
-  if (light - dark < 12)
+  if (contrast < 12)
     return mask;
   const int side = 32;
   for (int y=0; y<height; y+=side)
@@ -1033,6 +1074,178 @@ parse_color_zones(const char *s)
 
 
 
+// -- Assemble the requested chunks in command line order.
+
+static void
+write_jb2(IFFByteStream &iff, const char *filename)
+{
+  if (flag_contains_stencil)
+    DjVuPrintErrorUTF8("%s","djvumake: duplicate stencil chunk\n");
+  create_jb2_chunk(iff, "Sjbz", GURL::Filename::UTF8(filename));
+  flag_contains_stencil = 1;
+  // Color zones specified before the stencil need the decoded blit count.
+  if (flag_fg_needs_palette && blit_count >= 0)
+    create_fgbz_chunk(iff);
+  flag_fg_needs_palette = 0;
+}
+
+
+static void
+write_foreground(IFFByteStream &iff, const GUTF8String &id, const char *value)
+{
+  if (flag_contains_fg)
+    DjVuPrintErrorUTF8("%s","djvumake: duplicate 'FGxx' chunk\n");
+  if (id == "FG44")
+    {
+      // The IW44 header determines the subsampling factor.
+      create_fg44_chunk(iff, "FG44", GURL::Filename::UTF8(value));
+      return;
+    }
+  if (id == "FGbz" && value[0] == '#')
+    {
+      parse_color_zones(value);
+      if (flag_contains_stencil && blit_count >= 0)
+        create_fgbz_chunk(iff);
+      else
+        flag_fg_needs_palette = 1;
+    }
+  else
+    create_raw_chunk(iff, id, GURL::Filename::UTF8(value));
+  flag_contains_fg = 1;
+}
+
+
+static void
+write_raw(IFFByteStream &iff, const GNativeString &id, const char *filename)
+{
+  if (id != "TXTz" && id != "TXTa" && id != "ANTz" && id != "ANTa" && id != "Djbz")
+    DjVuPrintErrorUTF8("djvumake: creating chunk of unknown type ``%s''.\n",
+                       (const char*)id);
+  create_raw_chunk(iff, id, GURL::Filename::UTF8(filename));
+}
+
+
+static void
+write_chunk(IFFByteStream &iff, const GUTF8String &id, const char *value)
+{
+  if (id == "Sjbz")
+    write_jb2(iff, value);
+  else if (id == "Smmr")
+    {
+      create_mmr_chunk(iff, "Smmr", GURL::Filename::UTF8(value));
+      if (flag_contains_stencil)
+        DjVuPrintErrorUTF8("%s","djvumake: duplicate stencil chunk\n");
+      flag_contains_stencil = 1;
+    }
+  else if (id == "FGbz" || id == "FG44" || id == "FGjp" || id == "FG2k")
+    write_foreground(iff, id, value);
+  else if (id == "BG44")
+    create_bg44_chunk(iff, "BG44", value);
+  else if (id == "BGjp" || id == "BG2k")
+    {
+      if (flag_contains_bg)
+        DjVuPrintErrorUTF8("%s","djvumake: Duplicate BGxx chunk\n");
+      create_raw_chunk(iff, id, GURL::Filename::UTF8(value));
+      flag_contains_bg = 1;
+    }
+  else if (id == "INCL")
+    {
+      create_incl_chunk(iff, "INCL", value);
+      flag_contains_incl = 1;
+    }
+  else
+    write_raw(iff, id, value);
+}
+
+
+static void
+write_arguments(IFFByteStream &iff, const GArray<GUTF8String> &argv, GP<GPixmap> &page)
+{
+  for (int i=2; i<=argv.hbound(); ++i)
+    {
+      const GUTF8String &arg = argv[i];
+      if (!arg.cmp("INFO=",5))
+        {
+          if (i>2)
+            DjVuPrintErrorUTF8("%s","djvumake: 'INFO' chunk should appear first (ignored)\n");
+        }
+      else if (!arg.cmp("PPM=",4))
+        {
+          if (flag_contains_bg || flag_contains_fg)
+            DjVuPrintErrorUTF8("%s","djvumake: Duplicate 'FGxx' or 'BGxx' chunk\n");
+          create_masksub_chunks(iff, GURL::Filename::UTF8(4+(const char *)arg), page);
+          page = 0;
+          flag_contains_bg = 1;
+          flag_contains_fg = 1;
+        }
+      else if (arg.length() > 4 && arg[4] == '=')
+        write_chunk(iff, arg.substr(0,4), 5+(const char *)arg);
+      else
+        DjVuPrintErrorUTF8("djvumake: illegal argument : ``%s'' (ignored)\n",
+                           (const char *)arg);
+    }
+}
+
+
+static void
+complete_layers(IFFByteStream &iff)
+{
+  // Common cases for missing chunks
+  if (flag_contains_stencil)
+    {
+      if (flag_contains_bg && ! flag_contains_fg)
+        {
+          DjVuPrintErrorUTF8("%s","djvumake: generating black FGbz chunk\n");
+          g().colorzones.empty();
+          g().colorpalette = ByteStream::create();
+          char rgb[3] = {0,0,0};
+          g().colorpalette->writall(rgb, 3);
+          create_fgbz_chunk(iff);
+          flag_contains_fg = 1;
+        }
+      if (flag_contains_fg && !flag_contains_bg)
+        {
+          DjVuPrintErrorUTF8("%s","djvumake: generating white BG44 chunk\n");
+          GPixel bgcolor = GPixel::WHITE;
+          GP<GPixmap> inputsub=GPixmap::create((h+11)/12, (w+11)/12, &bgcolor);
+          GP<IW44Image> iw = IW44Image::create_encode(*inputsub, 0, IW44Image::CRCBnone);
+          IWEncoderParms iwparms;
+          iff.put_chunk("BG44");
+          iwparms.slices = 97;
+          iw->encode_chunk(iff.get_bytestream(), iwparms);
+          iff.close_chunk();
+          flag_contains_bg = 1;
+        }
+    }
+}
+
+
+static void
+check_layers()
+{
+  if (flag_contains_stencil)
+    {
+      // Compound or Bilevel
+      if (flag_contains_bg && ! flag_contains_fg)
+        DjVuPrintErrorUTF8("%s","djvumake: djvu file contains a BGxx chunk but no FGxx chunk\n");
+      if (flag_contains_fg && ! flag_contains_bg)
+        DjVuPrintErrorUTF8("%s","djvumake: djvu file contains a FGxx chunk but no BGxx chunk\n");
+    }
+  else if (flag_contains_bg)
+    {
+      // Photo DjVu Image
+      if (flag_contains_bg!=1)
+        DjVuPrintErrorUTF8("%s","djvumake: photo djvu image has subsampled BGxx chunk\n");
+      if (flag_fg_needs_palette)
+        DjVuPrintErrorUTF8("%s","djvumake: could not generate FGbz chunk, as stencil is not available\n");
+      else if (flag_contains_fg)
+        DjVuPrintErrorUTF8("%s","djvumake: photo djvu file contains FGxx chunk\n");
+    }
+  else
+    DjVuPrintErrorUTF8("%s","djvumake: djvu file contains neither Sxxx nor BGxx chunks\n");
+}
+
+
 // -- Main
 
 int
@@ -1059,159 +1272,10 @@ main(int argc, char **argv)
       // Create information chunk
       GP<GPixmap> page = automatic_ppm(dargv);
       create_info_chunk(iff, dargv, page);
-      // Parse all arguments
-      for (int i=2; i<argc; i++)
-        {
-          if (!dargv[i].cmp("INFO=",5))
-            {
-              if (i>2)
-                DjVuPrintErrorUTF8("%s","djvumake: 'INFO' chunk should appear first (ignored)\n");
-            }
-          else if (!dargv[i].cmp("Sjbz=",5))
-            {
-              if (flag_contains_stencil)
-                DjVuPrintErrorUTF8("%s","djvumake: duplicate stencil chunk\n");
-              create_jb2_chunk(iff, "Sjbz", GURL::Filename::UTF8(5+(const char *)dargv[i]));
-              flag_contains_stencil = 1;
-              if (flag_fg_needs_palette && blit_count >= 0)
-                create_fgbz_chunk(iff);
-              flag_fg_needs_palette = 0;
-            }
-          else if (!dargv[i].cmp("Smmr=",5))
-            {
-              create_mmr_chunk(iff, "Smmr", 
-			       GURL::Filename::UTF8(5+(const char *)dargv[i]));
-              if (flag_contains_stencil)
-                DjVuPrintErrorUTF8("%s","djvumake: duplicate stencil chunk\n");
-              flag_contains_stencil = 1;
-            }
-          else if (!dargv[i].cmp("FGbz=",5))
-            {
-              const char *c = 5 + (const char*)dargv[i];
-              if (flag_contains_fg)
-                DjVuPrintErrorUTF8("%s","djvumake: duplicate 'FGxx' chunk\n");
-              if (c[0] != '#')
-                {
-                  create_raw_chunk(iff, "FGbz", GURL::Filename::UTF8(c));
-                }
-              else
-                {
-                  parse_color_zones(c);
-                  if (flag_contains_stencil && blit_count >= 0)
-                    create_fgbz_chunk(iff);
-                  else
-                    flag_fg_needs_palette = 1;
-                }
-              flag_contains_fg = 1;
-            }
-          else if (!dargv[i].cmp("FG44=",5))
-            {
-              if (flag_contains_fg)
-                DjVuPrintErrorUTF8("%s","djvumake: duplicate 'FGxx' chunk\n");
-              create_fg44_chunk(iff, "FG44", 
-				GURL::Filename::UTF8(5+(const char *)dargv[i]));
-            }
-          else if (!dargv[i].cmp("BG44=",5))
-            {
-              create_bg44_chunk(iff, "BG44", 5+(const char *)dargv[i]);
-            }
-          else if (!dargv[i].cmp("BGjp=",5) ||
-                   !dargv[i].cmp("BG2k=",5)  )
-            {
-              if (flag_contains_bg)
-                DjVuPrintErrorUTF8("%s","djvumake: Duplicate BGxx chunk\n");
-              GUTF8String chkid = dargv[i].substr(0,4);
-              create_raw_chunk(iff, chkid, GURL::Filename::UTF8(5+(const char *)dargv[i]));
-              flag_contains_bg = 1;
-            }
-          else if (!dargv[i].cmp("FGjp=",5) ||  !dargv[i].cmp("FG2k=",5))
-            {
-              if (flag_contains_fg)
-                DjVuPrintErrorUTF8("%s","djvumake: duplicate 'FGxx' chunk\n");
-              GUTF8String chkid = dargv[i].substr(0,4);
-              create_raw_chunk(iff, chkid, GURL::Filename::UTF8(5+(const char *)dargv[i]));
-              flag_contains_fg = 1;
-            }
-          else if (!dargv[i].cmp("INCL=",5))
-            {
-              create_incl_chunk(iff, "INCL", (const char *)GUTF8String(dargv[i].substr(5,-1)));
-              flag_contains_incl = 1;
-            }
-          else if (!dargv[i].cmp("PPM=",4))
-            {
-              if (flag_contains_bg || flag_contains_fg)
-                DjVuPrintErrorUTF8("%s","djvumake: Duplicate 'FGxx' or 'BGxx' chunk\n");
-              create_masksub_chunks(iff, GURL::Filename::UTF8(4+(const char *)dargv[i]), page);
-              page = 0;
-              flag_contains_bg = 1;
-              flag_contains_fg = 1;
-            }
-          else if (dargv[i].length() > 4 && dargv[i][4] == '=')
-            {
-              GNativeString chkid = dargv[i].substr(0,4);
-              if (chkid != "TXTz" && chkid != "TXTa" 
-                  && chkid != "ANTz" && chkid != "ANTa"
-                  && chkid != "Djbz" )
-                DjVuPrintErrorUTF8("djvumake: creating chunk of unknown type ``%s''.\n",
-                                   (const char*)chkid);
-              create_raw_chunk(iff, chkid, GURL::Filename::UTF8(5+(const char *)dargv[i]));
-            }
-          else 
-            {
-              DjVuPrintErrorUTF8("djvumake: illegal argument : ``%s'' (ignored)\n", 
-                                 (const char *)dargv[i]);
-            }
-        }
-      // Common cases for missing chunks
-      if (flag_contains_stencil)
-        {
-          if (flag_contains_bg && ! flag_contains_fg)
-            {  
-              DjVuPrintErrorUTF8("%s","djvumake: generating black FGbz chunk\n");
-              g().colorzones.empty();
-              g().colorpalette = ByteStream::create();
-              char rgb[3] = {0,0,0};
-              g().colorpalette->writall(rgb, 3);
-              create_fgbz_chunk(iff);
-              flag_contains_fg = 1;
-            }
-          if (flag_contains_fg && !flag_contains_bg)
-            {
-              DjVuPrintErrorUTF8("%s","djvumake: generating white BG44 chunk\n");
-              GPixel bgcolor = GPixel::WHITE;
-              GP<GPixmap> inputsub=GPixmap::create((h+11)/12, (w+11)/12, &bgcolor);
-              GP<IW44Image> iw = IW44Image::create_encode(*inputsub, 0, IW44Image::CRCBnone);
-              IWEncoderParms iwparms;
-              iff.put_chunk("BG44");
-              iwparms.slices = 97;
-              iw->encode_chunk(iff.get_bytestream(), iwparms);
-              iff.close_chunk();
-              flag_contains_bg = 1;
-            }
-        }
-      // Close
+      write_arguments(iff, dargv, page);
+      complete_layers(iff);
       iff.close_chunk();
-      // Sanity checks
-      if (flag_contains_stencil)
-        {
-          // Compound or Bilevel
-          if (flag_contains_bg && ! flag_contains_fg)
-            DjVuPrintErrorUTF8("%s","djvumake: djvu file contains a BGxx chunk but no FGxx chunk\n");
-          if (flag_contains_fg && ! flag_contains_bg)
-            DjVuPrintErrorUTF8("%s","djvumake: djvu file contains a FGxx chunk but no BGxx chunk\n");
-        }
-      else if (flag_contains_bg)
-        {
-          // Photo DjVu Image
-          if (flag_contains_bg!=1)
-            DjVuPrintErrorUTF8("%s","djvumake: photo djvu image has subsampled BGxx chunk\n"); 
-          if (flag_fg_needs_palette)
-            DjVuPrintErrorUTF8("%s","djvumake: could not generate FGbz chunk, as stencil is not available\n");
-          else if (flag_contains_fg)
-            DjVuPrintErrorUTF8("%s","djvumake: photo djvu file contains FGxx chunk\n");            
-        }
-      else
-        DjVuPrintErrorUTF8("%s","djvumake: djvu file contains neither Sxxx nor BGxx chunks\n");
+      check_layers();
     }
   G_CATCH(ex)
     {

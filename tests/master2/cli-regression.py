@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise cjb2 and djvm on temporary local files. Usage: PREFIX [full|small]."""
+"""Exercise c44, cjb2, djvumake and djvm on temporary local files. Usage: PREFIX [full|small]."""
 import io
 import os
 from pathlib import Path
@@ -44,6 +44,74 @@ class CliTests(unittest.TestCase):
             with Image.open(io.BytesIO(data)) as decoded:
                 self.assertEqual(decoded.size, self.pages[expected].size)
                 self.assertEqual(decoded.tobytes(), self.pages[expected].tobytes())
+
+    def test_c44_options(self):
+        image = self.pages[0].convert("RGB")
+        ImageDraw.Draw(image).ellipse((20, 50, 180, 120), fill=(191, 68, 23))
+        image.save(self.work / "color.ppm")
+        image.convert("L").save(self.work / "gray.pgm")
+        self.tool("c44", "-crcbhalf", "-crcbdelay", "2", "-slice", "50+20",
+                  "-dpi", "240", "-gamma", "1.9", "color.ppm")
+        self.tool("c44", "color.ppm", "-crcbdelay", "2", "-crcbhalf",
+                  "-slice", "50,70", "-gamma", "1.9", "-dpi", "240", "explicit.djvu")
+        self.assertEqual((self.work / "color.djvu").read_bytes(),
+                         (self.work / "explicit.djvu").read_bytes())
+        dump = self.tool("djvudump", "color.djvu")
+        self.assertIn(b"240 dpi", dump)
+        self.assertEqual(dump.count(b"BG44"), 2)
+        for option, value, size in (("-bpp", "0.5", round(image.width * image.height / 16)),
+                                    ("-percent", "1", (self.work / "gray.pgm").stat().st_size // 100)):
+            with self.subTest(option=option):
+                for flag, target, dest in ((option, value, "target.djvu"),
+                                           ("-size", str(size), "size.djvu")):
+                    self.tool("c44", flag, target, "-mask", "p0.pbm", "gray.pgm", dest)
+                self.assertEqual((self.work / "target.djvu").read_bytes(),
+                                 (self.work / "size.djvu").read_bytes())
+
+    def test_c44_bad_options(self):
+        self.pages[0].convert("RGB").save(self.work / "color.ppm")
+        output = self.work / "existing.djvu"
+        output.write_bytes(b"untouched")
+        for options in ("-percent", "-bpp 1 -size 40", "-size 40 -percent 1",
+                        "-slice 50 -slice 60", "-decibel 18 -decibel 20", "-dbfrac 0",
+                        "-mask p0.pbm -mask p0.pbm", "-dpi 24", "-gamma 5",
+                        "-crcbdelay 100", "-crcbhalf -crcbnormal",
+                        "-crcbfull -crcbdelay 1", "-crcbdelay 1 -crcbnone"):
+            with self.subTest(options=options):
+                result = subprocess.run([prefix / "bin" / "c44", "color.ppm", output,
+                                         *options.split()], cwd=self.work, env=self.env,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 1)
+                self.assertTrue(result.stderr)
+                self.assertEqual(output.read_bytes(), b"untouched")
+
+    def test_djvumake_palette(self):
+        self.tool("cjb2", "p0.pbm", "mask.djvu")
+        mask, zones = "Sjbz=mask.djvu", "FGbz=#ff0000:0,0,100,180"
+        self.tool("djvumake", "early.djvu", "INFO=,,240", zones, mask)
+        self.tool("djvumake", "late.djvu", "INFO=251,181,240", mask, zones)
+        self.assertEqual((self.work / "early.djvu").read_bytes(),
+                         (self.work / "late.djvu").read_bytes())
+        dump = self.tool("djvudump", "early.djvu")
+        for marker in (b"251x181", b"240 dpi", b"Sjbz", b"FGbz", b"BG44"):
+            self.assertIn(marker, dump)
+
+    def test_djvumake_background(self):
+        self.pages[0].convert("RGB").save(self.work / "color.ppm")
+        self.tool("c44", "-slice", "43,65,88", "color.ppm", "photo.djvu")
+        self.tool("djvuextract", "photo.djvu", "BG44=bg.iw44")
+        info = "INFO=251,181,300"
+        self.tool("djvumake", "whole.djvu", info, "BG44=bg.iw44")
+        self.tool("djvumake", "split.djvu", info, "BG44=bg.iw44:1", "BG44=:2")
+        self.assertEqual((self.work / "whole.djvu").read_bytes(),
+                         (self.work / "split.djvu").read_bytes())
+        self.assertEqual(self.tool("djvudump", "split.djvu").count(b"BG44"), 3)
+        for args in (("INFO=251,181,24",), ("INFO=251x181",), ("INFO=1,2,300,4",),
+                     (info, "BG44=:1"), (info, "BG44=bg.iw44:0"),
+                     (info, "BG44=bg.iw44:1", "BG44=bg.iw44:2")):
+            with self.subTest(args=args):
+                self.tool("djvumake", "bad.djvu", *args, success=False)
+                self.assertFalse((self.work / "bad.djvu").exists())
 
     def test_pbm(self):
         self.tool("cjb2", "p0.pbm", "single.djvu")
