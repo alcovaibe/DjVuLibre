@@ -175,55 +175,36 @@ DjVuImage::get_info() const
    }
 }
 
+// These readers all append to a stream. The image API returns a rewound
+// stream, or a null pointer when the requested layer is absent.
+static GP<ByteStream>
+read_page_layer(const GP<DjVuFile> &file, void (DjVuFile::*read)(ByteStream &))
+{
+  GP<ByteStream> out = ByteStream::create();
+  if (file)
+    ((*file).*read)(*out);
+  out->seek(0);
+  if (!out->size())
+    return 0;
+  return out;
+}
+
 GP<ByteStream>
 DjVuImage::get_anno() const
 {
-   GP<ByteStream> out = ByteStream::create();
-   ByteStream &mbs = *out;
-   if (file) 
-   {
-     file->merge_anno(mbs);
-   }
-   mbs.seek(0);
-   if(!mbs.size())
-   {
-     out=0;
-   }
-   return out;
+  return read_page_layer(file, &DjVuFile::merge_anno);
 }
 
 GP<ByteStream>
 DjVuImage::get_text() const
 {
-   GP<ByteStream> out = ByteStream::create();
-   ByteStream &mbs = *out;
-   if (file) 
-   {
-     file->get_text(mbs);
-   }
-   mbs.seek(0);
-   if(!mbs.size())
-   {
-     out=0;
-   }
-   return out;
+  return read_page_layer(file, &DjVuFile::get_text);
 }
 
 GP<ByteStream>
 DjVuImage::get_meta() const
 {
-   GP<ByteStream> out = ByteStream::create();
-   ByteStream &mbs = *out;
-   if (file) 
-   {
-     file->get_meta(mbs);
-   }
-   mbs.seek(0);
-   if(!mbs.size())
-   {
-     out=0;
-   }
-   return out;
+  return read_page_layer(file, &DjVuFile::get_meta);
 }
 
 GP<IW44Image>   
@@ -379,34 +360,67 @@ DjVuImage::get_long_description() const
 }
 
 
-void
-DjVuImage::notify_chunk_done(const DjVuPort *, const GUTF8String & name)
-{
-   if (!relayout_sent &&
-     ( !name.cmp("INFO", 4) ||
-       !name.cmp("PMxx", 2) ||
-       !name.cmp("BMxx", 2)  ) )
-   {
-      DjVuPort::get_portcaster()->notify_relayout(this);
-      relayout_sent=true;
-   } 
-   else if (!name.cmp("Sxxx", 1) ||
-            !name.cmp("BGxx", 2) ||
-            !name.cmp("FGxx", 2) ||
-            !name.cmp("BMxx", 2) ||
-            !name.cmp("PMxx", 2)  )
-     DjVuPort::get_portcaster()->notify_redisplay(this);
+// PM and BM chunks carry both geometry and pixels. Give the first
+// layout notification priority over a redisplay for the same chunk.
+namespace {
+enum ImageUpdate { NoUpdate, Relayout, Redisplay };
 }
 
+static ImageUpdate
+chunk_update(const GUTF8String &name, bool layout_sent)
+{
+  const bool bitmap = !name.cmp("PM", 2) || !name.cmp("BM", 2);
+  if (!layout_sent && (bitmap || !name.cmp("INFO", 4)))
+    return Relayout;
+  if (bitmap || !name.cmp("S", 1) || !name.cmp("BG", 2) || !name.cmp("FG", 2))
+    return Redisplay;
+  return NoUpdate;
+}
 
-
-
+void
+DjVuImage::notify_chunk_done(const DjVuPort *, const GUTF8String &name)
+{
+  const ImageUpdate update = chunk_update(name, relayout_sent);
+  if (update == Relayout)
+    {
+      DjVuPort::get_portcaster()->notify_relayout(this);
+      relayout_sent = true;
+    }
+  else if (update == Redisplay)
+    DjVuPort::get_portcaster()->notify_redisplay(this);
+}
 
 
 //// DJVUIMAGE: OLD-STYLE DECODING
 
 DjVuInterface::~DjVuInterface() 
 {
+}
+
+// A sequential decode has one source. Unlike a document port this
+// must reject requests for other URLs, including external INCL files.
+namespace SinglePage {
+// The legacy API accepts a sequential stream. Complete the pool before
+// publishing it to the port so the decoder can seek through the page.
+static GP<DataPool>
+read(ByteStream &str)
+{
+  GP<DataPool> pool = DataPool::create();
+  int length;
+  char buffer[1024];
+  while ((length = str.read(buffer, sizeof(buffer))))
+    pool->add_data(buffer, length);
+  pool->set_eof();
+  return pool;
+}
+
+static GP<DataPool>
+lookup(const GURL &requested, const GURL &source, const GP<DataPool> &pool)
+{
+  if (requested != source)
+    G_THROW( ERR_MSG("DjVuImage.not_decode") );
+  return pool;
+}
 }
 
 class DjVuImageNotifier : public DjVuPort
@@ -435,9 +449,7 @@ DjVuImageNotifier::DjVuImageNotifier(DjVuInterface *notifier)
 GP<DataPool> 
 DjVuImageNotifier::request_data(const DjVuPort *src, const GURL & url)
 {
-  if (url!=stream_url)
-    G_THROW( ERR_MSG("DjVuImage.not_decode") );
-  return stream_pool;
+  return SinglePage::lookup(url, stream_url, stream_pool);
 }
 
 void 
@@ -461,20 +473,6 @@ DjVuImageNotifier::notify_chunk_done(const DjVuPort *, const GUTF8String &name)
     notifier->notify_chunk(name, "" );
 }
 
-// The legacy API accepts a sequential stream. Complete the pool before
-// publishing it to the port so the decoder can seek through the page.
-static GP<DataPool>
-read_single_page(ByteStream &str)
-{
-  GP<DataPool> pool = DataPool::create();
-  int length;
-  char buffer[1024];
-  while ((length = str.read(buffer, sizeof(buffer))))
-    pool->add_data(buffer, length);
-  pool->set_eof();
-  return pool;
-}
-
 static void
 decode_single_page(ByteStream &str, DjVuInterface *notifier, GP<DjVuFile> &file)
 {
@@ -482,7 +480,7 @@ decode_single_page(ByteStream &str, DjVuInterface *notifier, GP<DjVuFile> &file)
     G_THROW( ERR_MSG("DjVuImage.bad_call") );
   GP<DjVuImageNotifier> pport = new DjVuImageNotifier(notifier);
   const GURL url = GURL::UTF8("internal://fake/fake.djvu");
-  pport->set_source(url, read_single_page(str));
+  pport->set_source(url, SinglePage::read(str));
   GP<DjVuDocument> doc = DjVuDocument::create_wait(url, (DjVuImageNotifier*)pport);
   GP<DjVuImage> dimg=doc->get_page(-1, true, (DjVuImageNotifier*)pport);
   file=dimg->get_djvu_file();
@@ -915,31 +913,13 @@ warp_foreground(const GPixmap &source, int desw, int desh, int red, int wantedre
 }
 #endif
 
-int  
-DjVuImage::stencil(GPixmap *pm, const GRect &rect,
-		   int subsample, double gamma, GPixel white) const
+static int
+stencil_foreground(const DjVuImage &page, GPixmap *pm, const GRect &rect,
+                   int subsample, double gamma_correction, GPixel white,
+                   JB2Image *fgjb, const GP<GPixmap> &fgpm)
 {
-  // Warping and blending. 
-  if (!pm)
-    return 0;
-  // Access components
-  
-  GP<DjVuInfo> info = get_info();
-  int width = get_real_width();
-  int height = get_real_height();
-
-
-  if (width<=0 || height<=0 || !info) return 0;
-  GP<JB2Image> fgjb = get_fgjb();
-  GP<GPixmap> fgpm = get_fgpm();
-  GP<DjVuPalette> fgbc = get_fgbc();
-  
-  const double gamma_correction = image_gamma(gamma, *info);
-
-  if (!fgjb || fgjb->get_width()!=width || fgjb->get_height()!=height)
-    return 0;
-  if (fgbc)
-    return stencil_palette(pm, rect, subsample, gamma_correction, white, fgjb, fgbc);
+  const int width = fgjb->get_width();
+  const int height = fgjb->get_height();
   GP<GBitmap> bm = render_mask(fgjb, rect, subsample, 0);
 
   // THREE LAYER MODEL
@@ -1000,7 +980,7 @@ DjVuImage::stencil(GPixmap *pm, const GRect &rect,
           static const GPixmap *tagfgpm   = 0;
           static GP<GPixmap> cachednfg = 0;
           // Check whether cached fgpm applies.
-          if ( cachednfg && this==tagimage && fgpm==tagfgpm
+          if ( cachednfg && &page==tagimage && fgpm==tagfgpm
                && desw==(int)cachednfg->columns()
                && desh==(int)cachednfg->rows() )
             {
@@ -1013,7 +993,7 @@ DjVuImage::stencil(GPixmap *pm, const GRect &rect,
           // Use combined warp+blend function
           pm->stencil(bm, nfg, supersample, &rect, gamma_correction, white);
           // Cache
-          tagimage = this;
+          tagimage = &page;
           tagfgpm = fgpm;
           cachednfg = nfg;
           return 1;
@@ -1021,8 +1001,30 @@ DjVuImage::stencil(GPixmap *pm, const GRect &rect,
 #endif
     }
   
-  // FAILURE
   return 0;
+}
+
+
+int
+DjVuImage::stencil(GPixmap *pm, const GRect &rect,
+                   int subsample, double gamma, GPixel white) const
+{
+  if (!pm)
+    return 0;
+  GP<DjVuInfo> info = get_info();
+  if (!info || info->width <= 0 || info->height <= 0)
+    return 0;
+  GP<JB2Image> fgjb = get_fgjb();
+  GP<GPixmap> fgpm = get_fgpm();
+  GP<DjVuPalette> fgbc = get_fgbc();
+  const double gamma_correction = image_gamma(gamma, *info);
+
+  if (!fgjb || fgjb->get_width() != info->width || fgjb->get_height() != info->height)
+    return 0;
+  if (fgbc)
+    return stencil_palette(pm, rect, subsample, gamma_correction, white, fgjb, fgbc);
+  return stencil_foreground(*this, pm, rect, subsample, gamma_correction, white,
+                            fgjb, fgpm);
 }
 
 
@@ -1470,36 +1472,54 @@ page_mapper(const DjVuImage &page, int rotation)
   return mapper;
 }
 
+// Keep the identity case independent of page dimensions. In particular,
+// a page can receive a coordinate query before INFO has been decoded.
+static void
+transform_page(const DjVuImage &page, GRect &rect, bool inverse)
+{
+  const int rotation = page.get_rotate();
+  if (rotation > 0)
+    {
+      GRectMapper mapper = page_mapper(page, rotation);
+      if (inverse) mapper.unmap(rect);
+      else mapper.map(rect);
+    }
+}
+
+static void
+transform_page(const DjVuImage &page, int &x, int &y, bool inverse)
+{
+  const int rotation = page.get_rotate();
+  if (rotation > 0)
+    {
+      GRectMapper mapper = page_mapper(page, rotation);
+      if (inverse) mapper.unmap(x, y);
+      else mapper.map(x, y);
+    }
+}
+
 void
 DjVuImage::map(GRect &rect) const
 {
-  const int rotation = get_rotate();
-  if (rotation>0)
-    page_mapper(*this, rotation).map(rect);
+  transform_page(*this, rect, false);
 }
 
 void
 DjVuImage::unmap(GRect &rect) const
 {
-  const int rotation = get_rotate();
-  if (rotation>0)
-    page_mapper(*this, rotation).unmap(rect);
+  transform_page(*this, rect, true);
 }
 
 void
 DjVuImage::map(int &x, int &y) const
 {
-  const int rotation = get_rotate();
-  if (rotation>0)
-    page_mapper(*this, rotation).map(x, y);
+  transform_page(*this, x, y, false);
 }
 
 void
 DjVuImage::unmap(int &x, int &y) const
 {
-  const int rotation = get_rotate();
-  if (rotation>0)
-    page_mapper(*this, rotation).unmap(x, y);
+  transform_page(*this, x, y, true);
 }
 
 bool
