@@ -116,6 +116,7 @@
 #include "DjVuMessage.h"
 #include "jb2tune.h"
 #include "reading-order.h"
+#include "jb2-components.h"
 #include "common.h"
 
 #ifdef MIN
@@ -165,8 +166,6 @@ public:
   int nregularccs;       // Number of regular ccs (set by merge_and_split_ccs)
   CCImage(int width, int height);
   void add_single_run(int y, int x1, int x2, int color, int ccid=0);
-  GP<GBitmap> get_bitmap_for_cc(int ccid) const;
-  void make_ccids_by_analysis();
   void make_ccs_from_ccids();
   void merge_and_split_ccs(int smallsize, int largesize);
   void sort_in_reading_order(); 
@@ -205,9 +204,9 @@ CCImage::add_single_run(int y, int x1, int x2, int color, int ccid)
 }
 
 
-// -- Performs color connected component analysis
-void
-CCImage::make_ccids_by_analysis()
+// Label eight-connected runs of the same color before building descriptors.
+static void
+label_color_runs(GTArray<Run> &runs)
 {
   // Sort runs
   runs.sort();
@@ -272,205 +271,26 @@ CCImage::make_ccids_by_analysis()
 }
 
 
-// -- Constructs the ``ccs'' array from run's ccids.
+// Rebuild descriptors after initial labeling or a change to the grid.
 void
 CCImage::make_ccs_from_ccids()
 {
-  int n;
-  Run *pruns = runs;
-  // Find maximal ccid
-  int maxccid = -1;
-  for (n=0; n<=runs.hbound(); n++)
-    if (pruns[n].ccid > maxccid)
-      maxccid = runs[n].ccid;
-  GTArray<int> armap(0,maxccid);
-  int *rmap = armap;
-  // Renumber ccs 
-  for (n=0; n<=maxccid; n++)
-    armap[n] = -1;
-  for (n=0; n<=runs.hbound(); n++)
-    if (pruns[n].ccid >= 0)
-      rmap[ pruns[n].ccid ] = 1;
-  int nid = 0;
-  for (n=0; n<=maxccid; n++)
-    if (rmap[n] > 0)
-      rmap[n] = nid++;
-  // Adjust nregularccs (since ccs are renumbered)
-  while (nregularccs>0 && rmap[nregularccs-1]<0)
-    nregularccs -= 1;
-  if (nregularccs>0)
-    nregularccs = 1 + rmap[nregularccs-1];
-  // Prepare cc descriptors
-  ccs.resize(0,nid-1);
-  for (n=0; n<nid; n++)
-    ccs[n].nrun = 0;
-  // Relabel runs
-  for (n=0; n<=runs.hbound(); n++)
-    {
-      Run &run = pruns[n];
-      if (run.ccid < 0) continue;  // runs with negative ccids are destroyed
-      int oldccid = run.ccid;
-      int newccid = rmap[oldccid];
-      CC &cc = ccs[newccid];
-      run.ccid = newccid;
-      cc.nrun += 1;
-    }
-  // Compute positions for runs of cc
-  int frun = 0;
-  for (n=0; n<nid; n++) 
-    {
-      ccs[n].frun = rmap[n] = frun;
-      frun += ccs[n].nrun;
-    }
-  // Copy runs
-  GTArray<Run> rtmp;
-  rtmp.steal(runs);
-  Run *ptmp = rtmp;
-  runs.resize(0,frun-1);
-  pruns = runs;
-  for (n=0; n<=rtmp.hbound(); n++)
-    {
-      int id = ptmp[n].ccid;
-      if (id < 0) continue;
-      int pos = rmap[id]++;
-      pruns[pos] = ptmp[n];
-    }
-  // Finalize ccs
-  for (n=0; n<nid; n++)
+  jb2::group_runs_by_ccid(runs, ccs, nregularccs);
+  for (int n=0; n<ccs.size(); ++n)
     {
       CC &cc = ccs[n];
-      int npix = 0;
-      runs.sort(cc.frun, cc.frun+cc.nrun-1);
-      Run *run = &runs[cc.frun];
-      int xmin = run->x1;
-      int xmax = run->x2;
-      int ymin = run->y;
-      int ymax = run->y;
-      cc.color = run->color;
-      for (int i=0; i<cc.nrun; i++, run++)
-        {
-          if (run->x1 < xmin)  xmin = run->x1;
-          if (run->x2 > xmax)  xmax = run->x2;
-          if (run->y  < ymin)  ymin = run->y;
-          if (run->y  > ymax)  ymax = run->y;
-          npix += run->x2 - run->x1 + 1;
-        }
-      cc.npix = npix;
-      cc.bb.xmin = xmin;
-      cc.bb.ymin = ymin;
-      cc.bb.xmax = xmax + 1;
-      cc.bb.ymax = ymax + 1;
+      jb2::measure_component(cc, runs);
+      cc.color = runs[cc.frun].color;
     }
 }
 
-
-// -- Helper for merge_and_split_ccs
-struct Grid_x_Color 
-{
-  short gridi;
-  short gridj;
-  int color;
-};
-
-
-// -- Helper for merge_and_split_ccs
-static inline unsigned int
-hash(const Grid_x_Color &x) 
-{
-  return (x.gridi<<16) ^ (x.gridj<<8) ^ x.color;
-}
-
-
-// -- Helper for merge_and_split_ccs
-static inline bool
-operator==(const Grid_x_Color &x, const Grid_x_Color &y)
-{
-  return (x.gridi==y.gridi) && (x.gridj==y.gridj) && (x.color==y.color);
-}
-
-
-// -- Helper for merge_and_split_ccs
-static int
-makeccid(const Grid_x_Color &x, GMap<Grid_x_Color,int> &map, int &ncc)
-{
-  GPosition p = map.contains(x);
-  if (p) return map[p];
-  return map[x] = ncc++;
-}
-
-
-// -- Merges small ccs of similar color and splits large ccs
 void
 CCImage::merge_and_split_ccs(int smallsize, int largesize)
 {
-  int ncc = ccs.size();
-  int nruns = runs.size();
-  int splitsize = largesize;
-  if (ncc <= 0) return;
-  // Associative map for storing merged ccids
-  GMap<Grid_x_Color,int> map;
-  nregularccs = ncc;
-  // Set the correct ccids for the runs
-  for (int ccid=0; ccid<ccs.size(); ccid++)
-    {
-      CC* cc = &ccs[ccid];
-      if (cc->nrun <= 0) continue;
-      Grid_x_Color key;
-      int ccheight = cc->bb.height();
-      int ccwidth = cc->bb.width();
-      if (ccheight<=smallsize && ccwidth<=smallsize)
-        {
-          key.color = cc->color;
-          key.gridi = (cc->bb.ymin+cc->bb.ymax)/splitsize/2;
-          key.gridj = (cc->bb.xmin+cc->bb.xmax)/splitsize/2;
-          int newccid = makeccid(key, map, ncc);
-          for(int runid=cc->frun; runid<cc->frun+cc->nrun; runid++)
-            runs[runid].ccid = newccid;
-        }
-      else if (ccheight>=largesize || ccwidth>=largesize)
-        {
-          // Use a distinct negative key even for component zero. This key
-          // groups fragments of one component, while runs retain their color.
-          key.color = -1 - ccid;
-          for(int runid=cc->frun; runid<cc->frun+cc->nrun; runid++)
-            {
-              Run *r = & runs[runid];
-              key.gridi = r->y/splitsize;
-              key.gridj = r->x1/splitsize;
-              int gridj_end = r->x2/splitsize;
-              int gridj_span = gridj_end - key.gridj;
-              r->ccid = makeccid(key, map, ncc);
-              if (gridj_span>0)
-                {
-                  // truncate current run 
-                  runs.touch(nruns+gridj_span-1);
-                  r = &runs[runid];
-                  int x = key.gridj*splitsize + splitsize;
-                  int x_end = r->x2;
-                  r->x2 = x-1;
-                  // append additional runs to the runs array
-                  while (++key.gridj < gridj_end)
-                    {
-                      Run& newrun = runs[nruns++];
-                      newrun.y = r->y;
-                      newrun.x1 = x;
-                      x += splitsize;
-                      newrun.x2 = x-1;
-                      newrun.color = r->color;
-                      newrun.ccid = makeccid(key, map, ncc);
-                    }
-                  // append last run to the run array
-                  Run& newrun = runs[nruns++];
-                  newrun.y = r->y;
-                  newrun.x1 = x;
-                  newrun.x2 = x_end;
-                  newrun.color = r->color;
-                  newrun.ccid = makeccid(key, map, ncc);
-                }
-            }
-        }
-    }
-  // Recompute cc descriptors
+  if (ccs.size() <= 0)
+    return;
+  nregularccs = ccs.size();
+  jb2::assign_grid_ids(runs, ccs, smallsize, largesize, &CC::color);
   make_ccs_from_ccids();
 }
 
@@ -480,28 +300,6 @@ void
 CCImage::sort_in_reading_order()
 {
   jb2::sort_reading_order(ccs, runs, nregularccs, width);
-}
-
-
-// -- Creates a bitmap for a particular component
-GP<GBitmap>   
-CCImage::get_bitmap_for_cc(const int ccid) const
-{
-  const CC &cc = ccs[ccid];
-  const GRect &bb = cc.bb;
-  GP<GBitmap> bits = GBitmap::create(bb.height(), bb.width());
-  const Run *prun = & runs[(int)cc.frun];
-  for (int i=0; i<cc.nrun; i++,prun++)
-    {
-      if (prun->y<bb.ymin || prun->y>=bb.ymax)
-        G_THROW("Internal error (y bounds)");
-      if (prun->x1<bb.xmin || prun->x2>=bb.xmax)
-        G_THROW("Internal error (x bounds)");
-      unsigned char *row = (*bits)[prun->y - bb.ymin];
-      for (int x=prun->x1; x<=prun->x2; x++)
-        row[x - bb.xmin] = 1;
-    }
-  return bits;
 }
 
 
@@ -636,7 +434,7 @@ cpaldjvu(ByteStream *ibs, GURL &urlout, const cpaldjvuopts &opts)
                          rimg.runs.size());
 
   // Perform Color Connected Component Analysis
-  rimg.make_ccids_by_analysis();                  // Obtain ccids
+  label_color_runs(rimg.runs);                    // Obtain ccids
   rimg.make_ccs_from_ccids();                     // Compute cc descriptors
   if (opts.verbose)
     DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("cpaldjvu.ccs_before"), 
@@ -660,9 +458,9 @@ cpaldjvu(ByteStream *ibs, GURL &urlout, const cpaldjvuopts &opts)
       shape.userdata = 0;
       if (ccid >= rimg.nregularccs)
         shape.userdata |= JB2SHAPE_SPECIAL;
-      shape.bits = rimg.get_bitmap_for_cc(ccid);
+      const CC &cc = rimg.ccs[ccid];
+      shape.bits = jb2::component_bitmap(cc, rimg.runs);
       shape.bits->compress();
-      CC& cc = rimg.ccs[ccid];
       blit.shapeno = jimg.add_shape(shape);
       blit.left = cc.bb.xmin;
       blit.bottom = cc.bb.ymin;

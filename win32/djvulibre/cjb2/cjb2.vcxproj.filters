@@ -41,6 +41,9 @@
     <ClInclude Include="..\..\..\tools\jb2tune.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\tools\jb2-components.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\tools\reading-order.h">
       <Filter>Header Files</Filter>
     </ClInclude>
