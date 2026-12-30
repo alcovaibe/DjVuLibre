@@ -59,6 +59,53 @@ static int check_page(FILE *output)
            strstr(pdf, "/FitWindow true") && strstr(pdf, "/Interpolate true");
 }
 
+#ifdef JPEG_SUPPORT
+/* Two strips, each containing two 8x8 blocks. A single PDF JPEG stream
+ * needs one full-height frame, a restart interval and a restart marker. */
+static int check_jpeg_strips(const char *path)
+{
+    static const unsigned char frame[] = {0xff, 0xc0, 0, 11, 8, 0, 16, 0, 16};
+    static const unsigned char interval[] = {0xff, 0xdd, 0, 4, 0, 2};
+    unsigned char strip[128], pdf[8192];
+    TIFF *image = TIFFOpen(path, "w");
+    FILE *output;
+    int ok, frames = 0, intervals = 0, restarts = 0;
+    size_t i, n;
+    if (!image)
+        return 0;
+    TIFFSetField(image, TIFFTAG_IMAGEWIDTH, 16);
+    TIFFSetField(image, TIFFTAG_IMAGELENGTH, 16);
+    TIFFSetField(image, TIFFTAG_ROWSPERSTRIP, 8);
+    TIFFSetField(image, TIFFTAG_BITSPERSAMPLE, 8);
+    TIFFSetField(image, TIFFTAG_SAMPLESPERPIXEL, 1);
+    TIFFSetField(image, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+    TIFFSetField(image, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(image, TIFFTAG_COMPRESSION, COMPRESSION_JPEG);
+    TIFFSetField(image, TIFFTAG_JPEGTABLESMODE, JPEGTABLESMODE_QUANT | JPEGTABLESMODE_HUFF);
+    memset(strip, 32, sizeof(strip));
+    ok = TIFFWriteEncodedStrip(image, 0, strip, sizeof(strip)) == sizeof(strip);
+    memset(strip, 190, sizeof(strip));
+    ok = ok && TIFFWriteEncodedStrip(image, 1, strip, sizeof(strip)) == sizeof(strip);
+    TIFFClose(image);
+    image = TIFFOpen(path, "r");
+    output = tmpfile();
+    ok = ok && image && output && !tiff2pdf(image, output, 0, NULL, NULL);
+    if (image)
+        TIFFClose(image);
+    if (!output)
+        return 0;
+    rewind(output);
+    n = fread(pdf, 1, sizeof(pdf), output);
+    fclose(output);
+    for (i = 0; i + sizeof(frame) <= n; ++i) {
+        frames += !memcmp(pdf + i, frame, sizeof(frame));
+        intervals += !memcmp(pdf + i, interval, sizeof(interval));
+        restarts += pdf[i] == 0xff && pdf[i+1] == 0xd0;
+    }
+    return ok && frames == 1 && intervals == 1 && restarts == 1;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     char paper[] = "unknown";
@@ -82,6 +129,13 @@ int main(int argc, char **argv)
         fclose(output);
     remove(argv[1]);
     puts(ok ? "PASS TIFF tile, page options and PDF xref" : "FAIL TIFF page conversion");
+#ifdef JPEG_SUPPORT
+    if (ok && TIFFIsCODECConfigured(COMPRESSION_JPEG)) {
+        ok = check_jpeg_strips(argv[1]);
+        remove(argv[1]);
+        puts(ok ? "PASS JPEG strip frame and restart markers" : "FAIL JPEG strips");
+    }
+#endif
     return !ok;
 }
 #else

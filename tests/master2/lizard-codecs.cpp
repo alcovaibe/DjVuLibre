@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Exercise both bitmap representations and the encoder paths that depend on them.
+#include "config.h"
+#include "BSByteStream.h"
+#include "DjVuPalette.h"
+#include "GBitmap.h"
+#include "GPixmap.h"
+#include "GRect.h"
+#include "IW44Image.h"
+#include "JB2Image.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+void require(bool ok, const char *why)
+{
+  if (!ok)
+    G_THROW(why);
+}
+
+void blits()
+{
+  GP<GBitmap> bits = GBitmap::create(13, 23, 3);
+  for (int y = 0; y < 13; ++y)
+    for (int x = 0; x < 23; ++x)
+      (*bits)[y][x] = (x + 3 * y) % 8 < 4;
+  GP<GBitmap> packed = GBitmap::create(*bits);
+  packed->compress();
+  const int offsets[][2] = {{0, 0}, {-7, -3}, {6, 3}, {-23, 1}, {40, 0}};
+  for (int factor = 1; factor <= 4; ++factor)
+    for (const auto &offset : offsets)
+      {
+        GP<GBitmap> raw = GBitmap::create(8, 10, 2);
+        GP<GBitmap> rle = GBitmap::create(8, 10, 2);
+        raw->blit(bits, offset[0], offset[1], factor);
+        rle->blit(packed, offset[0], offset[1], factor);
+        int expected[8][10] = {};
+        for (int y = 0; y < 13; ++y)
+          for (int x = 0; x < 23; ++x)
+            {
+              int u = x + offset[0], v = y + offset[1];
+              if (u >= 0 && v >= 0 && u < 10 * factor && v < 8 * factor)
+                expected[v / factor][u / factor] += (*bits)[y][x];
+            }
+        for (int y = 0; y < 8; ++y)
+          for (int x = 0; x < 10; ++x)
+            require((*raw)[y][x] == expected[y][x] && (*rle)[y][x] == expected[y][x],
+                    "clipped bitmap and RLE accumulation");
+      }
+}
+
+void resize_array()
+{
+  GArray<GUTF8String> a(-2, 2);
+  a[-1] = "negative";
+  a[1] = "positive";
+  a.resize(-17, 200);
+  a.resize(-1, 1);
+  a.resize(-4, 8);
+  require(a.size() == 13 && a[-1] == "negative" && a[1] == "positive" &&
+          !a[-2].length() && !a[8].length(), "array overlap and initialization");
+  a.empty();
+  require(a.size() == 0, "array destruction");
+}
+
+void palette()
+{
+  GP<DjVuPalette> pal = DjVuPalette::create();
+  pal->histogram_clear();
+  pal->histogram_add(GPixel::RED, 3);
+  pal->histogram_add(GPixel::BLUE, 1);
+  int dominant = pal->compute_palette(4, 255);
+  GPixel color;
+  pal->index_to_color(dominant, color);
+  require(pal->size() == 1 && color.r == 191 && color.b == 63 && !color.g,
+          "weighted representative when splitting stops");
+  dominant = pal->compute_palette(2);
+  pal->index_to_color(dominant, color);
+  require(pal->size() == 2 && color == GPixel::RED, "dominant color after splitting");
+}
+
+void dictionary()
+{
+  GP<JB2Dict> dict = JB2Dict::create();
+  dict->comment = "direct and refined";
+  JB2Shape shape = {};
+  shape.bits = GBitmap::create(12, 16, 5);
+  for (int y = 1; y < 9; ++y)
+    for (int x = 2; x < 11; ++x)
+      (*shape.bits)[y][x] = (x + y) % 2;
+  shape.parent = -1;
+  dict->add_shape(shape);
+  shape.bits = GBitmap::create(*shape.bits);
+  (*shape.bits)[2][3] = 0;
+  shape.parent = 0;
+  dict->add_shape(shape);
+  GP<ByteStream> stream = ByteStream::create();
+  dict->encode(stream);
+  stream->seek(0);
+  GP<JB2Dict> copy = JB2Dict::create();
+  copy->decode(stream);
+  require(copy->get_shape_count() == 2 && copy->get_shape(1).parent == 0 &&
+          copy->comment == dict->comment, "dictionary metadata");
+  for (int i = 0; i < 2; ++i)
+    {
+      GP<GBitmap> bm = copy->get_shape(i).bits;
+      require(bm->rows() == 12 && bm->columns() == 16, "dictionary dimensions");
+      for (int y = 0; y < 12; ++y)
+        require(!std::memcmp((*bm)[y], (*dict->get_shape(i).bits)[y], 16),
+                "dictionary shape pixels");
+    }
+}
+
+void masked_wavelets()
+{
+  GP<GBitmap> bm = GBitmap::create(67, 99), mask = GBitmap::create(67, 99);
+  bm->set_grays(256);
+  for (int y = 0; y < 67; ++y)
+    for (int x = 0; x < 99; ++x)
+      {
+        (*bm)[y][x] = (x * 11 + y * 17) & 255;
+        (*mask)[y][x] = (x / 13 + y / 11) % 3 == 0;
+      }
+  GP<IW44Image> encoder = IW44Image::create_encode(*bm, mask);
+  encoder->parm_dbfrac(0.5f);
+  IWEncoderParms params;
+  params.decibels = 32;
+  GP<ByteStream> data = ByteStream::create();
+  encoder->encode_chunk(data, params);
+  data->seek(0);
+  GP<IW44Image> image = IW44Image::create_decode(IW44Image::GRAY);
+  image->decode_chunk(data);
+  GP<GBitmap> region = image->get_bitmap(2, GRect(13, 7, 24, 21));
+  require(region->columns() == 24 && region->rows() == 21, "subsampled dimensions");
+  // Reference samples from master2 at 4333771. Allow slight rounding differences.
+  require(std::abs((*region)[0][0] - 119) <= 2 && std::abs((*region)[8][10] - 195) <= 2 &&
+          std::abs((*region)[11][4] - 214) <= 2 && std::abs((*region)[20][23] - 186) <= 2,
+          "masked wavelet reconstruction at the decibel cutoff");
+}
+
+void bzz()
+{
+  // Repeated prefixes force a rank sort. Include all move-to-front ranges.
+  unsigned char data[4096], decoded[sizeof(data)];
+  for (unsigned i = 0; i < sizeof(data); ++i)
+    data[i] = i % 16 == 15 ? i / 16 : i % 4;
+  GP<ByteStream> stream = ByteStream::create();
+  {
+    GP<ByteStream> out = BSByteStream::create(stream, 10);
+    out->writall(data, sizeof(data));
+  }
+  require(stream->size() == 308, "BZZ repeated-prefix encoded length");
+  stream->seek(0);
+  GP<ByteStream> in = BSByteStream::create(stream);
+  require(in->readall(decoded, sizeof(decoded)) == sizeof(decoded) &&
+          !std::memcmp(data, decoded, sizeof(data)), "BZZ repeated-prefix round trip");
+}
+}
+
+int main()
+{
+  G_TRY {
+    resize_array();
+    blits();
+    palette();
+    dictionary();
+    masked_wavelets();
+    bzz();
+  } G_CATCH(ex) {
+    ex.perror();
+    return 1;
+  } G_ENDCATCH;
+  std::puts("PASS array bounds, bitmap blits, palette, JB2 dictionary, masked IW44 and BZZ");
+  return 0;
+}

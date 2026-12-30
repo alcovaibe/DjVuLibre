@@ -69,8 +69,6 @@ EXTRA_DIST += docs/master2/long-switch.md tests/master2/check-tools.sh
 
 EXTRA_DIST += tests/master2/switch-mmr.py
 
-EXTRA_DIST += tests/master2/switch-frames.cpp
-
 EXTRA_DIST += tests/master2/switch-ddjvu.py
 
 EXTRA_DIST += tests/master2/switch-tiff.py tests/master2/switch-tiff.c
@@ -103,6 +101,24 @@ check_PROGRAMS += tests/master2/string-conversion
 tests_master2_string_conversion_SOURCES = tests/master2/string-conversion.cpp
 tests_master2_string_conversion_CPPFLAGS = -I$(top_srcdir)/libdjvu
 tests_master2_string_conversion_LDADD = libdjvu/libdjvulibre.la
+
+check_PROGRAMS += tests/master2/switch-frames
+tests_master2_switch_frames_SOURCES = tests/master2/switch-frames.cpp
+
+check_PROGRAMS += tests/master2/lizard-codecs
+tests_master2_lizard_codecs_SOURCES = tests/master2/lizard-codecs.cpp
+tests_master2_lizard_codecs_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_lizard_codecs_LDADD = libdjvu/libdjvulibre.la
+
+check_PROGRAMS += tests/master2/lizard-documents
+tests_master2_lizard_documents_SOURCES = tests/master2/lizard-documents.cpp
+tests_master2_lizard_documents_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_lizard_documents_LDADD = libdjvu/libdjvulibre.la
+
+check_PROGRAMS += tests/master2/lizard-text
+tests_master2_lizard_text_SOURCES = tests/master2/lizard-text.cpp
+tests_master2_lizard_text_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_lizard_text_LDADD = libdjvu/libdjvulibre.la
 
 check_PROGRAMS += tests/master2/iff-manager
 tests_master2_iff_manager_SOURCES = tests/master2/iff-manager.cpp
@@ -191,6 +207,10 @@ endif
 	  ./tests/master2/annotation-io$(EXEEXT) || exit 1; \
 	  ./tests/master2/cache-port$(EXEEXT) || exit 1; \
 	  ./tests/master2/string-conversion$(EXEEXT) || exit 1; \
+	  ./tests/master2/switch-frames$(EXEEXT) || exit 1; \
+	  ./tests/master2/lizard-codecs$(EXEEXT) || exit 1; \
+	  ./tests/master2/lizard-documents$(EXEEXT) || exit 1; \
+	  ./tests/master2/lizard-text$(EXEEXT) || exit 1; \
 	  ./tests/master2/iff-manager$(EXEEXT) || exit 1; \
 	  ./tests/master2/iw44-chunks$(EXEEXT) || exit 1; \
 	  ./tests/master2/stream-structures$(EXEEXT) || exit 1; \

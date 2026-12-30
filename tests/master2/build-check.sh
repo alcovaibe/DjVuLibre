@@ -125,3 +125,53 @@ echo "PASS: djvumake foreground before and after the mask"
     "BG44=$work/bg.iw44" 'FGbz=#black' 2>"$work/explicit.log"
 cmp "$work/implicit.djvu" "$work/explicit.djvu"
 echo "PASS: djvumake default black foreground"
+
+# Compare comma-separated and positional inputs, including a literal comma.
+cp "$work/marks.pbm" "$work/one,two.pbm"
+"$tools/cjb2$ext" -dpi 300 -lossy -lossless "$work/one,two.pbm" "$work/comma.djvu"
+cmp "$work/cjb2.djvu" "$work/comma.djvu"
+"$tools/cjb2$ext" -losslevel 100 "$work/marks.pbm" "$work/marks.pbm" "$work/list.djvu"
+"$tools/cjb2$ext" -lossy "$work/marks.pbm,$work/marks.pbm" "$work/pair.djvu"
+cmp "$work/list.djvu" "$work/pair.djvu"
+test "$("$tools/djvused$ext" -e n "$work/list.djvu")" = 2
+"$tools/cpaldjvu$ext" -bgwhite -colors 2 -dpi 300 "$work/marks.ppm" "$work/white.djvu"
+"$tools/ddjvu$ext" -1 -mode=mask -format=pbm "$work/white.djvu" "$work/white.pbm"
+cmp "$work/marks.pbm" "$work/white.pbm"
+"$tools/csepdjvu$ext" -d 300 -q 70+10 "$work/marks.rle" -d 400 "$work/marks.rle" "$work/multi.djvu"
+LC_ALL=C LANGUAGE=en "$tools/djvudump$ext" "$work/multi.djvu" > "$work/tree"
+sed -n 's/^ *INFO .* \([0-9][0-9]*\) dpi,.*/\1/p' "$work/tree" > "$work/dpi"
+printf '300\n400\n' > "$work/expected"
+cmp "$work/expected" "$work/dpi"
+echo "PASS: JB2 comma lists, loss levels, white background and per-page resolution"
+
+# Reversed coordinates are normalized before encoding. The quoted word
+# contains both an octal escape and an escaped quote.
+"$tools/djvused$ext" -s "$work/multi.djvu" <<'END'
+select 1; set-txt
+(page 64 48 0 0 (line 1 1 55 40 (word 30 25 4 2 "A\040\"B")))
+.
+END
+"$tools/djvutxt$ext" --detail=word --page=1 "$work/multi.djvu" > "$work/zones"
+grep -Fq '(word 4 2 30 25 "A \"B")' "$work/zones"
+"$tools/djvutxt$ext" --pages=2 "$sample" > "$work/ordered"
+"$tools/djvutxt$ext" --pages=1,2 "$sample" >> "$work/ordered"
+"$tools/djvutxt$ext" '--pages= $ - 1 , 99' "$sample" > "$work/selected"
+cmp "$work/ordered" "$work/selected"
+for bad in '1-x' '2--1' '1,,2'; do
+    if "$tools/djvutxt$ext" "--pages=$bad" "$sample" > /dev/null 2>&1; then
+        exit 1
+    fi
+done
+echo "PASS: nested OCR, quoted tokens and ordered, repeated and invalid page ranges"
+
+xml=$1/xmltools/djvutoxml$ext
+if test -x "$xml"; then
+    "$xml" --page 1 --with-text "$work/multi.djvu" "$work/one.xml"
+    "$xml" --without-anno --page 1 "$work/multi.djvu" > "$work/stdout.xml"
+    cmp "$work/one.xml" "$work/stdout.xml"
+    grep -q '<WORD ' "$work/one.xml"
+    if "$xml" --page 0 "$sample" > /dev/null 2>&1; then
+        exit 1
+    fi
+    echo "PASS: XML page selection and complementary annotation and text flags"
+fi

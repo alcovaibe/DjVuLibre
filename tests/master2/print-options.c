@@ -248,6 +248,19 @@ static void check_formats(ddjvu_context_t *ctx, ddjvu_document_t *doc)
     CHECK(!ddjvu_format_create(DDJVU_FORMAT_RGBMASK32, 4, mask32));
 }
 
+static void check_pageinfo_prefix(ddjvu_document_t *doc)
+{
+    ddjvu_pageinfo_t full, prefix;
+    CHECK(ddjvu_document_get_pageinfo(doc, 0, &full) == DDJVU_JOB_OK);
+    CHECK(full.width > 0 && full.height > 0 && full.dpi > 0);
+    /* API 17 callers only provided storage for the first three fields. */
+    prefix.rotation = -1;
+    prefix.version = -1;
+    CHECK(ddjvu_document_get_pageinfo_imp(doc, 0, &prefix, 3 * sizeof(int)) == DDJVU_JOB_OK);
+    CHECK(prefix.width == full.width && prefix.height == full.height &&
+          prefix.dpi == full.dpi && prefix.rotation == -1 && prefix.version == -1);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
@@ -259,6 +272,7 @@ int main(int argc, char **argv)
     check_rejected(ctx, doc);
     check_print(ctx, doc);
     check_formats(ctx, doc);
+    check_pageinfo_prefix(doc);
     ddjvu_document_release(doc);
     ddjvu_context_release(ctx);
     puts("PASS job progress, page messages, thumbnails, print options, page order, RGB masks, XOR, indexed color and packed tiles");
