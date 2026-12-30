@@ -8,8 +8,8 @@ left behind after uninstalling DjVuLibre 3.5.28 with DjView 4.12 on Windows 10.
 The historical installer depended on a particular NSIS log format. The
 original report does not establish why cleanup failed on that machine.
 
-The [9.3-master2 script](../../win32/djvulibre/djvulibre.nsi) applies to
-new combined x86 builds only. Archived packages keep their original
+The [NSIS script](../../win32/djvulibre/djvulibre.nsi) builds separate
+x86 and x64 combined packages. Archived packages keep their original
 uninstaller. The [x64 development kit](windows-build.md#build-a-local-x64-sdk-for-python-clients)
 is built separately for local tests. See the [P1 log](p1.md) for
 measured results and limits.
@@ -17,39 +17,69 @@ measured results and limits.
 ## Build from a clean stage
 
 Use an MSYS2 shell at the repository root, GNU sed, Python 3 and stock
-Unicode NSIS 3 with `makensis` on PATH. The [staging script](../../win32/djvulibre/djvulibre-install.sh)
-defaults to the historical x86 Visual Studio 2019 and Qt 5 layout. Supply
-matching x86 inputs. Review the versions, dependencies and redistribution
-terms before any release.
+Unicode NSIS 3 with `makensis` on PATH. Run the [staging script](../../win32/djvulibre/djvulibre-install.sh)
+in the [Qt deployment environment](https://doc.qt.io/qt-6/windows-deployment.html)
+used for the viewer. Use matching Release inputs from a single target
+architecture. Review the versions, dependencies and redistribution terms
+before any release.
+
+The Linux staging checks used NSIS 3.13 and 3.11. Each compiled the
+synthetic 22-file, 16-shortcut package for both architectures. This
+checks installer generation. Native acceptance remains open.
 
 | Variable | Expected input |
 | --- | --- |
-| `DJVU_RELEASE` | Release directory with the 17 tools listed in the script, including djvuserve, libdjvulibre.dll and .lib, libjpeg.dll, libtiff.dll and libz.dll |
+| `DJVU_ARCH` | `x86` by default, or `x64` for the 64-bit viewer and libraries |
+| `DJVU_RELEASE` | [MSVC output](windows-build.md#build-all-tools-with-installed-windows-codec-libraries) with the 17 tools, libdjvulibre.dll and .lib, jpeg62.dll, tiff.dll and libz.dll. The historical x86 solution uses libjpeg.dll and libtiff.dll instead |
 | `DJVIEW_SRC` | DjView source directory containing djview.pro and release/djview.exe. A djview.exe in DJVU_RELEASE takes precedence. |
-| `QTDIR` | Qt 5 root with release DLLs, plugins, translations and bin/lrelease |
-| `VCREDIST` | Full path to the x86 runtime installer |
-| `OPENSSL_BIN` | Directory with the legacy Qt build's matching lib*-1_1.dll files |
+| `DJVIEW_TRANSLATIONS` | Directory with the compiled DjView .qm files. If omitted, the script runs lrelease on djview.pro for the historical viewer build |
+| `QTDIR` | Qt root matching DjView. Use the x64 Qt 6 MSVC kit for a Qt 6 x64 viewer. The x86 path still accepts a matching 32-bit Qt 5 kit |
+| `VCREDIST` | Full path to the matching [Microsoft Visual C++ v14 runtime installer](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist), at least as new as the tools used to build the binaries |
+| `OPENSSL_BIN` | Optional directory for an OpenSSL backend. Use libssl-3-x64.dll and libcrypto-3-x64.dll on x64, or the corresponding -3.dll pair on x86. An old x86 Qt 5 build can use its matching -1_1.dll pair. Omit for a native TLS backend |
+
+For x86, keep a single matching codec pair in `DJVU_RELEASE` and a single
+TLS pair in `OPENSSL_BIN` when supplied. Staging stops before creating
+the target if it finds files from both codec layouts or both OpenSSL
+versions. Even one leftover DLL from the other pair triggers this check.
 
 Use a new private directory for each build. The versions below are examples.
 Substitute the actual versions of both inputs.
 
 ```sh
 work=$(mktemp -d)
+export DJVU_ARCH=x64 DJVU_RELEASE=/c/work/x64/Release
+export DJVIEW_SRC=/c/work/djview/src DJVIEW_TRANSLATIONS=/c/work/djview/translations
+export QTDIR=/c/Qt/6.12.0/msvc2022_64 VCREDIST=/c/work/VC_redist.x64.exe
 sh win32/djvulibre/djvulibre-install.sh "$work/stage"
-python3 win32/djvulibre/installer-files.py "$work/stage" --djvulibre 3.5.30 --djview 4.12
+python3 win32/djvulibre/installer-files.py "$work/stage" --arch "$DJVU_ARCH" --djvulibre 3.5.30 --djview 4.12
 ```
 
-The example writes `DjVuLibre-3.5.30_DjView-4.12_master2_Setup.exe` in
-`$work`. The stage includes the tools, viewer, libraries, plugins, public
+The example writes `DjVuLibre-3.5.30_DjView-4.12_x64_master2_Setup.exe` in
+`$work`. For x86, use x86 inputs for the same commands. The x86 filename
+keeps the previous format without the architecture suffix. These example
+version strings do not establish that a specific DjView release builds
+with a particular Qt version. Use the actual viewer build and run it
+outside the development environment.
+
+`windeployqt` selects release modules and plugins from the viewer imports.
+The stage includes the tools, viewer, libraries, plugins, public
 headers, translations, documentation, scripts, COPYING.txt and COPYRIGHT.txt.
 Inspect these files before compiling. The [builder](../../win32/djvulibre/installer-files.py)
 checks required files and directories, rejects links, ambiguous Windows
-names and stale installers, and derives a destination length limit. It does
-not verify the provenance or compatibility of the staged binaries. Run the
+names and stale installers, and derives a destination length limit. It
+checks the PE machine field of each staged EXE and DLL except the runtime
+bootstrapper, which can be a 32-bit program even for x64. Independently
+check the redistributable target, signatures, dependencies and versions. Run the
 builder to supply the temporary NSIS include and enable warnings as errors.
 Direct compilation of the .nsi file lacks the inventory.
 
 ## How removal works
+
+The x64 package requires 64-bit Windows. It selects the native Program
+Files folder and 64-bit registry view for installation and cleanup.
+Setup checks the other registry view for an existing installation before
+copying files. Remove that installation first because both architectures
+share the file associations and shortcuts.
 
 The same ordered paths generate setup's existence checks, file extraction
 and the uninstaller's individual Delete instructions. There is no runtime
@@ -82,7 +112,9 @@ installed by it remains on the machine.
 Run the [packaging regression](../../tests/master2/installer-regression.py)
 from the repository root. It builds a temporary fixture, checks rejected
 inputs, compares the preprocessed install and removal paths and compiles
-the full NSIS script. It never launches setup on the build host.
+both x86 and x64 NSIS scripts. It also checks malformed and mismatched
+PE headers. Linux exercises both staging paths using a stand-in for
+`windeployqt`. These tests never launch setup or a real Qt application.
 
 ```sh
 python3 tests/master2/installer-regression.py
@@ -116,8 +148,9 @@ python3 tests/master2/installer-regression.py --fixture "$work/fixture" --stub "
 
 ## Native Windows acceptance still required
 
-On disposable Windows 10 snapshots repeat the lifecycle with real x86
-binaries. Check viewer startup, the runtime, paths with spaces and Cyrillic,
+On disposable Windows snapshots repeat the lifecycle with real x86 and
+x64 binaries. Verify that a package refuses a registered installation of
+the other architecture. Check viewer startup, TLS, the runtime, paths with spaces and Cyrillic,
 English, Russian and Spanish menus, disabled optional sections, a pre-existing
 shortcut and an upgrade from a recorded older package. Compare App Paths,
 Open With, machine handlers and user defaults before and after each run.

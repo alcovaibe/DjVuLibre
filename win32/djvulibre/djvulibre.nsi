@@ -76,6 +76,7 @@ VIAddVersionKey "FileDescription" "DjVu view, edit and create tools for Windows"
 
 !include "LogicLib.nsh"
 !include "WinVer.nsh"
+!include "x64.nsh"
 
 
 ;---------------
@@ -83,10 +84,15 @@ VIAddVersionKey "FileDescription" "DjVu view, edit and create tools for Windows"
 ;---------------
 
 SetCompressor /SOLID lzma
-Name "${PRODUCT_NAME} ${PRODUCT_VERSION} (master2)"
+Name "${PRODUCT_NAME} ${PRODUCT_VERSION} (master2 ${PACKAGE_ARCH})"
+!if "${PACKAGE_ARCH}" == "x64"
+OutFile "..\DjVuLibre-${DJVULIBRE_VERSION}_DjView-${DJVIEW_VERSION}_x64_master2_Setup.exe"
+InstallDir "$PROGRAMFILES64\DjVuLibre"
+!else
 OutFile "..\DjVuLibre-${DJVULIBRE_VERSION}_DjView-${DJVIEW_VERSION}_master2_Setup.exe"
 InstallDir "$PROGRAMFILES\DjVuLibre"
 InstallDirRegKey HKLM "${PRODUCT_DIR_REGKEY}" ""
+!endif
 ShowInstDetails show
 ShowUnInstDetails show
 
@@ -152,6 +158,13 @@ ShowUnInstDetails show
 
 
 Function .onInit
+!if "${PACKAGE_ARCH}" == "x64"
+  ${IfNot} ${RunningX64}
+    SetErrorLevel 1
+    Abort $(InstallFailed)
+  ${EndIf}
+  SetRegView 64
+!endif
   ;check language
   ${IfNot} ${Silent}
     !insertmacro MUI_LANGDLL_DISPLAY
@@ -237,6 +250,17 @@ FunctionEnd
 
 Section "-!DjVuLibre" scDjVuLibre
   SectionIn RO
+  ; The two architectures share file associations, menu and desktop shortcuts.
+  ${If} ${RunningX64}
+!if "${PACKAGE_ARCH}" == "x64"
+    SetRegView 32
+!else
+    SetRegView 64
+!endif
+    ReadRegStr $0 HKLM "${PRODUCT_UNINST_KEY}" "UninstallString"
+    SetRegView lastused
+    StrCmp $0 "" 0 occupied
+  ${EndIf}
   ReadRegStr $0 HKLM "${PRODUCT_UNINST_KEY}" "UninstallString"
   StrCmp $0 "" 0 occupied
   StrLen $0 $INSTDIR
@@ -256,7 +280,7 @@ Section "-!DjVuLibre" scDjVuLibre
   WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "NSIS:Language" "$LANGUAGE"
   WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "UninstallString" '"$INSTDIR\uninst.exe"'
   IfErrors failed
-  ExecWait '"$INSTDIR\vcredist_x86.exe" /passive /norestart'
+  ExecWait '"$INSTDIR\vcredist_${PACKAGE_ARCH}.exe" /passive /norestart'
   Goto done
 occupied:
   MessageBox MB_ICONSTOP|MB_OK $(Conflict) /SD IDOK
@@ -410,6 +434,9 @@ Function un.onUninstSuccess
 FunctionEnd
 
 Function un.onInit
+!if "${PACKAGE_ARCH}" == "x64"
+  SetRegView 64
+!endif
   ReadRegStr $0 HKLM "${PRODUCT_UNINST_KEY}" "PackageID"
   StrCmp $0 "${PACKAGE_ID}" 0 mismatch
   ReadRegStr $0 HKLM "${PRODUCT_UNINST_KEY}" "InstallLocation"

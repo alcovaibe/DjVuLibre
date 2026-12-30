@@ -2,6 +2,15 @@
 
 This is an independent fork maintained by alcovaibe. Work on `master2` and use it as the base for downstream reviews. The upstream authors retain credit for the original code. Keep the original copyright notices and the license supplied with each version.
 
+## C++11 and codec migration
+
+Building the library requires a compiler in C++11 or a later mode. See
+[the compatibility checks](cxx11.md) for the installed C headers, symbol
+comparisons and the C++98 client. The [codec build](codecs.md) pins
+libjpeg-turbo 3.2.2, libtiff 4.7.2 and zlib 1.4 for repeatable tests.
+Use [the updated Windows build](windows-build.md) for MSVC and
+[the tool setup](analysis-tools.md) for local analysis.
+
 ## Branches and synchronization
 
 - Only bring [SourceForge](https://sourceforge.net/p/djvu/djvulibre-git/) changes into branches with upstream names. Preserve existing history and tags. Keep the GitHub landing page already present on `master`.
@@ -168,9 +177,9 @@ dependencies above. Use simple directory names without spaces.
 | Tool and tested version | Scope | Output |
 | --- | --- | --- |
 | [CodeQL CLI](https://docs.github.com/en/code-security/concepts/code-scanning/codeql/codeql-cli) 2.27.7, C++ bundle with `codeql/cpp-queries` 1.10.2 (previously tested for quality) | [Five maintainability queries](../../tests/master2/quality.qls) and the standard [extended security suite](https://docs.github.com/en/code-security/concepts/code-scanning/codeql/codeql-query-suites) | `quality.sarif`, `security.sarif`, `database/`, `codeql.log`, `codeql-security.log` |
-| clang-tidy 19.1.7 with `run-clang-tidy` and Bear 3.1.6 | Duplicate includes, redundant declarations, missing override specifiers and range-loop copies in sources and included headers | `compile_commands.json`, `clang-tidy.log`, `header-c++98.log`, `header-c++11.log` |
+| clang-tidy 23.1.8 with `run-clang-tidy.py` and Bear 4.3.1 | Duplicate includes, redundant declarations, missing override specifiers and range-loop copies in sources and included headers | `compile_commands.json`, `clang-tidy.log`, `header-c++11.log`, `header-c++17.log` |
 | Lizard 1.26.2 | Function metrics under `libdjvu`, `tools` and `xmltools` | `complexity.csv` with cyclomatic complexity in column 2 |
-| ShellCheck 0.10.0 | `autogen.sh` and the fork's shell tests | `shellcheck.log` |
+| ShellCheck 0.12.0 | `autogen.sh` and the fork's shell tests | `shellcheck.log` |
 
 Use the standalone CodeQL distribution with its matching C++ pack.
 `codeql resolve queries tests/master2/quality.qls` should list five queries.
@@ -218,20 +227,16 @@ all non-system headers reached by the build. A missing override in an
 included header fails the run. Use a C++11 or newer build for the main
 scan. Conditional code is checked only when the build enables it.
 
-The private [DjVuOverride.h](../../libdjvu/DjVuOverride.h) defines
-`DJVU_OVERRIDE` as `override` in C++11 and later, including MSVC 2012+
-with its legacy `__cplusplus` value. In C++98 the macro expands to nothing.
-An override inherits virtual dispatch from its base in either mode.
-Keep `DjVuOverride.h` with the internal C++ headers or a separate copy of
-`miniexp.cpp`. The two installed API headers have no dependency on it.
-
-Before tracing the build, the driver checks the headers using
-`DJVU_OVERRIDE` together in C++98 and C++11 modes, including the internal
-IW44 subclasses. Clang rejects C++11 extensions in the C++98 probe.
+The internal C++ declarations use native `override`. The two installed
+headers expose the C interface independently of the library build mode.
+Before tracing the build, the driver probes internal override declarations
+in C++11 and C++17 modes, including the IW44 subclasses.
 A temporary header with a deliberately missing override must then trigger
 the expected error. This catches accidental removal of the header filter
 or the error policy. Inspect the two header logs for compatibility failures
 and `clang-tidy.log` for the main scan.
+
+### Historical analysis before the C++11 migration
 
 Compared with [47b220a](https://github.com/alcovaibe/DjVuLibre/commit/47b220adf087fbedeb956797966a56960f7f583f),
 the full Linux x86-64 build with clang-tidy 19.1.7 went from 121 missing

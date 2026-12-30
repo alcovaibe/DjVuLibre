@@ -79,14 +79,16 @@ Be sure to read the system specific notes
 at the end of this file.
 
 COMPILER --
-Development is done with the GCC g++ compiler, which is therefore
-recommended for all platforms.  The CLANG compiler has been tried and
-seems to work, but its output has not been seriously tested.
+Building this fork requires C++11 or later. GCC and Clang accept
+CXXFLAGS="-std=c++11". Keep the compiler default when it already
+supports C++11. The installed ddjvuapi.h and miniexp.h are unchanged.
+See docs/master2/cxx11.md for compatibility tests.
 
 LIBJPEG/LIBTIFF --
-A small number of DjVu files internally use JPEG encoding instead 
-of IW44 wavelet encoding.  These files are processed using either 
-version 6a or 6b of the IJG libjpeg library <http://www.ijg.org>.  
+A small number of DjVu files internally use JPEG encoding instead
+of IW44 wavelet encoding. The tested codec profile uses libjpeg-turbo
+3.2.2 (IJG 6b API), libtiff 4.7.2 and zlib 1.4. For a private build and
+the --enable-pinned-codecs check, see docs/master2/codecs.md.
 Some utility programs are able to read TIFF files. These programs
 rely on the LIBTIFF library <http://libtiff.org>.
 You can also compile DjVuLibre with neither JPEG nor TIFF support.  
@@ -210,21 +212,18 @@ You may instead specify an alternate directory with DESTDIR=...
 5 - BUILDING FOR WINDOWS
 ========================
 
-5.1- Using Microsoft Visual C++ 2019
+5.1- Using Microsoft Visual C++ 2022
 ------------------------------------
 
-   See the directory win32.
-   Populate the zlib, jpeg and tiff directories with
-   the open source code suggested in the README files.
-   Check win32/djvulibre/dirs.props to see
-   how to name the directories.
-   Then open win32/djvulibre/djvulibre.sln and compile.
+   Install v143 and a Windows SDK. The MSVC build uses its C++14
+   language mode for the project's C++11 source requirements.
+   See docs/master2/windows-build.md for x86 and x64 builds using
+   installed codec libraries. The Win32 solution under win32/djvulibre
+   still accepts the historical source layouts in dirs.props.
 
-   Next step would then be to follow the instructions
-   in the djview package to create a djview project and
-   add it to this solution. Finally you can use the script
-   djvulibre-install.sh and djvulibre.nsi to prepare
-   the djvulibre+djview installer.
+   Build DjView separately with a matching architecture. Follow
+   docs/master2/windows-packaging.md to stage the matching Qt and
+   MSVC runtime files and produce an installer.
 
 
 5.2- Using Mingw

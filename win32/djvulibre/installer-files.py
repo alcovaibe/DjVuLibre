@@ -5,13 +5,15 @@ import hashlib
 from pathlib import Path
 import os
 import re
+import struct
 import subprocess
 import tempfile
 
 TREES = {"doc", "include", "plugins", "share"}
+MACHINES = {"x86": 0x014c, "x64": 0x8664}
 REQUIRED = {
     "COPYING.txt", "qt.conf", "djview.exe", "libdjvulibre.dll", "libdjvulibre.lib",
-    "vcredist_x86.exe", "include/libdjvu/ddjvuapi.h", "include/libdjvu/miniexp.h",
+    "include/libdjvu/ddjvuapi.h", "include/libdjvu/miniexp.h",
     "djvulibre.nsi", "djvulibrelang-en.nsh", "djvulibrelang-ru.nsh",
     "djvulibrelang-es.nsh", "doc/djvulibre-book-en.djvu", "doc/djvulibre-book-ru.djvu",
     "doc/djvu2spec.djvu", "doc/djvu3spec.djvu", "doc/djvuchanges.txt",
@@ -27,7 +29,18 @@ def version(value):
     return value
 
 
-def inventory(root):
+def check_machine(path, arch):
+    with path.open("rb") as binary:
+        header = binary.read(64)
+        if len(header) == 64 and header.startswith(b"MZ"):
+            binary.seek(struct.unpack_from("<I", header, 60)[0])
+            if binary.read(6) == b"PE\0\0" + struct.pack("<H", MACHINES[arch]):
+                return
+    raise ValueError(f"Expected {arch} PE image: {path.name}")
+
+
+def inventory(root, arch):
+    runtime = f"vcredist_{arch}.exe"
     paths, seen, folders = [], set(), set()
     for path in sorted(root.rglob("*")):
         name = path.name
@@ -47,18 +60,23 @@ def inventory(root):
         if (not path.is_file() or (not top and rel.parts[0] not in TREES)
                 or name.lower() == "uninst.exe" or name.lower().endswith("setup.exe")):
             raise ValueError(f"Unexpected staged item: {key}")
+        # A Microsoft redistributable bootstrapper may itself be a 32-bit program.
+        if key != runtime and path.suffix.lower() in (".exe", ".dll"):
+            if name.lower().startswith("vcredist_"):
+                raise ValueError(f"Unexpected runtime installer: {key}")
+            check_machine(path, arch)
         paths.append(key)
         for parent in rel.parents:
             if parent.parts:
                 folders.add(parent.as_posix())
-    missing = REQUIRED.difference(paths) | TREES.difference(folders)
+    missing = (REQUIRED | {runtime}).difference(paths) | TREES.difference(folders)
     if missing:
         raise ValueError("Missing package inputs: " + ", ".join(sorted(missing)))
     return paths, sorted(folders, key=lambda x: (x.count("/"), x))
 
 
-def manifest(root, library, viewer):
-    paths, folders = inventory(root)
+def manifest(root, library, viewer, arch="x86"):
+    paths, folders = inventory(root, arch)
     digest = hashlib.sha256(f"{library}/{viewer}\0".encode())
     for item in paths:
         digest.update(item.encode() + b"\0")
@@ -69,6 +87,7 @@ def manifest(root, library, viewer):
     if max_root < 3:
         raise ValueError("Staged paths are too long for this installer")
     result = [
+        f'!define PACKAGE_ARCH "{arch}"',
         f'!define DJVULIBRE_VERSION "{library}"',
         f'!define DJVIEW_VERSION "{viewer}"',
         f'!define VI_PRODUCT_VERSION "{product}"',
@@ -90,11 +109,12 @@ def main():
     parser.add_argument("stage", type=Path)
     parser.add_argument("--djvulibre", type=version, required=True)
     parser.add_argument("--djview", type=version, required=True)
+    parser.add_argument("--arch", choices=tuple(MACHINES), default="x86")
     parser.add_argument("--makensis", default="makensis")
     args = parser.parse_args()
     root = args.stage.resolve(strict=True)
     try:
-        data = manifest(root, args.djvulibre, args.djview)
+        data = manifest(root, args.djvulibre, args.djview, args.arch)
     except ValueError as exc:
         parser.error(str(exc))
     switch = "/" if os.name == "nt" else "-"

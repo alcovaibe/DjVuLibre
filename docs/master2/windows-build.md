@@ -11,14 +11,20 @@ python3 tests/master2/windows-build.py
 
 The check compares Visual Studio compile lists with the Automake definitions
 for the DLL and 17 tools. It also checks project references, GUIDs, project
-filters and the Debug and Release Win32 mappings. It checks files in the
+filters, the Debug and Release Win32 mappings, the Windows SDK family,
+the v143 toolset and the shared language settings. It checks files in the
 three external projects only when requested. A missing file, a stale entry
 such as the former `JB2EncodeCodec.cpp`, or a mismatched source list fails
 the check. The JB2 encoder is part of `libdjvu/JB2Image.cpp`.
 
 ## Test the DLL and two tools on Windows
 
-Use Visual Studio with Desktop development with C++ and a Windows SDK. Run
+Use Visual Studio 2022 with Desktop development with C++, v143 and a
+Windows 10 or 11 SDK. MSVC's [earliest selectable C++ mode](https://learn.microsoft.com/cpp/build/reference/std-specify-language-standard-version)
+is `/std:c++14`. Both build paths use it with [`/Zc:__cplusplus`](https://learn.microsoft.com/cpp/build/reference/zc-cplusplus)
+so that the compiler reports the selected language mode. The shared
+source requirement is C++11. The solution selects the installed 10.0 SDK
+family. Record the resolved SDK version for a reproducible build. Run
 the first command in the x86 Native Tools Command Prompt, then the second
 in a separate x64 Native Tools Command Prompt.
 
@@ -39,10 +45,60 @@ decodes it. The entire PBM must match byte for byte. Temporary outputs are
 removed when the test ends. This covers the core DLL and two command-line
 tools. It does not exercise JPEG, TIFF, PDF output or the full MSBuild graph.
 
+## Build all tools with installed Windows codec libraries
+
+Use the Native Tools prompt for one architecture at a time. Install
+Release DLLs, import libraries and headers in a dedicated prefix per
+architecture. The following example uses CMake and Ninja from the prompt.
+Use clean source directories from the three releases and a fresh build
+directory. Set `SRC` to the directory containing the unpacked sources.
+
+```bat
+set "SRC=C:\work\sources"
+set "WORK=C:\work\x64"
+set "P=%WORK%\codecs"
+cmake -S "%SRC%\zlib-1.4" -B "%WORK%\z" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="%P%" -DZLIB_BUILD_STATIC=OFF
+cmake --build "%WORK%\z" --target install
+cmake -S "%SRC%\libjpeg-turbo-3.2.2" -B "%WORK%\jpeg" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="%P%" -DWITH_CRT_DLL=ON -DENABLE_STATIC=OFF -DWITH_TURBOJPEG=OFF
+cmake --build "%WORK%\jpeg" --target install
+cmake -S "%SRC%\tiff-4.7.2" -B "%WORK%\tiff" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="%P%" -DCMAKE_PREFIX_PATH="%P%" -DBUILD_SHARED_LIBS=ON -DZLIB_LIBRARY="%P%\lib\libz.lib" -DJPEG_LIBRARY="%P%\lib\jpeg.lib" -Dlibdeflate=OFF -Dlzma=OFF -Dzstd=OFF -Dwebp=OFF -Djbig=OFF -Dlerc=OFF -Dtiff-tools=OFF -Dtiff-tests=OFF -Dtiff-docs=OFF
+cmake --build "%WORK%\tiff" --target install
+py -3 tests\master2\windows-build.py --build x64 --codecs "%P%" --output "%WORK%\Release"
+```
+
+For x86, use an x86 prompt, change `WORK` to a new directory and use
+`--build x86`. Leave libjpeg-turbo's JPEG 7 and 8 emulation disabled.
+Check the libtiff configuration for JPEG and zlib support. The expected
+MSVC layout differs from MinGW's DLL names.
+
+| Source | Import library in lib | Runtime in bin |
+| --- | --- | --- |
+| libjpeg-turbo 3.2.2, IJG API 62 | jpeg.lib | jpeg62.dll |
+| libtiff 4.7.2 | tiff.lib | tiff.dll |
+| zlib 1.4 | libz.lib | libz.dll |
+
+The [build script](../../tests/master2/windows-build.py) reads all 18
+DjVuLibre targets from the checked manifests and invokes MSVC directly.
+It leaves the optional vendor source projects alone. It uses `/MD` and
+checks the selected target with `/MACHINE`. A [C probe](../../tests/master2/codec-check.c)
+checks the version macros, creates a JPEG decompressor, compares the
+runtime TIFF and zlib versions and checks TIFF's JPEG and Deflate codecs.
+The installed JPEG header identifies the turbo release. The runtime
+creation check validates JPEG API compatibility. Keep provenance and
+checksums for the actual DLLs.
+
+Only after the DLL import and export checks, lossless PBM and TIFF round trips and
+PDF header check does the script copy the DLL, import library, 17 tools
+and three codec DLLs to a new output directory. Test the result on a
+clean Windows machine without the compiler or codec prefix on PATH.
+Keep the older clients with their own DLLs. A client importing
+`libtiff.dll` cannot use `tiff.dll` as a drop-in replacement. Do not
+rename the libraries or overwrite other installations.
+
 ## Build the historical Win32 solution
 
 The checked-in solution has Debug and Release for Win32 only. Its projects
-specify the v142 toolset. Use a developer prompt with the v142 C++ build
+specify the v143 toolset. Use a developer prompt with the v143 C++ build
 tools and a Windows SDK. Work in a disposable source copy for this build
 because the solution creates subdirectories under `win32`.
 

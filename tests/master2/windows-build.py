@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Visual Studio manifests, optionally build and exercise the core with MSVC."""
+"""Check Visual Studio manifests and optionally build the core or full kit with MSVC."""
 
 import argparse
 import os
@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SOLUTION = ROOT / "win32" / "djvulibre"
 VENDORS = {"libjpeg", "libtiff", "libz"}
 CONFIGS = ("Debug", "Release")
+CORE = ("libdjvulibre", "cjb2", "ddjvu")
+CODEC_DLLS = ("jpeg62.dll", "tiff.dll", "libz.dll")
+CODEC_LIBS = ("jpeg.lib", "tiff.lib", "libz.lib")
 
 
 def require(ok, message):
@@ -44,6 +47,10 @@ def item_path(project, element):
 
 def check_projects(with_dependencies):
     sln = (SOLUTION / "djvulibre.sln").read_text(encoding="utf-8-sig")
+    settings = ET.parse(SOLUTION / "warnings.props").find(".//{*}ClCompile")
+    require(settings.findtext("{*}LanguageStandard") == "stdcpp14" and
+            "/Zc:__cplusplus" in settings.findtext("{*}AdditionalOptions", "").split(),
+            "Expected the MSVC C++14 mode and a conforming __cplusplus")
     entries = re.findall(r'^Project\(.*?\) = "([^"]+)", "([^"]+)", "([^"]+)"', sln, re.M)
     projects = {name: (SOLUTION / path.replace("\\", "/"), guid.upper()) for name, path, guid in entries}
     expected = automake_sources()
@@ -56,6 +63,8 @@ def check_projects(with_dependencies):
         project = ET.parse(path)
         filters = ET.parse(str(path) + ".filters")
         require(project.findtext(".//{*}ProjectGuid", "").upper() == guid, f"{name}: wrong GUID")
+        require(project.findtext(".//{*}WindowsTargetPlatformVersion") == "10.0",
+                f"{name}: expected the Windows 10 SDK family")
         for node in project.findall(".//{*}Import"):
             ref = node.attrib["Project"].replace("\\", "/")
             if "$" not in ref:
@@ -64,7 +73,15 @@ def check_projects(with_dependencies):
             cfg = config + "|Win32"
             entry = project.find(f".//{{*}}ProjectConfiguration[@Include='{cfg}']")
             require(entry is not None, f"{name}: missing {cfg}")
-            if name in ("libdjvulibre", "cjb2", "ddjvu"):
+            cfg_groups = [g for g in project.findall("{*}PropertyGroup[@Label='Configuration']")
+                          if f"'{cfg}'" in g.get("Condition", "")]
+            require(len(cfg_groups) == 1 and cfg_groups[0].findtext("{*}PlatformToolset") == "v143",
+                    f"{name}: expected v143 in {cfg}")
+            require(any(f"'{cfg}'" in group.get("Condition", "") and
+                        group.find(r"{*}Import[@Project='..\warnings.props']") is not None
+                        for group in project.findall("{*}ImportGroup[@Label='PropertySheets']")),
+                    f"{name}: missing common compiler settings in {cfg}")
+            if name in expected:
                 groups = [g for g in project.findall("{*}ItemDefinitionGroup")
                           if f"'{cfg}'" in g.get("Condition", "")]
                 require(len(groups) == 1, f"{name}: expected one settings group for {cfg}")
@@ -103,7 +120,7 @@ def check_projects(with_dependencies):
     return sources, defines
 
 
-def smoke_test(directory):
+def smoke_test(directory, with_codecs):
     raster = b"".join((b"\x00\xff" * 4 if 8 <= y < 40 else b"\x00" * 8) for y in range(64))
     original = b"P4\n64 64\n" + raster
     (directory / "in.pbm").write_bytes(original)
@@ -112,18 +129,61 @@ def smoke_test(directory):
     subprocess.run([directory / "ddjvu.exe", "-format=pbm", "image.djvu", "out.pbm"],
                    cwd=directory, check=True, timeout=60)
     require((directory / "out.pbm").read_bytes() == original, "PBM round trip mismatch")
+    if with_codecs:
+        for program, args in (
+            ("ddjvu", ["-format=tiff", "image.djvu", "image.tif"]),
+            ("cjb2", ["image.tif", "tiff.djvu"]),
+            ("ddjvu", ["-format=pbm", "tiff.djvu", "tiff.pbm"]),
+            ("ddjvu", ["-format=pdf", "image.djvu", "image.pdf"]),
+        ):
+            subprocess.run([directory / (program + ".exe"), *args], cwd=directory,
+                           check=True, timeout=60)
+        require((directory / "tiff.pbm").read_bytes() == original, "TIFF round trip mismatch")
+        require((directory / "image.pdf").read_bytes().startswith(b"%PDF-"), "Missing PDF header")
 
 
-def build_core(sources, defines, arch, config, directory):
+def check_codecs(prefix, directory, arch):
+    """Use only the DLLs and import libraries from one matching Release install."""
+    for folder, files in (("bin", CODEC_DLLS), ("lib", CODEC_LIBS),
+                          ("include", ("jconfig.h", "jpeglib.h", "tiffio.h", "tiffvers.h", "zlib.h"))):
+        for name in files:
+            path = prefix / folder / name
+            require(path.is_file(), f"Missing {path}")
+    for name in CODEC_DLLS:
+        shutil.copyfile(prefix / "bin" / name, directory / name)
+    subprocess.run(["cl.exe", "/nologo", "/MD", "/DZLIB_DLL", f"/I{prefix / 'include'}",
+                    Path(__file__).with_name("codec-check.c").resolve(), "/link", f"/MACHINE:{arch}",
+                    *(prefix / "lib" / name for name in CODEC_LIBS)], cwd=directory, check=True)
+    subprocess.run([directory / "codec-check.exe"], cwd=directory, check=True, timeout=60)
+
+
+def check_imports(directory):
+    for binary, expected in (("libdjvulibre.dll", {"jpeg62.dll"}),
+                             ("tiff.dll", {"jpeg62.dll", "libz.dll"}),
+                             ("ddjvu.exe", {"libdjvulibre.dll", "tiff.dll"}),
+                             ("cjb2.exe", {"libdjvulibre.dll", "tiff.dll"})):
+        output = subprocess.check_output(["dumpbin.exe", "/nologo", "/dependents", binary],
+                                         cwd=directory)
+        imports = {line.strip().lower().decode("ascii", "ignore") for line in output.splitlines()}
+        require(expected <= imports, f"{binary}: missing imports {sorted(expected - imports)}")
+
+
+def build(sources, defines, arch, config, directory, codecs=None):
     # The developer prompt selects the compiler. /MACHINE also checks the target at link time.
-    flags = ["/nologo", "/EHsc", "/DHAVE_NAMESPACES", "/wd4996",
+    flags = ["/nologo", "/EHsc", "/std:c++14", "/Zc:__cplusplus", "/DHAVE_NAMESPACES", "/wd4996",
              "/wd4251", "/wd4275", f"/I{ROOT}", f"/I{ROOT / 'libdjvu'}", f"/I{ROOT / 'tools'}"]
     flags += ["/MDd", "/Od", "/Z7"] if config == "Debug" else ["/MD", "/O2"]
-    for name in ("libdjvulibre", "cjb2", "ddjvu"):
+    if codecs:
+        check_codecs(codecs, directory, arch)
+        flags += [f"/I{codecs / 'include'}", "/DNEED_JPEG_DECODER", "/DHAVE_TIFF"]
+    targets = ("libdjvulibre", *sorted(set(sources) - {"libdjvulibre"})) if codecs else CORE
+    for name in targets:
         dll = name == "libdjvulibre"
         settings = defines[name, config] + (["/LD"] if dll else [])
         output = name + (".dll" if dll else ".exe")
-        libs = ["advapi32.lib", "user32.lib"] if dll else ["libdjvulibre.lib"]
+        libs = ["advapi32.lib", "user32.lib"] if dll else ["libdjvulibre.lib", "setargv.obj"]
+        if codecs and name in CORE:
+            libs.append(codecs / "lib" / ("jpeg.lib" if dll else "tiff.lib"))
         command = ["cl.exe", *flags, *settings, f"/Fe{output}", *sources[name],
                    "/link", f"/MACHINE:{arch}", *libs]
         subprocess.run(command, cwd=directory, check=True)
@@ -131,8 +191,10 @@ def build_core(sources, defines, arch, config, directory):
                                       cwd=directory)
     for symbol in (b"miniexp_lstring", b"miniexp_to_lstr"):
         require(re.search(rb"\b_?" + symbol + rb"\b", exports), f"Missing export {symbol.decode()}")
-    smoke_test(directory)
-    print(f"{config} {arch}: DLL, cjb2, ddjvu and PBM round trip passed")
+    if codecs:
+        check_imports(directory)
+    smoke_test(directory, bool(codecs))
+    print(f"{config} {arch}: DLL, {len(targets) - 1} tools and round trips passed")
 
 
 def main():
@@ -140,10 +202,18 @@ def main():
     parser.add_argument("--with-dependencies", action="store_true",
                         help="also check local JPEG, TIFF and zlib source files")
     parser.add_argument("--build", choices=["x86", "x64"],
-                        help="build Debug and Release in a matching VS developer prompt")
+                        help="build in a matching VS developer prompt")
+    parser.add_argument("--codecs", type=Path, metavar="PREFIX",
+                        help="build all Release tools with installed JPEG, TIFF and zlib")
+    parser.add_argument("--output", type=Path, metavar="DIR",
+                        help="new directory for the tested --codecs binaries")
     parser.add_argument("--sdk", type=Path, metavar="ZIP",
                         help="also test and package the x64 Release DLL with CPython")
     args = parser.parse_args()
+    if args.codecs or args.output:
+        require(args.build and args.codecs and args.output and not args.sdk and
+                not args.with_dependencies, "Use --build ARCH --codecs PREFIX --output DIR")
+        require(not args.output.exists(), f"Refusing to overwrite {args.output}")
     if args.sdk:
         require(args.build == "x64", "--sdk requires --build x64")
         require(sys.maxsize > 2**32 and sys.implementation.name == "cpython",
@@ -154,9 +224,15 @@ def main():
         require(os.name == "nt" and shutil.which("cl.exe") and
                 os.environ.get("VSCMD_ARG_TGT_ARCH") == args.build,
                 f"Run from the {args.build} Visual Studio Native Tools Command Prompt")
-        for config in CONFIGS:
+        for config in (("Release",) if args.codecs else CONFIGS):
             with tempfile.TemporaryDirectory(prefix="djvulibre-") as tmp:
-                build_core(sources, defines, args.build, config, Path(tmp))
+                build(sources, defines, args.build, config, Path(tmp),
+                      args.codecs.resolve() if args.codecs else None)
+                if args.codecs:
+                    args.output.mkdir()
+                    for name in (*CODEC_DLLS, "libdjvulibre.dll", "libdjvulibre.lib",
+                                 *(key + ".exe" for key in sources if key != "libdjvulibre")):
+                        shutil.copyfile(Path(tmp) / name, args.output / name)
                 if args.sdk and config == "Release":
                     subprocess.run([sys.executable, Path(__file__).with_name("windows-sdk.py"),
                                     "--msvc", tmp, "--python-sdk", sys.base_prefix,

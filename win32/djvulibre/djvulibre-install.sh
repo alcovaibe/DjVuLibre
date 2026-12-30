@@ -1,15 +1,34 @@
 #!/bin/sh
-# Stage the historical x86 Qt 5 package for the master2 NSIS builder.
+# Stage matching DjVuLibre and DjView builds for the master2 NSIS builder.
 set -eu
 
-c=/c
-qtdir=${QTDIR:-$c/Qt/5.15.1/msvc2019}
+arch=${DJVU_ARCH:-x86}
+case "$arch" in
+    x86) sslver=3 ;;
+    x64) sslver=3-x64 ;;
+    *) echo "DJVU_ARCH must be x86 or x64" >&2; exit 1 ;;
+esac
+qtdir=${QTDIR:?Set QTDIR to the Qt installation used by DjView}
+msredist=${VCREDIST:?Set VCREDIST to the matching VC_redist installer}
 djdir=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 dwdir=${DJVU_RELEASE:-$djdir/win32/djvulibre/Release}
 djsrc=${DJVIEW_SRC:-$HOME/djvu/djvulibre-djview/src}
-msvc="$c/Program Files/Microsoft Visual Studio/2019/Community/VC"
-msredist=${VCREDIST:-$msvc/Redist/MSVC/14.23.27820/vcredist_x86.exe}
-ssldir=${OPENSSL_BIN:-$c/Qt/Tools/OpenSSL/win_x86_pre}
+
+# A stale DLL from the other build is enough to make selection ambiguous.
+reject_mixed_pairs() {
+    if { test -f "$2/$3" || test -f "$2/$4"; } &&
+       { test -f "$2/$5" || test -f "$2/$6"; }; then
+        echo "Mixed $1 inputs in $2. Supply one matching DLL pair." >&2
+        exit 1
+    fi
+}
+if test "$arch" = x86; then
+    reject_mixed_pairs codecs "$dwdir" libjpeg.dll libtiff.dll jpeg62.dll tiff.dll
+    if test -n "${OPENSSL_BIN:-}"; then
+        reject_mixed_pairs OpenSSL "$OPENSSL_BIN" libssl-1_1.dll libcrypto-1_1.dll \
+            libssl-3.dll libcrypto-3.dll
+    fi
+fi
 
 target=${1:-$HOME/djvu/DjVuLibre}
 # Never mix an earlier build, logs or unrelated files into the removal list.
@@ -21,44 +40,44 @@ for name in bzz c44 cjb2 cpaldjvu csepdjvu ddjvu djvm djvmcvt djvudump \
 do
     cp "$dwdir/$name.exe" "$target/"
 done
-for name in libdjvulibre libjpeg libtiff libz; do
-    cp "$dwdir/$name.dll" "$target/"
-done
-for name in Qt5Core Qt5Gui Qt5Widgets Qt5Network Qt5OpenGL Qt5PrintSupport; do
-    cp "$qtdir/bin/$name.dll" "$target/"
-done
-for group in platforms styles imageformats; do
-    dest="$target/plugins/$group"
-    mkdir -p "$dest"
-    for plugin in "$qtdir/plugins/$group/"*.dll; do
-        # Debug plugins have a matching release file without the final d.
-        case "$plugin" in
-            */imageformats/qsvg*) continue ;;
-            *d.dll) if test -f "${plugin%d.dll}.dll"; then continue; fi ;;
-        esac
-        cp "$plugin" "$dest/"
-    done
-done
-printf '[Paths]\n' > "$target/qt.conf"
-cp "$msredist" "$target/vcredist_x86.exe"
-cp "$ssldir/"lib*-1_1.dll "$target/"
-find "$target" -name '*.dll' -exec chmod 0755 {} +
-
-mkdir -p "$target/share" "$target/include/libdjvu" "$target/doc"
-cp -R "$djdir/share/djvu" "$target/share/"
-cp "$dwdir/libdjvulibre.lib" "$target/"
-cp "$djdir/libdjvu/miniexp.h" "$djdir/libdjvu/ddjvuapi.h" "$target/include/libdjvu/"
-
 if test -r "$dwdir/djview.exe"; then
     cp "$dwdir/djview.exe" "$target/"
 else
     cp "$djsrc/release/djview.exe" "$target/"
 fi
-(cd "$djsrc" && "$qtdir/bin/lrelease" djview.pro)
+# Qt selects plugins using the viewer's actual module imports.
+"$qtdir/bin/windeployqt" --release --no-compiler-runtime --no-translations \
+    --dir "$target" --plugindir "$target/plugins" "$target/djview.exe"
+test -r "$target/plugins/platforms/qwindows.dll"
+printf '[Paths]\nPlugins=plugins\n' > "$target/qt.conf"
+if test -n "${OPENSSL_BIN:-}"; then
+    if test "$arch" = x86 && test -f "$target/Qt5Core.dll" &&
+       test ! -f "$OPENSSL_BIN/libssl-3.dll"; then
+        sslver=1_1
+    fi
+    cp "$OPENSSL_BIN/libssl-$sslver.dll" "$OPENSSL_BIN/libcrypto-$sslver.dll" "$target/"
+fi
+
+cp "$dwdir/libdjvulibre.dll" "$dwdir/libdjvulibre.lib" "$dwdir/libz.dll" "$target/"
+if test "$arch" = x86 && test ! -f "$dwdir/jpeg62.dll"; then
+    cp "$dwdir/libjpeg.dll" "$dwdir/libtiff.dll" "$target/"
+else
+    cp "$dwdir/jpeg62.dll" "$dwdir/tiff.dll" "$target/"
+fi
+cp "$msredist" "$target/vcredist_$arch.exe"
+find "$target" -name '*.dll' -exec chmod 0755 {} +
+
+mkdir -p "$target/share" "$target/include/libdjvu" "$target/doc"
+cp -R "$djdir/share/djvu" "$target/share/"
+cp "$djdir/libdjvu/miniexp.h" "$djdir/libdjvu/ddjvuapi.h" "$target/include/libdjvu/"
+if test -z "${DJVIEW_TRANSLATIONS:-}"; then
+    (cd "$djsrc" && "$qtdir/bin/lrelease" djview.pro)
+fi
 translations="$target/share/djvu/djview4"
 mkdir -p "$translations"
-cp "$djsrc/"*.qm "$translations/"
-for qm in "$qtdir/translations/"qt_*.qm; do
+cp "${DJVIEW_TRANSLATIONS:-$djsrc}/"*.qm "$translations/"
+for qm in "$qtdir/translations/"qt_*.qm "$qtdir/translations/"qtbase_*.qm; do
+    test -f "$qm" || continue
     case "$qm" in */qt_help_*) continue ;; esac
     cp "$qm" "$translations/"
 done
