@@ -234,7 +234,8 @@ pdf_scalar(const unsigned char **cursor, const unsigned char *end)
   if (c < 0xc2 || c > 0xf4)
     return 0xfffd;
   int count = (c < 0xe0) ? 1 : (c < 0xf0) ? 2 : 3;
-  unsigned int minimum = count == 1 ? 0x80 : count == 2 ? 0x800 : 0x10000;
+  static const unsigned int minimum[] = {0, 0x80, 0x800, 0x10000};
+  const unsigned int lower = minimum[count];
   c &= 0x3f >> count;
   while (count--)
     {
@@ -242,7 +243,7 @@ pdf_scalar(const unsigned char **cursor, const unsigned char *end)
         return 0xfffd;
       c = (c << 6) | (*(*cursor)++ & 0x3f);
     }
-  if (c < minimum || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff)
+  if (c < lower || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff)
     return 0xfffd;
   return c;
 }
@@ -379,22 +380,9 @@ inform(ddjvu_page_t *page, int pageno)
 
 
 #if HAVE_TIFF
-/* PDF uses the same encoder for its temporary TIFF. The first available
-   codec wins, except that raw output suppresses all compression. */
 static int
-select_tiff_compression(ddjvu_format_style_t style, char format, int quality)
+select_lossless_compression(char format, int quality)
 {
-  if (quality >= 1000)
-    return COMPRESSION_NONE;
-# ifdef CCITT_SUPPORT
-  if (style == DDJVU_FORMAT_MSBTOLSB && TIFFFindCODEC(COMPRESSION_CCITT_T6))
-    return COMPRESSION_CCITT_T6;
-# endif
-# ifdef JPEG_SUPPORT
-  if (style != DDJVU_FORMAT_MSBTOLSB && quality > 0 && quality <= 100
-      && TIFFFindCODEC(COMPRESSION_JPEG))
-    return COMPRESSION_JPEG;
-# endif
 # ifdef ZIP_SUPPORT
   // Use the standard Deflate tag for the private PDF intermediate.
   // Keep the historical tag in TIFF files requested by the caller.
@@ -413,6 +401,25 @@ select_tiff_compression(ddjvu_format_style_t style, char format, int quality)
     return COMPRESSION_PACKBITS;
 # endif
   return COMPRESSION_NONE;
+}
+
+/* PDF uses the same encoder for its temporary TIFF. The first available
+   codec wins, except that raw output suppresses all compression. */
+static int
+select_tiff_compression(ddjvu_format_style_t style, char format, int quality)
+{
+  if (quality >= 1000)
+    return COMPRESSION_NONE;
+# ifdef CCITT_SUPPORT
+  if (style == DDJVU_FORMAT_MSBTOLSB && TIFFFindCODEC(COMPRESSION_CCITT_T6))
+    return COMPRESSION_CCITT_T6;
+# endif
+# ifdef JPEG_SUPPORT
+  if (style != DDJVU_FORMAT_MSBTOLSB && quality > 0 && quality <= 100
+      && TIFFFindCODEC(COMPRESSION_JPEG))
+    return COMPRESSION_JPEG;
+# endif
+  return select_lossless_compression(format, quality);
 }
 #endif
 
@@ -538,25 +545,10 @@ write_tiff(char *image, int rowsize, ddjvu_rect_t rrect,
 #endif
 
 
-void
-render(ddjvu_page_t *page, int pageno)
+static ddjvu_rect_t
+page_rect(int iw, int ih, int dpi)
 {
   ddjvu_rect_t prect;
-  ddjvu_rect_t rrect;
-  ddjvu_format_style_t style;
-  ddjvu_render_mode_t mode;
-  ddjvu_format_t *fmt;
-  int iw = ddjvu_page_get_width(page);
-  int ih = ddjvu_page_get_height(page);
-  int dpi = ddjvu_page_get_resolution(page);
-  ddjvu_page_type_t type = ddjvu_page_get_type(page);
-  char *image = 0;
-  char white = (char)0xFF;
-  int rowsize;
-#if HAVE_TIFF
-  int compression = COMPRESSION_NONE;
-#endif
-  
   /* Process size specification */
   prect.x = 0;
   prect.y = 0;
@@ -590,12 +582,18 @@ render(ddjvu_page_t *page, int pageno)
     {
       double dw = (double)iw / prect.w;
       double dh = (double)ih / prect.h;
-      if (dw > dh) 
+      if (dw > dh)
         prect.h = (int)(ih / dw);
       else
         prect.w = (int)(iw / dh);
     }
+  return prect;
+}
 
+static ddjvu_rect_t
+segment_rect(ddjvu_rect_t prect)
+{
+  ddjvu_rect_t rrect;
   /* Process segment specification */
   rrect = prect;
   if (flag_segment > 0)
@@ -606,69 +604,113 @@ render(ddjvu_page_t *page, int pageno)
       if (rrect.y < 0)
         rrect.y = prect.h - rrect.h + rrect.y;
     }
+  return rrect;
+}
 
-  /* Process mode specification */
-  mode = DDJVU_RENDER_COLOR;
-  if (flag_mode == 'f')
-    mode = DDJVU_RENDER_FOREGROUND;
-  else if (flag_mode == 'b')
-    mode = DDJVU_RENDER_BACKGROUND;
-  else if (flag_mode == 'c')
-    mode = DDJVU_RENDER_COLOR;
-  else if (flag_mode == 'k')
-    mode = DDJVU_RENDER_BLACK;
-  else if (flag_mode == 's')
-    mode = DDJVU_RENDER_MASKONLY;
-  else if (flag_format == 'r' || flag_format == '4')
-    mode = DDJVU_RENDER_BLACK;
-
-  /* Determine output pixel format and compression */
-  style = DDJVU_FORMAT_RGB24;
-  if (mode==DDJVU_RENDER_BLACK ||
-      mode==DDJVU_RENDER_MASKONLY ||
-      (mode==DDJVU_RENDER_COLOR && type==DDJVU_PAGETYPE_BITONAL))
+static ddjvu_render_mode_t
+render_mode(void)
+{
+  switch (flag_mode)
     {
-      style = DDJVU_FORMAT_GREY8;
-      if ((int)prect.w == iw && (int)prect.h == ih)
-        style = DDJVU_FORMAT_MSBTOLSB;
-    }
-  switch(flag_format)
-    {
-    case 'f':
-    case 't':
-#if HAVE_TIFF
-      compression = select_tiff_compression(style, flag_format, flag_quality);
-      break;
-#endif
-    case '4':
-      style = DDJVU_FORMAT_MSBTOLSB; 
-      break;
-    case 'r': 
-    case '5':
-      style = DDJVU_FORMAT_GREY8;    
-      break;
-    case '6':
-      style = DDJVU_FORMAT_RGB24;   
-      break;
+    case 'f': return DDJVU_RENDER_FOREGROUND;
+    case 'b': return DDJVU_RENDER_BACKGROUND;
+    case 'c': return DDJVU_RENDER_COLOR;
+    case 'k': return DDJVU_RENDER_BLACK;
+    case 's': return DDJVU_RENDER_MASKONLY;
     default:
-      break;
+      return flag_format == 'r' || flag_format == '4'
+             ? DDJVU_RENDER_BLACK : DDJVU_RENDER_COLOR;
     }
+}
+
+static ddjvu_format_style_t
+pixel_style(ddjvu_render_mode_t mode, ddjvu_page_type_t type, int full_size)
+{
+  switch (flag_format)
+    {
+    case '4': return DDJVU_FORMAT_MSBTOLSB;
+    case 'r':
+    case '5': return DDJVU_FORMAT_GREY8;
+    case '6': return DDJVU_FORMAT_RGB24;
+    default:
+      if (mode == DDJVU_RENDER_BLACK || mode == DDJVU_RENDER_MASKONLY ||
+          (mode == DDJVU_RENDER_COLOR && type == DDJVU_PAGETYPE_BITONAL))
+        return full_size ? DDJVU_FORMAT_MSBTOLSB : DDJVU_FORMAT_GREY8;
+      return DDJVU_FORMAT_RGB24;
+    }
+}
+
+static void
+write_pnm(char *image, int rowsize, ddjvu_rect_t rrect, ddjvu_format_style_t style)
+{
+  int i;
+  char *s = image;
+  if (style == DDJVU_FORMAT_MSBTOLSB) {
+    if (flag_verbose)
+      fprintf(stderr,i18n("Producing PBM file.\n"));
+    fprintf(fout,"P4\n%d %d\n", rrect.w, rrect.h);
+  } else if (style == DDJVU_FORMAT_GREY8) {
+    if (flag_verbose)
+      fprintf(stderr,i18n("Producing PGM file.\n"));
+    fprintf(fout,"P5\n%d %d\n255\n", rrect.w, rrect.h);
+  } else {
+    if (flag_verbose)
+      fprintf(stderr,i18n("Producing PPM file.\n"));
+    fprintf(fout,"P6\n%d %d\n255\n", rrect.w, rrect.h);
+  }
+  for (i=0; i<(int)rrect.h; i++,s+=rowsize)
+    if (fwrite(s, 1, rowsize, fout) < (size_t)rowsize)
+      die(i18n("writing pnm file: %s"), strerror(errno));
+}
+
+static int
+row_size(ddjvu_format_style_t style, unsigned int width)
+{
+  if (style == DDJVU_FORMAT_MSBTOLSB)
+    return (width + 7) / 8;
+  if (style == DDJVU_FORMAT_GREY8)
+    return width;
+  return width * 3;
+}
+
+static char *
+allocate_image(int rowsize, unsigned int height, int pageno)
+{
+  char *image;
+  size_t bufsize = (size_t)rowsize * height;
+  if (bufsize / rowsize != height)
+    die(i18n("Integer overflow when allocating image buffer for page %d"), pageno);
+  if (! (image = (char*)malloc(bufsize)))
+    die(i18n("Cannot allocate image buffer for page %d"), pageno);
+  return image;
+}
+
+void
+render(ddjvu_page_t *page, int pageno)
+{
+  int iw = ddjvu_page_get_width(page);
+  int ih = ddjvu_page_get_height(page);
+  int dpi = ddjvu_page_get_resolution(page);
+  ddjvu_page_type_t type = ddjvu_page_get_type(page);
+  ddjvu_rect_t prect = page_rect(iw, ih, dpi);
+  ddjvu_rect_t rrect = segment_rect(prect);
+  ddjvu_render_mode_t mode = render_mode();
+  int full_size = (int)prect.w == iw && (int)prect.h == ih;
+  ddjvu_format_style_t style = pixel_style(mode, type, full_size);
+  int rowsize = row_size(style, rrect.w);
+  char white = style == DDJVU_FORMAT_MSBTOLSB ? 0 : (char)0xff;
+  char *image;
+  ddjvu_format_t *fmt;
+#if HAVE_TIFF
+  int compression = COMPRESSION_NONE;
+  if (flag_format == 'f' || flag_format == 't')
+    compression = select_tiff_compression(style, flag_format, flag_quality);
+#endif
   if (! (fmt = ddjvu_format_create(style, 0, 0)))
     die(i18n("Cannot determine pixel style for page %d"), pageno);
   ddjvu_format_set_row_order(fmt, 1);
   /* Allocate buffer */
-  if (style == DDJVU_FORMAT_MSBTOLSB) {
-    white = 0x00;
-    rowsize = (rrect.w + 7) / 8; 
-  } else if (style == DDJVU_FORMAT_GREY8)
-    rowsize = rrect.w;
-  else
-    rowsize = rrect.w * 3;
-  size_t bufsize = (size_t)rowsize * rrect.h;
-  if (bufsize / rowsize != rrect.h)
-    die(i18n("Integer overflow when allocating image buffer for page %d"), pageno);
-  if (! (image = (char*)malloc(bufsize)))
-    die(i18n("Cannot allocate image buffer for page %d"), pageno);
+  image = allocate_image(rowsize, rrect.h, pageno);
 
   /* Render */
   timingdata[2] = ticks();
@@ -680,36 +722,11 @@ render(ddjvu_page_t *page, int pageno)
       fprintf(stderr,"Rendering time: %5ld ms\n",
 	      timingdata[3] - timingdata[2] );
 
-  /* Output */
   switch (flag_format)
     {
-      /* -------------- PNM output */
     default:
-    case '4':
-    case '5':
-    case '6':
-      {
-        int i;
-        char *s = image;
-        if (style == DDJVU_FORMAT_MSBTOLSB) {
-          if (flag_verbose) 
-            fprintf(stderr,i18n("Producing PBM file.\n"));
-          fprintf(fout,"P4\n%d %d\n", rrect.w, rrect.h);
-        } else if (style == DDJVU_FORMAT_GREY8) {
-          if (flag_verbose) 
-            fprintf(stderr,i18n("Producing PGM file.\n"));
-          fprintf(fout,"P5\n%d %d\n255\n", rrect.w, rrect.h);
-        } else {
-          if (flag_verbose) 
-            fprintf(stderr,i18n("Producing PPM file.\n"));
-          fprintf(fout,"P6\n%d %d\n255\n", rrect.w, rrect.h);
-        }
-        for (i=0; i<(int)rrect.h; i++,s+=rowsize)
-          if (fwrite(s, 1, rowsize, fout) < (size_t)rowsize)
-            die(i18n("writing pnm file: %s"), strerror(errno));
-        break;
-      }
-      /* -------------- RLE output */
+      write_pnm(image, rowsize, rrect, style);
+      break;
     case 'r':
       write_rle(image, rowsize, rrect);
       break;
@@ -733,76 +750,85 @@ render(ddjvu_page_t *page, int pageno)
 
 
 
-void 
+static const char *
+output_path(int pageno)
+{
+  if (!flag_eachpage || pageno <= 0)
+    return outputfilename;
+#if HAVE_SNPRINTF
+  snprintf(pagefilename, pagefilenamesz, outputfilename, pageno);
+#else
+  sprintf(pagefilename, outputfilename, pageno);
+#endif
+  return pagefilename;
+}
+
+static void
+open_tiff(const char *filename)
+{
+#if HAVE_TIFF
+  if (tiff)
+    {
+      if (! TIFFWriteDirectory(tiff))
+        die(i18n("Problem writing TIFF directory."));
+    }
+  else
+    {
+      if (! strcmp(filename,"-"))
+        die(i18n("TIFF output requires a valid output file name."));
+      if (! (tiff = TIFFOpen(filename, "w")))
+        die(i18n("Cannot open output tiff file '%s'."), filename);
+    }
+#else
+  die(i18n("TIFF output is not compiled"));
+#endif
+}
+
+static void
+open_pdf(const char *filename)
+{
+#if HAVE_TIFF2PDF
+  if (tiff)
+    {
+      if (! TIFFWriteDirectory(tiff))
+        die(i18n("Problem writing directory in temporary TIFF file."));
+    }
+  else
+    {
+      if (! strcmp(filename,"-"))
+        die(i18n("PDF output requires a valid output file name."));
+      if (! (tempfilename = (char*)malloc(strlen(outputfilename) + 8)))
+        die(i18n("Out of memory."));
+      strcpy(tempfilename, outputfilename);
+      strcat(tempfilename, ".XXXXXX");
+      tiff = 0;
+# ifdef _WIN32
+      if (_mktemp(tempfilename))
+        tiff = TIFFOpen(tempfilename,"w");
+# elif HAVE_MKSTEMP
+      if ((tiffd = mkstemp(tempfilename)) >= 0)
+        tiff = TIFFFdOpen(tiffd, tempfilename, "w");
+# else
+      if (mktemp(tempfilename))
+        if ((tiffd = open(tempfilename, O_RDWR|O_CREAT)) >= 0)
+          tiff = TIFFFdOpen(tiffd, tempfilename, "w");
+# endif
+      if (! tiff)
+        die(i18n("Cannot create temporary TIFF file '%s'."), tempfilename);
+    }
+#else
+  die(i18n("PDF output is not compiled"));
+#endif
+}
+
+void
 openfile(int pageno)
 {
-  /* Compute filename */
-  const char *filename = outputfilename;
-  if (flag_eachpage)
-    {
-#if HAVE_SNPRINTF
-      snprintf(pagefilename, pagefilenamesz, filename, pageno);
-#else
-      sprintf(pagefilename, filename, pageno);
-#endif
-      filename = pagefilename;
-    }
-  
-  /* Open */
-  if (flag_format == 't') /* tiff file */
-    { 
-#if HAVE_TIFF
-      if (tiff) 
-        {
-          if (! TIFFWriteDirectory(tiff))
-            die(i18n("Problem writing TIFF directory."));
-        }
-      else
-        {
-          if (! strcmp(filename,"-"))
-            die(i18n("TIFF output requires a valid output file name."));
-          if (! (tiff = TIFFOpen(filename, "w")))
-            die(i18n("Cannot open output tiff file '%s'."), filename);
-        }
-#else
-      die(i18n("TIFF output is not compiled"));
-#endif
-    }
-  else if (flag_format == 'f') /* temporary tiff, later converted to pdf */
-    {
-#if HAVE_TIFF2PDF
-      if (tiff) 
-        {
-          if (! TIFFWriteDirectory(tiff))
-            die(i18n("Problem writing directory in temporary TIFF file."));
-        }
-      else
-        {
-          if (! strcmp(filename,"-"))
-            die(i18n("PDF output requires a valid output file name."));
-          if (! (tempfilename = (char*)malloc(strlen(outputfilename) + 8)))
-            die(i18n("Out of memory."));
-          strcpy(tempfilename, outputfilename);
-          strcat(tempfilename, ".XXXXXX");
-          tiff = 0;
-# ifdef _WIN32
-          if (_mktemp(tempfilename))
-            tiff = TIFFOpen(tempfilename,"w");
-# elif HAVE_MKSTEMP
-          if ((tiffd = mkstemp(tempfilename)) >= 0)
-            tiff = TIFFFdOpen(tiffd, tempfilename, "w");
-# else
-          if (mktemp(tempfilename))
-            if ((tiffd = open(tempfilename, O_RDWR|O_CREAT)) >= 0)
-              tiff = TIFFFdOpen(tiffd, tempfilename, "w");
-# endif
-          if (! tiff)
-            die(i18n("Cannot create temporary TIFF file '%s'."), tempfilename);
-        }
-#else
-      die(i18n("PDF output is not compiled"));
-#endif
-    } 
+  const char *filename = output_path(pageno);
+  if (flag_format == 't')
+    open_tiff(filename);
+  else if (flag_format == 'f')
+    open_pdf(filename);
   else if (! fout) /* file output */
     {
       if (! strcmp(filename,"-")) {
@@ -817,71 +843,63 @@ openfile(int pageno)
     }
 }
 
+#if HAVE_TIFF2PDF
+static void
+finish_pdf(const char *filename)
+{
+  const char *args[3];
+  if (! TIFFFlush(tiff))
+    die(i18n("Error while flushing TIFF file."));
+  if (flag_verbose)
+    fprintf(stderr,i18n("Converting temporary TIFF to PDF.\n"));
+#ifndef _WIN32
+  if (tiffd >= 0)
+    {
+      int fd = dup(tiffd);
+      TIFFClose(tiff);
+      close(tiffd);
+      tiffd = fd;
+      lseek(tiffd, 0, SEEK_SET);
+      if (! (tiff = TIFFFdOpen(tiffd, tempfilename, "r")))
+        die(i18n("Cannot reopen temporary TIFF file '%s'."), tempfilename);
+    }
+  else
+#endif
+    {
+      TIFFClose(tiff);
+      if (!(tiff = TIFFOpen(tempfilename, "r")))
+        die(i18n("Cannot reopen temporary TIFF file '%s'."), tempfilename);
+    }
+  // Convert
+  if (! (fout = fopen(filename, "wb")))
+    die(i18n("Cannot open output file '%s'."), filename);
+  args[0] = programname;
+  args[1] = "-o";
+  args[2] = filename;
+  if (tiff2pdf(tiff, fout, 3, args, flag_pdftext ? pdf_write_text : 0)
+      != EXIT_SUCCESS || pdf_head)
+    die(i18n("Error occurred while creating PDF file."));
+  TIFFClose(tiff);
+  tiff = 0;
+#ifndef _WIN32
+  close(tiffd);
+  tiffd = -1;
+#endif
+  remove(tempfilename);
+  free(tempfilename);
+  tempfilename = 0;
+}
+#endif
+
 void
 closefile(int pageno)
 {
   /* Do not close when generating a single file */
-  if (pageno > 0 && ! flag_eachpage)
+  if (pageno > 0 && !flag_eachpage)
     return;
-
-  /* Compute filename */
-  const char *filename = outputfilename;
-  if (flag_eachpage && pageno > 0)
-    {
-#if HAVE_SNPRINTF
-      snprintf(pagefilename, pagefilenamesz, filename, pageno);
-#else
-      sprintf(pagefilename, filename, pageno);
-#endif
-      filename = pagefilename;
-    }
-
-  /* Close temporary tiff and generate pdf */
 #if HAVE_TIFF2PDF
   if (tiff && tempfilename)
-    {
-      const char *args[3];
-      if (! TIFFFlush(tiff))
-        die(i18n("Error while flushing TIFF file."));
-      if (flag_verbose)
-        fprintf(stderr,i18n("Converting temporary TIFF to PDF.\n"));
-#ifndef _WIN32
-      if (tiffd >= 0)
-        {
-          int fd = dup(tiffd);
-          TIFFClose(tiff);
-          close(tiffd);
-          tiffd = fd;
-          lseek(tiffd, 0, SEEK_SET);
-          if (! (tiff = TIFFFdOpen(tiffd, tempfilename, "r")))
-            die(i18n("Cannot reopen temporary TIFF file '%s'."), tempfilename);
-        }
-      else
-#endif
-        {
-          TIFFClose(tiff);
-          if (!(tiff = TIFFOpen(tempfilename, "r")))
-            die(i18n("Cannot reopen temporary TIFF file '%s'."), tempfilename);
-        }
-      // Convert
-      if (! (fout = fopen(filename, "wb")))
-        die(i18n("Cannot open output file '%s'."), filename);
-      args[0] = programname;
-      args[1] = "-o";
-      args[2] = filename;
-      if (tiff2pdf(tiff, fout, 3, args, flag_pdftext ? pdf_write_text : 0)
-          != EXIT_SUCCESS || pdf_head)
-        die(i18n("Error occurred while creating PDF file."));
-      TIFFClose(tiff);
-      tiff = 0;
-#ifndef _WIN32
-      close(tiffd);
-      tiffd = -1;
-#endif
-      remove(tempfilename);
-      free(tempfilename);
-      tempfilename = 0;
-    }
+    finish_pdf(output_path(pageno));
 #endif
   /* Close tiff */
 #if HAVE_TIFF
@@ -926,13 +944,6 @@ dopage(int pageno)
         exit(10);
     }
   timingdata[1] = ticks();
-  /* Create filename */
-  if (flag_eachpage)
-    {
-      
-    }
-
-
   /* Render */
   openfile(pageno);
   inform(page, pageno);
@@ -947,6 +958,42 @@ dopage(int pageno)
 
 
 
+static void
+visit_range(int start_page, int end_page, int max_page, void (*dopage)(int))
+{
+  int pageno;
+  if (end_page <= 0)
+    end_page = 1;
+  if (start_page <= 0)
+    start_page = 1;
+  if (end_page > max_page)
+    end_page = max_page;
+  if (start_page > max_page)
+    start_page = max_page;
+  if (start_page <= end_page)
+    for(pageno=start_page; pageno<=end_page; pageno++)
+      (*dopage)(pageno);
+  else
+    for(pageno=start_page; pageno>=end_page; pageno--)
+      (*dopage)(pageno);
+}
+
+static int
+read_page_number(char **cursor, int max_page, int *number)
+{
+  char *p = *cursor;
+  if (*p >= '0' && *p <= '9')
+    *number = strtol(p, cursor, 10);
+  else if (*p == '$')
+    {
+      *number = max_page;
+      *cursor = p + 1;
+    }
+  else
+    return 0;
+  return 1;
+}
+
 void
 parse_pagespec(const char *s, int max_page, void (*dopage)(int))
 {
@@ -956,7 +1003,6 @@ parse_pagespec(const char *s, int max_page, void (*dopage)(int))
   int both = 1;
   int start_page = 1;
   int end_page = max_page;
-  int pageno;
   char *p = (char*)s;
   while (*p)
     {
@@ -965,18 +1011,9 @@ parse_pagespec(const char *s, int max_page, void (*dopage)(int))
         p += 1;
       if (! *p)
         break;
-      if (*p>='0' && *p<='9') {
-        end_page = strtol(p, &p, 10);
-        spec = 1;
-      } else if (*p=='$') {
-        spec = 1;
-        end_page = max_page;
-        p += 1;
-      } else if (both) {
-        end_page = 1;
-      } else {
-        end_page = max_page;
-      }
+      spec = read_page_number(&p, max_page, &end_page);
+      if (!spec)
+        end_page = both ? 1 : max_page;
       while (*p==' ')
         p += 1;
       if (both) {
@@ -988,28 +1025,13 @@ parse_pagespec(const char *s, int max_page, void (*dopage)(int))
         }
       }
       both = 1;
-      while (*p==' ')
-        p += 1;
       if (*p && *p != ',')
         die(i18n(err), s);
       if (*p == ',')
         p += 1;
       if (! spec)
         die(i18n(err), s);
-      if (end_page <= 0)
-        end_page = 1;
-      if (start_page <= 0)
-        start_page = 1;
-      if (end_page > max_page)
-        end_page = max_page;
-      if (start_page > max_page)
-        start_page = max_page;
-      if (start_page <= end_page)
-        for(pageno=start_page; pageno<=end_page; pageno++)
-          (*dopage)(pageno);
-      else
-        for(pageno=start_page; pageno>=end_page; pageno--)
-          (*dopage)(pageno);
+      visit_range(start_page, end_page, max_page, dopage);
     }
   if (! spec)
     die(i18n(err), s);
@@ -1093,225 +1115,226 @@ usage()
 
 
 
-int 
-parse_option(int argc, char **argv, int i)
+static const char *errarg = I18N("option '-%s' needs no argument.");
+static const char *errnoarg = I18N("option '-%s' needs an argument.");
+static const char *errbadarg = I18N("valid arguments for option '-%s' %s.");
+static const char *errdupl = I18N("option '%s' specified multiple times.");
+static const char *errconfl = I18N("option '%s' conflicts with another option.");
+
+typedef struct {
+  const char *name;
+  char code;
+} option_value_t;
+
+static const option_value_t formats[] = {
+  {"pbm", '4'}, {"pgm", '5'}, {"ppm", '6'}, {"pnm", 'p'},
+  {"rle", 'r'}, {"tiff", 't'}, {"tif", 't'}, {"pdf", 'f'}, {0, 0}
+};
+
+static const option_value_t modes[] = {
+  {"color", 'c'}, {"black", 'k'}, {"mask", 's'}, {"stencil", 's'},
+  {"foreground", 'f'}, {"fg", 'f'}, {"background", 'b'}, {"bg", 'b'}, {0, 0}
+};
+
+static char
+parse_value(const char *opt, const char *arg, const option_value_t *values,
+            const char *choices)
 {
-  static const char *errarg = 
-    I18N("option '-%s' needs no argument.");
-  static const char *errnoarg = 
-    I18N("option '-%s' needs an argument.");
-  static const char *errbadarg = 
-    I18N("valid arguments for option '-%s' %s.");
-  static const char *errdupl = 
-    I18N("option '%s' specified multiple times.");
-  static const char *errconfl = 
-    I18N("option '%s' conflicts with another option.");
-  
-  char buf[32];
-  const char *s = argv[i];
-  const char *opt = s;
-  const char *arg = strchr(opt, '=');
+  for (; values->name; ++values)
+    if (!strcmp(arg, values->name))
+      return values->code;
+  die(i18n(errbadarg), opt, choices);
+  return 0;
+}
+
+static int
+parse_switch(const char *opt, const char *arg)
+{
+  static const struct {
+    const char *name;
+    int *flag;
+  } switches[] = {
+    {"v", &flag_verbose}, {"verbose", &flag_verbose}, {"pdftext", &flag_pdftext},
+    {"skip", &flag_skipcorrupted}, {"eachpage", &flag_eachpage}, {0, 0}
+  };
+  int i;
+  for (i = 0; switches[i].name; ++i)
+    if (!strcmp(opt, switches[i].name))
+      {
+        if (arg)
+          die(i18n(errarg), opt);
+        *switches[i].flag = 1;
+        return 1;
+      }
+  return 0;
+}
+
+static void
+parse_aspect(const char *opt, const char *arg)
+{
+  if (flag_aspect >= 0)
+    die(i18n(errdupl), opt);
+  if (!arg || !strcmp(arg, "no"))
+    flag_aspect = 1;
+  else if (!strcmp(arg, "yes"))
+    flag_aspect = 0;
+  else
+    die(i18n(errbadarg), opt, i18n("are 'yes' or 'no'"));
+}
+
+static void
+parse_quality(const char *opt, const char *arg)
+{
   char *end;
+  if (flag_quality >= 0)
+    die(i18n(errdupl), opt);
+  if (!arg)
+    flag_quality = 100;
+  else if (!strcmp(arg, "deflate") || !strcmp(arg, "zip"))
+    flag_quality = 900;
+  else if (!strcmp(arg, "lzw"))
+    flag_quality = 901;
+  else if (!strcmp(arg, "uncompressed") || !strcmp(arg, "raw"))
+    flag_quality = 1000;
+  else
+    {
+      flag_quality = strtol(arg, &end, 10);
+      if (*end || flag_quality < 25 || flag_quality > 150)
+        die(i18n(errbadarg), opt, i18n("an integer between 25 and 150"));
+    }
+}
 
-  /* Split argument */
-  if (*opt == '-')
-    opt += 1;
-  if (*opt == '-')
-    opt += 1;
-  if (arg) {
-    int l = arg - opt;
-    if (l > (int)sizeof(buf) - 1)
-      l = sizeof(buf) - 1;
-    strncpy(buf, opt, l);
-    buf[l] = 0;
-    opt = buf;
-    arg += 1;
-  }
-
-  /* Legacy options */
-  if (!strcmp(opt, "black") ||
-      !strcmp(opt, "foreground") ||              
-      !strcmp(opt, "background") ) 
+static void
+parse_dimensions(const char *opt, const char *arg, const char *original)
+{
+  char *end;
+  if (flag_subsample >= 0 || flag_scale >= 0 || flag_size >= 0)
+    die(i18n(errconfl), original);
+  if (!strcmp(opt, "scale"))
     {
-      arg = opt;
-      opt = "mode";
-    } 
-  else if (!strcmp(opt,"rle"))
-    {
-      arg = opt;
-      opt = "format";
-    }
-  else if (!strcmp(opt,"segment") ||
-           !strcmp(opt,"scale") ||
-           !strcmp(opt,"size") ||
-           !strcmp(opt,"page") ) 
-    {
-      if (!arg && i<argc-1)
-        if (argv[i+1][0]>='0' && argv[i+1][0]<='9')
-          arg = argv[++i];
-    }
-  else if (strtol(opt,&end,10) && !*end)
-    {
-      arg = opt;
-      opt = "subsample";
-    }
-  /* Parse options */
-  if (!strcmp(opt,"v") ||
-      !strcmp(opt,"verbose"))
-    {
-      if (arg) 
-        die(i18n(errarg), opt);
-      flag_verbose = 1;
-    }
-  else if (!strcmp(opt,"pdftext"))
-    {
-      if (arg)
-        die(i18n(errarg), opt);
-      flag_pdftext = 1;
-    }
-  else if (!strcmp(opt,"skip"))
-    {
-      if (arg) 
-        die(i18n(errarg), opt);
-      flag_skipcorrupted = 1;
-    }
-  else if (! strcmp(opt,"eachpage"))
-    {
-      if (arg) 
-        die(i18n(errarg), opt);
-      flag_eachpage = 1;
-    }
-  else if (!strcmp(opt,"scale"))
-    {
-      if (!arg) 
-        die(i18n(errnoarg), opt);
-      if (flag_subsample>=0 || flag_scale>=0 || flag_size>=0)
-        die(i18n(errconfl), s);
       flag_scale = strtol(arg, &end, 10);
       if (*end == '%')
         end++;
-      if (*end || flag_scale<1 || flag_scale>999)
+      if (*end || flag_scale < 1 || flag_scale > 999)
         die(i18n(errbadarg), opt, i18n("range from 1% to 999%"));
     }
-  else if (!strcmp(opt,"aspect"))
+  else if (!strcmp(opt, "size"))
     {
-      if (flag_aspect >= 0)
-        die(i18n(errdupl), opt);
-      if (!arg || !strcmp(arg,"no"))
-        flag_aspect = 1;
-      else if (!strcmp(arg,"yes"))
-        flag_aspect = 0;
-      else
-        die(i18n(errbadarg), opt, i18n("are 'yes' or 'no'"));
-    }
-  else if (!strcmp(opt,"size"))
-    {
-      if (!arg) 
-        die(i18n(errnoarg), opt);
-      if (flag_subsample>=0 || flag_scale>=0 || flag_size>=0)
-        die(i18n(errconfl), s);
       parse_geometry(arg, &info_size);
       if (info_size.x || info_size.y)
         die(i18n(errbadarg), opt, i18n("have the form <width>x<height>"));
       flag_size = 1;
     }
-  else if (!strcmp(opt,"subsample"))
+  else
     {
-      if (!arg) 
-        die(i18n(errnoarg), opt);
-      if (flag_subsample>=0 || flag_scale>=0 || flag_size>=0)
-        die(i18n(errconfl), s);
       flag_subsample = strtol(arg, &end, 10);
-      if (*end || flag_subsample<1)
-        die(i18n(errbadarg),opt,i18n("are positive integers"));
+      if (*end || flag_subsample < 1)
+        die(i18n(errbadarg), opt, i18n("are positive integers"));
     }
-  else if (!strcmp(opt,"segment"))
+}
+
+static void
+parse_selection(const char *opt, const char *arg, const char *original)
+{
+  if (!arg)
+    die(i18n(errnoarg), opt);
+  if (!strcmp(opt, "segment"))
     {
-      if (!arg) 
-        die(i18n(errnoarg), opt);
       if (flag_segment)
         die(i18n(errdupl), opt);
       parse_geometry(arg, &info_segment);
       flag_segment = 1;
     }
-  else if (!strcmp(opt,"format"))
+  else if (!strcmp(opt, "format"))
     {
-      if (!arg) 
-        die(i18n(errnoarg), opt);
       if (flag_format)
         die(i18n(errdupl), opt);
-      if (!strcmp(arg,"pbm"))
-        flag_format='4';
-      else if (!strcmp(arg,"pgm"))
-        flag_format='5';
-      else if (!strcmp(arg,"ppm"))
-        flag_format='6';
-      else if (!strcmp(arg,"pnm"))
-        flag_format='p';
-      else if (!strcmp(arg,"rle"))
-        flag_format='r';
-      else if (!strcmp(arg,"tiff") || !strcmp(arg,"tif"))
-        flag_format='t';
-      else if (!strcmp(arg,"pdf"))
-        flag_format='f';
-      else
-        die(i18n(errbadarg),opt,i18n("are: pbm,pgm,ppm,pnm,rle,tiff,pdf"));
+      flag_format = parse_value(opt, arg, formats, i18n("are: pbm,pgm,ppm,pnm,rle,tiff,pdf"));
     }
-  else if (!strcmp(opt,"mode"))
+  else if (!strcmp(opt, "mode"))
     {
-      if (!arg) 
-        die(i18n(errnoarg), opt);
       if (flag_mode)
         die(i18n(errdupl), opt);
-      if (!strcmp(arg,"color") )
-        flag_mode = 'c';
-      else if (!strcmp(arg,"black"))
-        flag_mode = 'k';
-      else if (!strcmp(arg,"mask") || !strcmp(arg,"stencil"))
-        flag_mode = 's';
-      else if (!strcmp(arg,"foreground") || !strcmp(arg,"fg"))
-        flag_mode = 'f';
-      else if (!strcmp(arg,"background") || !strcmp(arg,"bg"))
-        flag_mode = 'b';
-      else
-        die(i18n(errbadarg),opt,i18n("are: color,black,mask,fg,bg"));
+      flag_mode = parse_value(opt, arg, modes, i18n("are: color,black,mask,fg,bg"));
     }
-  else if (! strcmp(opt, "page") ||
-           ! strcmp(opt, "pages") )
+  else if (!strcmp(opt, "page") || !strcmp(opt, "pages"))
     {
-      if (!arg) 
-        die(i18n(errnoarg), opt);
       if (flag_pagespec)
         die(i18n(errdupl), opt);
       flag_pagespec = arg;
     }
-  else if (!strcmp(opt,"quality") ||
-           !strcmp(opt,"jpeg") )
+  else
+    parse_dimensions(opt, arg, original);
+}
+
+/* Only these four spellings accept a separate numeric argument. */
+static int
+accepts_numeric_argument(const char *opt)
+{
+  return !strcmp(opt, "segment") || !strcmp(opt, "scale") ||
+         !strcmp(opt, "size") || !strcmp(opt, "page");
+}
+
+static void
+apply_option(const char *opt, const char *arg, const char *original)
+{
+  if (parse_switch(opt, arg))
+    return;
+  if (!strcmp(opt, "aspect"))
+    parse_aspect(opt, arg);
+  else if (!strcmp(opt, "quality") || !strcmp(opt, "jpeg"))
+    parse_quality(opt, arg);
+  else if (accepts_numeric_argument(opt) || !strcmp(opt, "subsample") ||
+           !strcmp(opt, "format") || !strcmp(opt, "mode") || !strcmp(opt, "pages"))
+    parse_selection(opt, arg, original);
+  else if (!strcmp(opt, "help"))
+    usage();
+  else
+    die(i18n("Invalid option '%s'. Try 'ddjvu --help'."), original);
+}
+
+static int
+is_subsample_alias(const char *opt)
+{
+  char *end;
+  return strtol(opt, &end, 10) && !*end;
+}
+
+int
+parse_option(int argc, char **argv, int i)
+{
+  char buf[32];
+  const char *original = argv[i];
+  const char *opt = original;
+  const char *arg = strchr(opt, '=');
+  if (*opt == '-')
+    ++opt;
+  if (*opt == '-')
+    ++opt;
+  if (arg)
     {
-      if (flag_quality >= 0)
-        die(i18n(errdupl), opt);
-      else if (!arg) 
-        flag_quality = 100;
-      else if (!strcmp(arg,"deflate") || !strcmp(arg,"zip"))
-        flag_quality = 900;
-      else if (!strcmp(arg,"lzw"))
-        flag_quality = 901;
-      else if (!strcmp(arg,"uncompressed") || !strcmp(arg,"raw"))
-        flag_quality = 1000;
-      else
-        {
-          flag_quality = strtol(arg,&end,10);
-          if (*end || flag_quality<25 || flag_quality>150)
-            die(i18n(errbadarg),opt,i18n("an integer between 25 and 150"));
-        }
+      size_t len = arg - opt;
+      if (len >= sizeof(buf))
+        len = sizeof(buf) - 1;
+      memcpy(buf, opt, len);
+      buf[len] = 0;
+      opt = buf;
+      ++arg;
     }
-  else if (! strcmp(opt, "help"))
-    {
-      usage();
-    }
+
+  /* Preserve the legacy short forms and the original token for diagnostics. */
+  if (!strcmp(opt, "black") || !strcmp(opt, "foreground") || !strcmp(opt, "background"))
+    apply_option("mode", opt, original);
+  else if (!strcmp(opt, "rle"))
+    apply_option("format", opt, original);
+  else if (is_subsample_alias(opt))
+    apply_option("subsample", opt, original);
   else
     {
-      die(i18n("Invalid option '%s'. Try 'ddjvu --help'."), s);
+      if (!arg && accepts_numeric_argument(opt) && i < argc - 1 &&
+          argv[i+1][0] >= '0' && argv[i+1][0] <= '9')
+        arg = argv[++i];
+      apply_option(opt, arg, original);
     }
   return i;
 }
@@ -1351,13 +1374,10 @@ check_eachpage(const char *s)
 }
 
 
-int
-main(int argc, char **argv)
+static void
+parse_arguments(int argc, char **argv)
 {
   int i;
-#if defined(_WIN32) && !defined(__CYGWIN32__)
-  _setmbcp(_MB_CP_OEM);
-#endif
   /* Parse options */
   for (i=1; i<argc; i++)
     {
@@ -1371,7 +1391,11 @@ main(int argc, char **argv)
       else
         usage();
     }
+}
 
+static void
+set_defaults(void)
+{
   /* Do not embed text from outside a selected crop. */
   if (flag_pdftext && (flag_format != 'f' || flag_segment))
     die(i18n("Option -pdftext requires -format=pdf without -segment."));
@@ -1392,7 +1416,18 @@ main(int argc, char **argv)
       if (! pagefilename)
         die(i18n("Out of memory"));
     }
-  
+}
+
+int
+main(int argc, char **argv)
+{
+  int i;
+#if defined(_WIN32) && !defined(__CYGWIN32__)
+  _setmbcp(_MB_CP_OEM);
+#endif
+  parse_arguments(argc, argv);
+  set_defaults();
+
   /* Create context and document */
   programname = argv[0];
   if (! (ctx = ddjvu_context_create(programname)))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check ddjvu compression choices, R4 runs and TIFF scanlines on the full and small master2 profiles."""
+"""Check ddjvu options, page selection, compression, R4 runs and TIFF scanlines."""
 
 import argparse
 import os
@@ -130,10 +130,105 @@ def check_scanlines(run, folder):
             raise ValueError(f"{fmt} TIFF and PNM scanlines differ")
 
 
+def check_options(folder, prefix, baseline, run):
+    """Check selected CLI contracts even without a reference installation."""
+    run("djvm", "-c", "both.djvu", "bars.djvu", "color.djvu")
+    checks = 0
+
+    def execute(root, options):
+        exe = "ddjvu.exe" if os.name == "nt" else "ddjvu"
+        env = dict(os.environ, LC_ALL="C")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+            str(root / "lib"), str(root / "lib64"), env.get("LD_LIBRARY_PATH"))))
+        result = subprocess.run([root / "bin" / exe, *options], env=env, cwd=folder,
+                                capture_output=True, timeout=30)
+        files = {}
+        for file in folder.glob("page-*.pnm"):
+            files[file.name] = file.read_bytes()
+            file.unlink()
+        return result.returncode, result.stdout, result.stderr, files
+
+    def check(*options, error=None):
+        nonlocal checks
+        actual = execute(prefix, options)
+        if baseline and actual != execute(baseline, options):
+            raise ValueError(f"{options}: status, output, diagnostics or page files changed")
+        checks += 1
+        status, data, log, files = actual
+        if error is not None:
+            if os.name == "nt":
+                log = log.replace(b"\r\n", b"\n")
+            if status != 10 or log != b"ddjvu: " + error + b"\n":
+                raise ValueError(f"{options}: expected {error!r}, got {status} {log!r}")
+        elif status != 0 or log:
+            raise ValueError(f"{options}: unexpected {status} {log!r}")
+        return data, files
+
+    def raster(*options):
+        data, _ = check(*options, "both.djvu", "-")
+        if not data:
+            raise ValueError(f"{options}: missing raster")
+        return data
+
+    for legacy, modern in (
+        (("-black",), ("-mode=black",)),
+        (("-foreground",), ("-mode=fg",)),
+        (("-background",), ("-mode=bg",)),
+        (("-mode=stencil",), ("-mode=mask",)),
+        (("-rle",), ("-format=rle",)),
+        (("-scale", "50"), ("--scale=50%",)),
+        (("-2",), ("-subsample=2",)),
+        (("-size", "51x73", "-aspect"), ("-size=51x73", "-aspect=no")),
+        (("-segment", "33x19-1-2"), ("-segment=33x19-1-2",)),
+        (("-page", "2"), ("-pages=$",)),
+        (("-jpeg",), ("-quality=100",)),
+        (("-quality=deflate",), ("-quality=zip",)),
+        (("-quality=uncompressed",), ("-quality=raw",)),
+    ):
+        if raster(*legacy) != raster(*modern):
+            raise ValueError(f"{legacy} differs from {modern}")
+
+    args = ("-format=pnm", "-1")
+    first = raster(*args, "-page=1")
+    last = raster(*args, "-page=2")
+    if not first.startswith(b"P4\n160 96\n") or not last.startswith(b"P6\n160 96\n255\n"):
+        raise ValueError("PNM pixel style changed")
+    if raster(*args, "-page= $-1, 0-99") != last + first + first + last:
+        raise ValueError("Reverse, repeated or clamped page order changed")
+    data, files = check(*args, "-eachpage", "-page=$-1", "both.djvu", "page-%02d.pnm")
+    if data or files != {"page-01.pnm": first, "page-02.pnm": last}:
+        raise ValueError("Per-page filenames or output changed")
+    if not raster("-format=ppm", "-page=2", "-size=51x73", "-aspect=yes").startswith(
+            b"P6\n51 30\n255\n"):
+        raise ValueError("Aspect-preserving size changed")
+
+    for options, message in (
+        (("-scale",), b"option '-scale' needs an argument."),
+        (("-subsample", "2"), b"option '-subsample' needs an argument."),
+        (("-skip=yes",), b"option '-skip' needs no argument."),
+        (("-v=no",), b"option '-v' needs no argument."),
+        (("-pdftext=1",), b"option '-pdftext' needs no argument."),
+        (("-eachpage=1",), b"option '-eachpage' needs no argument."),
+        (("-scale=100", "--size=5x6"), b"option '--size=5x6' conflicts with another option."),
+        (("-mode=fg", "-black"), b"option 'mode' specified multiple times."),
+        (("-page=1", "-pages=2"), b"option 'pages' specified multiple times."),
+        (("-aspect=maybe",), b"valid arguments for option '-aspect' are 'yes' or 'no'."),
+        (("-scale=1000",), b"valid arguments for option '-scale' range from 1% to 999%."),
+        (("-quality=24",), b"valid arguments for option '-quality' an integer between 25 and 150."),
+        (("-format=gif",), b"valid arguments for option '-format' are: pbm,pgm,ppm,pnm,rle,tiff,pdf."),
+        (("-size=20x20+1+2",), b"valid arguments for option '-size' have the form <width>x<height>."),
+        (("-page=1,,2", "both.djvu", "-"), b"invalid page specification: 1,,2"),
+        (("--invalid",), b"Invalid option '--invalid'. Try 'ddjvu --help'."),
+    ):
+        check(*options, error=message)
+    return f"{checks} option and page selection cases"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path)
     parser.add_argument("profile", choices=["full", "small"])
+    parser.add_argument("--baseline", type=Path, help="installed reference with the same profile")
     args = parser.parse_args()
     prefix = args.prefix.resolve()
     env = os.environ.copy()
@@ -151,7 +246,8 @@ def main():
             return result.stderr
 
         fixture(run, folder)
-        summary = check_compression(run, folder, args.profile)
+        summary = check_options(folder, prefix, args.baseline.resolve() if args.baseline else None, run)
+        summary += ", " + check_compression(run, folder, args.profile)
         check_rle(run, folder)
         if args.profile == "full":
             check_scanlines(run, folder)
