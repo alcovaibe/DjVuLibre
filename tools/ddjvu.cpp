@@ -93,12 +93,6 @@
 # define putc putc_unlocked
 #endif
 
-#if HAVE_TIFF
-# include <tiff.h>
-# include <tiffio.h>
-# include <tiffconf.h>
-#endif
-
 /* Some day we'll redo i18n right. */
 #ifndef i18n
 # define i18n(x) (x)
@@ -489,8 +483,8 @@ write_tiff(char *image, int rowsize, ddjvu_rect_t rrect,
 {
   int i;
   char *s = image;
-  TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, (uint32)rrect.w);
-  TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, (uint32)rrect.h);
+  TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, (uint32_t)rrect.w);
+  TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, (uint32_t)rrect.h);
   TIFFSetField(tiff, TIFFTAG_XRESOLUTION, xres);
   TIFFSetField(tiff, TIFFTAG_YRESOLUTION, yres);
   TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
@@ -504,21 +498,21 @@ write_tiff(char *image, int rowsize, ddjvu_rect_t rrect,
 # ifdef ZIP_SUPPORT
       if (compression != COMPRESSION_DEFLATE)
 # endif
-        TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, (uint32)64);
+        TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, (uint32_t)64);
   if (style == DDJVU_FORMAT_MSBTOLSB) {
-    TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, (uint16)1);
-    TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)1);
+    TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, (uint16_t)1);
+    TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)1);
     TIFFSetField(tiff, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
     TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
     TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISWHITE);
   } else {
-    TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, (uint16)8);
+    TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, (uint16_t)8);
     if (style == DDJVU_FORMAT_GREY8) {
-      TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)1);
+      TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)1);
       TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
       TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
     } else {
-      TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16)3);
+      TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)3);
       TIFFSetField(tiff, TIFFTAG_COMPRESSION, compression);
 # ifdef JPEG_SUPPORT
       if (compression == COMPRESSION_JPEG) {

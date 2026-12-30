@@ -18,3 +18,15 @@ printf 'DjVuLibre round trip\n' > "$work/text"
 "$tools/bzz$ext" -d "$work/text.bzz" "$work/restored"
 cmp "$work/text" "$work/restored"
 echo "PASS: djvused page count and bzz round trip"
+
+# Ask the configured C probe so a failed ddjvu cannot look like disabled TIFF.
+probe=$1/tests/master2/tiff-types$ext
+tiff=$("$probe")
+if test "$tiff" = yes; then
+    for fmt in tiff ppm; do
+        "$tools/ddjvu$ext" -format="$fmt" -page=1 -size=57x97 -aspect=no -quality=raw \
+            "$src/doc/lizard2002.djvu" "$work/page.$fmt"
+    done
+    "$probe" "$work/page.tiff" "$work/page.ppm"
+    echo "PASS: TIFF field widths, two strip byte counts and PPM pixel equality"
+fi

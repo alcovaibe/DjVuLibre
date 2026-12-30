@@ -24,6 +24,12 @@
 #  include <stdio.h>
 #  include <stddef.h>
 #  include <stdlib.h>
+#  include <stdint.h>
+/* Require both the C converter and the C++ writer to build with modern
+   libtiff headers even when its compatibility aliases are disabled. */
+#  ifndef TIFF_DISABLE_DEPRECATED
+#   define TIFF_DISABLE_DEPRECATED 1
+#  endif
 #  include <tiff.h>
 #  include <tiffio.h>
 #  include <tiffconf.h>

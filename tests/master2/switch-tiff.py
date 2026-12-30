@@ -14,11 +14,13 @@ from PIL import Image, ImageChops, TiffImagePlugin
 from pypdf import PdfReader
 
 
-def compile_converter(source, build, exe):
+def compile_converter(source, build, exe, *, reference=False):
     def flags(name, fallback=""):
         return shlex.split(os.environ.get(name, fallback))
 
-    subprocess.run([*flags("CC", "cc"), "-O2", "-Wno-deprecated-declarations",
+    # Older reference trees still use the deprecated libtiff type aliases.
+    policy = "-Wno-deprecated-declarations" if reference else "-Werror=deprecated-declarations"
+    subprocess.run([*flags("CC", "cc"), "-O2", policy,
                     "-DHAVE_CONFIG_H", "-I", build, "-I", source / "tools",
                     *flags("CPPFLAGS"), *flags("TIFF_CFLAGS"),
                     Path(__file__).with_suffix(".c").resolve(), source / "tools/tiff2pdf.c",
@@ -185,7 +187,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         compile_converter(Path(__file__).resolve().parents[2], build, Path(work) / "current")
         if args.baseline:
-            compile_converter(args.baseline.resolve(), build, Path(work) / "reference")
+            compile_converter(args.baseline.resolve(), build, Path(work) / "reference", reference=True)
         os.chdir(work)
         colors()
         jpeg_strips()

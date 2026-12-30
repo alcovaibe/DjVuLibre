@@ -110,6 +110,12 @@ tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)
 tests_master2_decoder_limits_LDADD = libdjvu/libdjvulibre.la $(JPEG_LIBS)
 
+EXTRA_DIST += docs/master2/tiff-types.md
+check_PROGRAMS += tests/master2/tiff-types
+tests_master2_tiff_types_SOURCES = tests/master2/tiff-types.c
+tests_master2_tiff_types_CPPFLAGS = -I$(top_srcdir)/tools $(TIFF_CFLAGS)
+tests_master2_tiff_types_LDADD = $(TIFF_LIBS)
+
 EXTRA_DIST += docs/master2/analysis-tools.md tests/master2/analysis-requirements.txt
 
 check-local: $(check_PROGRAMS)
