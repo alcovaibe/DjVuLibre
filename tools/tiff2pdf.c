@@ -358,103 +358,139 @@ int t2p_text_code(t2p_text_map *map, unsigned int scalar)
 	return (int)*code - 1;
 }
 
-/* This struct is the context of a function to generate PDF from a TIFF. */
+/* Conversion defaults and command-line overrides for the entire document. */
+typedef struct {
+	uint16 centimeters;
+	uint16 override_resolution;
+	uint16 override_size;
+	float xres;
+	float yres;
+	float page_width;
+	float page_length;
+	int fill_page;
+	uint16 fit_window;
+	int interpolate;
+	uint16 invert;
+	t2p_compress_t compression;
+	uint16 quality;
+	uint16 no_passthrough;
+} T2P_OPTIONS;
+
+/* TIFF tags and input byte range for the current page or tile. */
+typedef struct {
+	uint16 compression;
+	uint16 photometric;
+	uint16 fill_order;
+	uint16 bits_per_sample;
+	uint16 samples_per_pixel;
+	uint16 planar;
+	uint32 width;
+	uint32 length;
+	float xres;
+	float yres;
+	uint16 resunit;
+	uint16 orientation;
+	toff_t data_offset;
+	tsize_t data_size;
+} T2P_IMAGE;
+
+/* Output geometry after applying orientation, resolution and page options. */
+typedef struct {
+	float xres;
+	float yres;
+	float page_width;
+	float page_length;
+	float image_width;
+	float image_length;
+	T2P_BOX media_box;
+	T2P_BOX image_box;
+} T2P_LAYOUT;
+
+/* Color conversion state, including the owned palette and borrowed TIFF tags. */
+typedef struct {
+	t2p_cs_t space;
+	uint16 switch_decode;
+	uint16 palette_size;
+	unsigned char* palette;
+	int lab_range[4];
+	float white_chromaticities[2];
+	float primary_chromaticities[6];
+	float* transfer_function[3];
+	uint16 transfer_count;
+	uint32 icc_length;
+	tdata_t icc_profile;
+} T2P_COLOR;
+
+/* Encoding selected for the current image, independent of user defaults. */
+typedef struct {
+	t2p_compress_t compression;
+	uint16 quality;
+	t2p_transcode_t transcode;
+	t2p_sample_t sample;
+#ifdef OJPEG_SUPPORT
+	tdata_t ojpeg_data;
+	uint32 ojpeg_length;
+	uint32 ojpeg_if_length;
+#endif
+} T2P_CODEC;
+
+/* PDF document identification and descriptive strings. */
+#define TIFF2PDF_FILEID_SIZE 33
+#define TIFF2PDF_DATETIME_SIZE 17
+#define TIFF2PDF_CREATOR_SIZE 512
+#define TIFF2PDF_AUTHOR_SIZE 512
+#define TIFF2PDF_TITLE_SIZE 512
+#define TIFF2PDF_SUBJECT_SIZE 512
+#define TIFF2PDF_KEYWORDS_SIZE 512
+typedef struct {
+	char fileid[TIFF2PDF_FILEID_SIZE];
+	char datetime[TIFF2PDF_DATETIME_SIZE];
+	char creator[TIFF2PDF_CREATOR_SIZE];
+	char author[TIFF2PDF_AUTHOR_SIZE];
+	char title[TIFF2PDF_TITLE_SIZE];
+	char subject[TIFF2PDF_SUBJECT_SIZE];
+	char keywords[TIFF2PDF_KEYWORDS_SIZE];
+} T2P_META;
+
+/* PDF version, object references, cross-reference table and text resources. */
+typedef struct {
+	uint16 major_version;
+	uint16 minor_version;
+	uint32 catalog;
+	uint32 pages;
+	uint32 info;
+	uint32 palette_cs;
+	uint32 icc_cs;
+	uint32 start_xref;
+	uint32* xref_offsets;
+	uint32 xref_count;
+	t2p_text_writer text;
+	uint32 fonts;
+	t2p_text_map *map;
+} T2P_PDF;
+
+/* State shared by the custom TIFF write and seek callbacks. */
+typedef struct {
+	FILE *file;
+	int disabled;
+	tsize_t written;
+} T2P_OUTPUT;
+
+/* The conversion owns the page arrays and embeds its state in one allocation. */
 typedef struct {
 	t2p_err_t t2p_error;
 	T2P_PAGE* tiff_pages;
 	T2P_TILES* tiff_tiles;
 	tdir_t tiff_pagecount;
-	uint16 tiff_compression;
-	uint16 tiff_photometric;
-	uint16 tiff_fillorder;
-	uint16 tiff_bitspersample;
-	uint16 tiff_samplesperpixel;
-	uint16 tiff_planar;
-	uint32 tiff_width;
-	uint32 tiff_length;
-	float tiff_xres;
-	float tiff_yres;
-	uint16 tiff_orientation;
-	toff_t tiff_dataoffset;
-	tsize_t tiff_datasize;
-	uint16 tiff_resunit;
-	uint16 pdf_centimeters;
-	uint16 pdf_overrideres;
-	uint16 pdf_overridepagesize;
-	float pdf_defaultxres;
-	float pdf_defaultyres;
-	float pdf_xres;
-	float pdf_yres;
-	float pdf_defaultpagewidth;
-	float pdf_defaultpagelength;
-	float pdf_pagewidth;
-	float pdf_pagelength;
-	float pdf_imagewidth;
-	float pdf_imagelength;
-	int pdf_image_fillpage; /* 0 (default: no scaling, 1:scale imagesize to pagesize */
-	T2P_BOX pdf_mediabox;
-	T2P_BOX pdf_imagebox;
-	uint16 pdf_majorversion;
-	uint16 pdf_minorversion;
-	uint32 pdf_catalog;
-	uint32 pdf_pages;
-	t2p_text_writer text;
-	uint32 fonts;
-	t2p_text_map *map;
-	uint32 pdf_info;
-	uint32 pdf_palettecs;
-	uint16 pdf_fitwindow;
-	uint32 pdf_startxref;
-#define TIFF2PDF_FILEID_SIZE 33
-	char pdf_fileid[TIFF2PDF_FILEID_SIZE];
-#define TIFF2PDF_DATETIME_SIZE 17
-	char pdf_datetime[TIFF2PDF_DATETIME_SIZE];
-#define TIFF2PDF_CREATOR_SIZE 512
-	char pdf_creator[TIFF2PDF_CREATOR_SIZE];
-#define TIFF2PDF_AUTHOR_SIZE 512
-	char pdf_author[TIFF2PDF_AUTHOR_SIZE];
-#define TIFF2PDF_TITLE_SIZE 512
-	char pdf_title[TIFF2PDF_TITLE_SIZE];
-#define TIFF2PDF_SUBJECT_SIZE 512
-	char pdf_subject[TIFF2PDF_SUBJECT_SIZE];
-#define TIFF2PDF_KEYWORDS_SIZE 512
-	char pdf_keywords[TIFF2PDF_KEYWORDS_SIZE];
-	t2p_cs_t pdf_colorspace;
-	uint16 pdf_colorspace_invert;
-	uint16 pdf_switchdecode;
-	uint16 pdf_palettesize;
-	unsigned char* pdf_palette;
-	int pdf_labrange[4];
-	t2p_compress_t pdf_defaultcompression;
-	uint16 pdf_defaultcompressionquality;
-	t2p_compress_t pdf_compression;
-	uint16 pdf_compressionquality;
-	uint16 pdf_nopassthrough;
-	t2p_transcode_t pdf_transcode;
-	t2p_sample_t pdf_sample;
-	uint32* pdf_xrefoffsets;
-	uint32 pdf_xrefcount;
 	tdir_t pdf_page;
-#ifdef OJPEG_SUPPORT
-	tdata_t pdf_ojpegdata;
-	uint32 pdf_ojpegdatalength;
-	uint32 pdf_ojpegiflength;
-#endif
-	float tiff_whitechromaticities[2];
-	float tiff_primarychromaticities[6];
-	float tiff_referenceblackwhite[2];
-	float* tiff_transferfunction[3];
-	int pdf_image_interpolate;	/* 0 (default) : do not interpolate,
-					   1 : interpolate */
-	uint16 tiff_transferfunctioncount;
-	uint32 pdf_icccs;
-	uint32 tiff_iccprofilelength;
-	tdata_t tiff_iccprofile;
-
-	/* fields for custom read/write procedures */
-	FILE *outputfile;
-	int outputdisable;
-	tsize_t outputwritten;
+	T2P_OPTIONS options;
+	T2P_IMAGE image;
+	T2P_LAYOUT layout;
+	T2P_COLOR color;
+	T2P_CODEC codec;
+	T2P_META meta;
+	T2P_PDF pdf;
+	T2P_OUTPUT output;
 } T2P;
 
 /* These functions are called by main. */
@@ -610,14 +646,14 @@ static void
 t2p_disable(TIFF *tif)
 {
 	T2P *t2p = (T2P*) TIFFClientdata(tif);
-	t2p->outputdisable = 1;
+	t2p->output.disabled = 1;
 }
 
 static void
 t2p_enable(TIFF *tif)
 {
 	T2P *t2p = (T2P*) TIFFClientdata(tif);
-	t2p->outputdisable = 0;
+	t2p->output.disabled = 0;
 }
 
 /*
@@ -667,9 +703,9 @@ static tmsize_t
 t2p_writeproc(thandle_t handle, tdata_t data, tmsize_t size) 
 {
 	T2P *t2p = (T2P*) handle;
-	if (t2p->outputdisable <= 0 && t2p->outputfile) {
-		tsize_t written = fwrite(data, 1, size, t2p->outputfile);
-		t2p->outputwritten += written;
+	if (t2p->output.disabled <= 0 && t2p->output.file) {
+		tsize_t written = fwrite(data, 1, size, t2p->output.file);
+		t2p->output.written += written;
 		return written;
 	}
 	return size; 
@@ -679,11 +715,11 @@ static toff_t
 t2p_seekproc(thandle_t handle, toff_t offset, int whence) 
 { 
 	T2P *t2p = (T2P*) handle;
-	if (t2p->outputdisable <= 0 && t2p->outputfile) {
+	if (t2p->output.disabled <= 0 && t2p->output.file) {
 #if HAVE_FSEEKO
-        return fseeko(t2p->outputfile, (off_t) offset, whence);
+	return fseeko(t2p->output.file, (off_t) offset, whence);
 #else            
-        return fseek(t2p->outputfile, (long) offset, whence);
+	return fseek(t2p->output.file, (long) offset, whence);
 #endif
     }
 	return offset;
@@ -883,11 +919,11 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
 		goto fail;
 	}
 
-	t2p->text = text;
+	t2p->pdf.text = text;
 	if (text) {
-		t2p->pdf_minorversion = 4;
-		t2p->map = (t2p_text_map*)calloc(1, sizeof(t2p_text_map));
-		if (!t2p->map)
+		t2p->pdf.minor_version = 4;
+		t2p->pdf.map = (t2p_text_map*)calloc(1, sizeof(t2p_text_map));
+		if (!t2p->pdf.map)
 			goto fail;
 	}
 	while (argv &&
@@ -899,7 +935,7 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
 				break;
 #ifdef JPEG_SUPPORT
 			case 'j':  
-				t2p->pdf_defaultcompression=T2P_COMPRESS_JPEG;
+				t2p->options.compression=T2P_COMPRESS_JPEG;
 				break;
 #endif
 #ifndef JPEG_SUPPORT
@@ -911,7 +947,7 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
 #endif
 #ifdef ZIP_SUPPORT
 			case 'z':  
-				t2p->pdf_defaultcompression=T2P_COMPRESS_ZIP;
+				t2p->options.compression=T2P_COMPRESS_ZIP;
 				break;
 #endif
 #ifndef ZIP_SUPPORT
@@ -922,48 +958,48 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
 				break;
 #endif
 			case 'q': 
-				t2p->pdf_defaultcompressionquality=atoi(optarg);
+				t2p->options.quality=atoi(optarg);
 				break;
 			case 'n': 
-				t2p->pdf_nopassthrough=1;
+				t2p->options.no_passthrough=1;
 				break;
 			case 'd': 
-				t2p->pdf_defaultcompression=T2P_COMPRESS_NONE;
+				t2p->options.compression=T2P_COMPRESS_NONE;
 				break;
 			case 'u': 
 				if(optarg[0]=='m'){
-					t2p->pdf_centimeters=1;
+					t2p->options.centimeters=1;
 				}
 				break;
 			case 'x': 
-				t2p->pdf_defaultxres = 
-					(float)atof(optarg) / (t2p->pdf_centimeters?2.54F:1.0F);
+				t2p->options.xres =
+					(float)atof(optarg) / (t2p->options.centimeters?2.54F:1.0F);
 				break;
 			case 'y': 
-				t2p->pdf_defaultyres = 
-					(float)atof(optarg) / (t2p->pdf_centimeters?2.54F:1.0F);
+				t2p->options.yres =
+					(float)atof(optarg) / (t2p->options.centimeters?2.54F:1.0F);
 				break;
 			case 'w': 
-				t2p->pdf_overridepagesize=1;
-				t2p->pdf_defaultpagewidth = 
-					((float)atof(optarg) * PS_UNIT_SIZE) / (t2p->pdf_centimeters?2.54F:1.0F);
+				t2p->options.override_size=1;
+				t2p->options.page_width =
+					((float)atof(optarg) * PS_UNIT_SIZE) / (t2p->options.centimeters?2.54F:1.0F);
 				break;
 			case 'l': 
-				t2p->pdf_overridepagesize=1;
-				t2p->pdf_defaultpagelength = 
-					((float)atof(optarg) * PS_UNIT_SIZE) / (t2p->pdf_centimeters?2.54F:1.0F);
+				t2p->options.override_size=1;
+				t2p->options.page_length =
+					((float)atof(optarg) * PS_UNIT_SIZE) / (t2p->options.centimeters?2.54F:1.0F);
 				break;
 			case 'r': 
 				if(optarg[0]=='o'){
-					t2p->pdf_overrideres=1;
+					t2p->options.override_resolution=1;
 				}
 				break;
 			case 'p': 
 				if(tiff2pdf_match_paper_size(
-					&(t2p->pdf_defaultpagewidth), 
-					&(t2p->pdf_defaultpagelength), 
+					&(t2p->options.page_width),
+					&(t2p->options.page_length),
 					optarg)){
-					t2p->pdf_overridepagesize=1;
+					t2p->options.override_size=1;
 				} else {
 					TIFFWarning(TIFF2PDF_MODULE, 
 					"Unknown paper size %s, ignoring option",
@@ -971,47 +1007,47 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
 				}
 				break;
 			case 'i':
-				t2p->pdf_colorspace_invert=1;
+				t2p->options.invert=1;
 				break;
 			case 'F':
-				t2p->pdf_image_fillpage = 1;
+				t2p->options.fill_page = 1;
 				break;
 			case 'f': 
-				t2p->pdf_fitwindow=1;
+				t2p->options.fit_window=1;
 				break;
 			case 'e':
 				if (strlen(optarg) == 0) {
-					t2p->pdf_datetime[0] = '\0';
+					t2p->meta.datetime[0] = '\0';
 				} else {
-					t2p->pdf_datetime[0] = 'D';
-					t2p->pdf_datetime[1] = ':';
-					strncpy(t2p->pdf_datetime + 2, optarg,
-						sizeof(t2p->pdf_datetime) - 3);
-					t2p->pdf_datetime[sizeof(t2p->pdf_datetime) - 1] = '\0';
+					t2p->meta.datetime[0] = 'D';
+					t2p->meta.datetime[1] = ':';
+					strncpy(t2p->meta.datetime + 2, optarg,
+						sizeof(t2p->meta.datetime) - 3);
+					t2p->meta.datetime[sizeof(t2p->meta.datetime) - 1] = '\0';
 				}
 				break;
 			case 'c': 
-				strncpy(t2p->pdf_creator, optarg, sizeof(t2p->pdf_creator) - 1);
-				t2p->pdf_creator[sizeof(t2p->pdf_creator) - 1] = '\0';
+				strncpy(t2p->meta.creator, optarg, sizeof(t2p->meta.creator) - 1);
+				t2p->meta.creator[sizeof(t2p->meta.creator) - 1] = '\0';
 				break;
 			case 'a': 
-				strncpy(t2p->pdf_author, optarg, sizeof(t2p->pdf_author) - 1);
-				t2p->pdf_author[sizeof(t2p->pdf_author) - 1] = '\0';
+				strncpy(t2p->meta.author, optarg, sizeof(t2p->meta.author) - 1);
+				t2p->meta.author[sizeof(t2p->meta.author) - 1] = '\0';
 				break;
 			case 't': 
-				strncpy(t2p->pdf_title, optarg, sizeof(t2p->pdf_title) - 1);
-				t2p->pdf_title[sizeof(t2p->pdf_title) - 1] = '\0';
+				strncpy(t2p->meta.title, optarg, sizeof(t2p->meta.title) - 1);
+				t2p->meta.title[sizeof(t2p->meta.title) - 1] = '\0';
 				break;
 			case 's': 
-				strncpy(t2p->pdf_subject, optarg, sizeof(t2p->pdf_subject) - 1);
-				t2p->pdf_subject[sizeof(t2p->pdf_subject) - 1] = '\0';
+				strncpy(t2p->meta.subject, optarg, sizeof(t2p->meta.subject) - 1);
+				t2p->meta.subject[sizeof(t2p->meta.subject) - 1] = '\0';
 				break;
 			case 'k': 
-				strncpy(t2p->pdf_keywords, optarg, sizeof(t2p->pdf_keywords) - 1);
-				t2p->pdf_keywords[sizeof(t2p->pdf_keywords) - 1] = '\0';
+				strncpy(t2p->meta.keywords, optarg, sizeof(t2p->meta.keywords) - 1);
+				t2p->meta.keywords[sizeof(t2p->meta.keywords) - 1] = '\0';
 				break;
 			case 'b':
-				t2p->pdf_image_interpolate = 1;
+				t2p->options.interpolate = 1;
 				break;
 		}
 	}
@@ -1019,8 +1055,8 @@ tiff2pdf(TIFF *input, FILE *outputfile, int argc, const char **argv,
 	/*
 	 * Output
 	 */
-	t2p->outputdisable = 0;
-	t2p->outputfile = outputfile;
+	t2p->output.disabled = 0;
+	t2p->output.file = outputfile;
 
 	output = TIFFClientOpen(outfilename, "w", (thandle_t) t2p,
 				t2p_readproc, t2p_writeproc, t2p_seekproc, 
@@ -1139,13 +1175,13 @@ T2P* t2p_init()
 		return( (T2P*) NULL );
 	}
 	_TIFFmemset(t2p, 0x00, sizeof(T2P));
-	t2p->pdf_majorversion=1;
-	t2p->pdf_minorversion=1;
-	t2p->pdf_defaultxres=300.0;
-	t2p->pdf_defaultyres=300.0;
-	t2p->pdf_defaultpagewidth=612.0;
-	t2p->pdf_defaultpagelength=792.0;
-	t2p->pdf_xrefcount=3; /* Catalog, Info, Pages */
+	t2p->pdf.major_version=1;
+	t2p->pdf.minor_version=1;
+	t2p->options.xres=300.0;
+	t2p->options.yres=300.0;
+	t2p->options.page_width=612.0;
+	t2p->options.page_length=792.0;
+	t2p->pdf.xref_count=3; /* Catalog, Info, Pages */
 	
 	return(t2p);
 }
@@ -1160,15 +1196,15 @@ void t2p_free(T2P* t2p)
 	int i = 0;
 
 	if (t2p != NULL) {
-		if (t2p->map) {
+		if (t2p->pdf.map) {
 			for (i = 0; i < 0x1100; i++) {
-				free(t2p->map->codes[i]);
-				free(t2p->map->scalars[i]);
+				free(t2p->pdf.map->codes[i]);
+				free(t2p->pdf.map->scalars[i]);
 			}
-			free(t2p->map);
+			free(t2p->pdf.map);
 		}
-		if(t2p->pdf_xrefoffsets != NULL){
-			_TIFFfree( (tdata_t) t2p->pdf_xrefoffsets);
+		if(t2p->pdf.xref_offsets != NULL){
+			_TIFFfree( (tdata_t) t2p->pdf.xref_offsets);
 		}
 		if(t2p->tiff_pages != NULL){
 			_TIFFfree( (tdata_t) t2p->tiff_pages);
@@ -1181,12 +1217,12 @@ void t2p_free(T2P* t2p)
 		if(t2p->tiff_tiles != NULL){
 			_TIFFfree( (tdata_t) t2p->tiff_tiles);
 		}
-		if(t2p->pdf_palette != NULL){
-			_TIFFfree( (tdata_t) t2p->pdf_palette);
+		if(t2p->color.palette != NULL){
+			_TIFFfree( (tdata_t) t2p->color.palette);
 		}
 #ifdef OJPEG_SUPPORT
-		if(t2p->pdf_ojpegdata != NULL){
-			_TIFFfree( (tdata_t) t2p->pdf_ojpegdata);
+		if(t2p->codec.ojpeg_data != NULL){
+			_TIFFfree( (tdata_t) t2p->codec.ojpeg_data);
 		}
 #endif
 		_TIFFfree( (tdata_t) t2p );
@@ -1204,30 +1240,30 @@ static
 void t2p_validate(T2P* t2p){
 
 #ifdef JPEG_SUPPORT
-	if(t2p->pdf_defaultcompression==T2P_COMPRESS_JPEG){
-		if(t2p->pdf_defaultcompressionquality>100 ||
-			t2p->pdf_defaultcompressionquality<1){
-			t2p->pdf_defaultcompressionquality=0;
+	if(t2p->options.compression==T2P_COMPRESS_JPEG){
+		if(t2p->options.quality>100 ||
+			t2p->options.quality<1){
+			t2p->options.quality=0;
 		}
 	}
 #endif
 #ifdef ZIP_SUPPORT
-	if(t2p->pdf_defaultcompression==T2P_COMPRESS_ZIP){
- 		uint16 m=t2p->pdf_defaultcompressionquality%100;
- 		if(t2p->pdf_defaultcompressionquality/100 > 9 ||
+	if(t2p->options.compression==T2P_COMPRESS_ZIP){
+		uint16 m=t2p->options.quality%100;
+		if(t2p->options.quality/100 > 9 ||
  			(m>1 && m<10) || m>15){
- 			t2p->pdf_defaultcompressionquality=0;
+			t2p->options.quality=0;
 		}
-		if(t2p->pdf_defaultcompressionquality%100 !=0){
- 			t2p->pdf_defaultcompressionquality/=100;
- 			t2p->pdf_defaultcompressionquality*=100;
+		if(t2p->options.quality%100 !=0){
+			t2p->options.quality/=100;
+			t2p->options.quality*=100;
 			TIFFError(
 				TIFF2PDF_MODULE, 
 				"PNG Group predictor differencing not implemented, assuming compression quality %u", 
-				t2p->pdf_defaultcompressionquality);
+				t2p->options.quality);
 		}
-		t2p->pdf_defaultcompressionquality%=100;
-		if(t2p->pdf_minorversion<2){t2p->pdf_minorversion=2;}
+		t2p->options.quality%=100;
+		if(t2p->pdf.minor_version<2){t2p->pdf.minor_version=2;}
 	}
 #endif
 	(void)0;
@@ -1331,13 +1367,13 @@ void t2p_read_tiff_init(T2P* t2p, TIFF* input){
               sizeof(T2P_PAGE), t2p_cmp_t2p_page);
 
 	for(i=0;i<t2p->tiff_pagecount;i++){
-		t2p->pdf_xrefcount += 5;
+		t2p->pdf.xref_count += 5;
 		TIFFSetDirectory(input, t2p->tiff_pages[i].page_directory );
 		if((TIFFGetField(input, TIFFTAG_PHOTOMETRIC, &xuint16)
                     && (xuint16==PHOTOMETRIC_PALETTE))
 		   || TIFFGetField(input, TIFFTAG_INDEXED, &xuint16)) {
 			t2p->tiff_pages[i].page_extra++;
-			t2p->pdf_xrefcount++;
+			t2p->pdf.xref_count++;
 		}
 #ifdef ZIP_SUPPORT
 		if (TIFFGetField(input, TIFFTAG_COMPRESSION, &xuint16)) {
@@ -1345,40 +1381,40 @@ void t2p_read_tiff_init(T2P* t2p, TIFF* input){
                              xuint16== COMPRESSION_ADOBE_DEFLATE) && 
                             ((t2p->tiff_pages[i].page_tilecount != 0) 
                              || TIFFNumberOfStrips(input)==1) &&
-                            (t2p->pdf_nopassthrough==0)	){
-                                if(t2p->pdf_minorversion<2){t2p->pdf_minorversion=2;}
+			    (t2p->options.no_passthrough==0)	){
+				if(t2p->pdf.minor_version<2){t2p->pdf.minor_version=2;}
                         }
                 }
 #endif
 		if (TIFFGetField(input, TIFFTAG_TRANSFERFUNCTION,
-                                 &(t2p->tiff_transferfunction[0]),
-                                 &(t2p->tiff_transferfunction[1]),
-                                 &(t2p->tiff_transferfunction[2]))) {
-			if((t2p->tiff_transferfunction[1] != (float*) NULL) &&
-                           (t2p->tiff_transferfunction[2] != (float*) NULL) &&
-                           (t2p->tiff_transferfunction[1] !=
-                            t2p->tiff_transferfunction[0])) {
-				t2p->tiff_transferfunctioncount = 3;
+				 &(t2p->color.transfer_function[0]),
+				 &(t2p->color.transfer_function[1]),
+				 &(t2p->color.transfer_function[2]))) {
+			if((t2p->color.transfer_function[1] != (float*) NULL) &&
+			   (t2p->color.transfer_function[2] != (float*) NULL) &&
+			   (t2p->color.transfer_function[1] !=
+			    t2p->color.transfer_function[0])) {
+				t2p->color.transfer_count = 3;
 				t2p->tiff_pages[i].page_extra += 4;
-				t2p->pdf_xrefcount += 4;
+				t2p->pdf.xref_count += 4;
 			} else {
-				t2p->tiff_transferfunctioncount = 1;
+				t2p->color.transfer_count = 1;
 				t2p->tiff_pages[i].page_extra += 2;
-				t2p->pdf_xrefcount += 2;
+				t2p->pdf.xref_count += 2;
 			}
-			if(t2p->pdf_minorversion < 2)
-				t2p->pdf_minorversion = 2;
+			if(t2p->pdf.minor_version < 2)
+				t2p->pdf.minor_version = 2;
                 } else {
-			t2p->tiff_transferfunctioncount=0;
+			t2p->color.transfer_count=0;
 		}
 		if( TIFFGetField(
 			input, 
 			TIFFTAG_ICCPROFILE, 
-			&(t2p->tiff_iccprofilelength), 
-			&(t2p->tiff_iccprofile)) != 0){
+			&(t2p->color.icc_length),
+			&(t2p->color.icc_profile)) != 0){
 			t2p->tiff_pages[i].page_extra++;
-			t2p->pdf_xrefcount++;
-			if(t2p->pdf_minorversion<3){t2p->pdf_minorversion=3;}
+			t2p->pdf.xref_count++;
+			if(t2p->pdf.minor_version<3){t2p->pdf.minor_version=3;}
 		}
 		t2p->tiff_tiles[i].tiles_tilecount=
 			t2p->tiff_pages[i].page_tilecount;
@@ -1405,7 +1441,7 @@ void t2p_read_tiff_init(T2P* t2p, TIFF* input){
 				t2p->tiff_tiles[i].tiles_tilecount/= xuint16;
 		}
 		if( t2p->tiff_tiles[i].tiles_tilecount > 0){
-			t2p->pdf_xrefcount += 
+			t2p->pdf.xref_count +=
 				(t2p->tiff_tiles[i].tiles_tilecount -1)*2;
 			TIFFGetField(input, 
 				TIFFTAG_TILEWIDTH, 
@@ -1456,15 +1492,15 @@ t2p_read_palette(T2P *t2p, TIFF *input, int cmyk)
 	int i, channel, found;
 	const int channels = cmyk ? 4 : 3;
 
-	if (t2p->tiff_samplesperpixel != 1) {
+	if (t2p->image.samples_per_pixel != 1) {
 		TIFFError(TIFF2PDF_MODULE,
 			"No support for palettized %simage %s with not one sample per pixel",
 			cmyk ? "CMYK " : "", TIFFFileName(input));
 		t2p->t2p_error = T2P_ERR_ERROR;
 		return 0;
 	}
-	t2p->pdf_colorspace = (cmyk ? T2P_CS_CMYK : T2P_CS_RGB) | T2P_CS_PALETTE;
-	t2p->pdf_palettesize = 1 << t2p->tiff_bitspersample;
+	t2p->color.space = (cmyk ? T2P_CS_CMYK : T2P_CS_RGB) | T2P_CS_PALETTE;
+	t2p->color.palette_size = 1 << t2p->image.bits_per_sample;
 	if (cmyk)
 		found = TIFFGetField(input, TIFFTAG_COLORMAP, &map[0], &map[1], &map[2], &map[3]);
 	else
@@ -1475,22 +1511,22 @@ t2p_read_palette(T2P *t2p, TIFF *input, int cmyk)
 		t2p->t2p_error = T2P_ERR_ERROR;
 		return 0;
 	}
-	if (t2p->pdf_palette != NULL)
-		_TIFFfree(t2p->pdf_palette);
-	t2p->pdf_palette = (unsigned char *)
-		_TIFFmalloc(TIFFSafeMultiply(tmsize_t, t2p->pdf_palettesize, channels));
-	if (t2p->pdf_palette == NULL) {
+	if (t2p->color.palette != NULL)
+		_TIFFfree(t2p->color.palette);
+	t2p->color.palette = (unsigned char *)
+		_TIFFmalloc(TIFFSafeMultiply(tmsize_t, t2p->color.palette_size, channels));
+	if (t2p->color.palette == NULL) {
 		TIFFError(TIFF2PDF_MODULE,
 			"Can't allocate %u bytes of memory for t2p_read_tiff_image, %s",
-			t2p->pdf_palettesize, TIFFFileName(input));
+			t2p->color.palette_size, TIFFFileName(input));
 		t2p->t2p_error = T2P_ERR_ERROR;
 		return 0;
 	}
-	for (i = 0; i < t2p->pdf_palettesize; ++i)
+	for (i = 0; i < t2p->color.palette_size; ++i)
 		for (channel = 0; channel < channels; ++channel)
-			t2p->pdf_palette[i * channels + channel] =
+			t2p->color.palette[i * channels + channel] =
 				(unsigned char)(map[channel][i] >> 8);
-	t2p->pdf_palettesize *= channels;
+	t2p->color.palette_size *= channels;
 	return 1;
 }
 
@@ -1500,8 +1536,8 @@ t2p_read_rgb_extra(T2P *t2p, TIFF *input)
 	uint16 count, *extra;
 
 	if (!TIFFGetField(input, TIFFTAG_EXTRASAMPLES, &count, &extra) || count != 1) {
-		t2p->pdf_colorspace = T2P_CS_CMYK;
-		t2p->pdf_switchdecode ^= 1;
+		t2p->color.space = T2P_CS_CMYK;
+		t2p->color.switch_decode ^= 1;
 		TIFFWarning(TIFF2PDF_MODULE,
 			"RGB image %s has 4 samples per pixel, assuming inverse CMYK",
 			TIFFFileName(input));
@@ -1513,13 +1549,13 @@ t2p_read_rgb_extra(T2P *t2p, TIFF *input)
 			TIFFFileName(input));
 		return 1;
 	}
-	if (t2p->tiff_bitspersample != 8) {
+	if (t2p->image.bits_per_sample != 8) {
 		TIFFError(TIFF2PDF_MODULE, "No support for BitsPerSample=%d for RGBA",
-			t2p->tiff_bitspersample);
+			t2p->image.bits_per_sample);
 		t2p->t2p_error = T2P_ERR_ERROR;
 		return 0;
 	}
-	t2p->pdf_sample = extra[0] == EXTRASAMPLE_ASSOCALPHA
+	t2p->codec.sample = extra[0] == EXTRASAMPLE_ASSOCALPHA
 		? T2P_SAMPLE_RGBAA_TO_RGB : T2P_SAMPLE_RGBA_TO_RGB;
 	return 1;
 }
@@ -1534,7 +1570,7 @@ t2p_can_join_jpeg_strips(const T2P *t2p, TIFF *input)
 	unsigned char header[40], first[40], *tables;
 	uint32 length;
 	tstrip_t i, strips;
-	int n = t2p->tiff_samplesperpixel;
+	int n = t2p->image.samples_per_pixel;
 	/* SOI (2), SOF0 (10 + 3 bytes/component), SOS (8 + 2/component). */
 	int sos = 12 + 3 * n, size = sos + 8 + 2 * n;
 
@@ -1543,7 +1579,7 @@ t2p_can_join_jpeg_strips(const T2P *t2p, TIFF *input)
 	strips = TIFFNumberOfStrips(input);
 	if (strips <= 1)
 		return 1;
-	if (n < 1 || n > 4 || t2p->tiff_length > 65535 ||
+	if (n < 1 || n > 4 || t2p->image.length > 65535 ||
 	    !TIFFGetField(input, TIFFTAG_JPEGTABLES, &length, &tables) ||
 	    length <= 4)
 		return 0;
@@ -1589,15 +1625,15 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 	uint16 xuint16;
 	float* xfloatp;
 
-	t2p->pdf_transcode = T2P_TRANSCODE_ENCODE;
-	t2p->pdf_sample = T2P_SAMPLE_NOTHING;
-        t2p->pdf_switchdecode = t2p->pdf_colorspace_invert;
+	t2p->codec.transcode = T2P_TRANSCODE_ENCODE;
+	t2p->codec.sample = T2P_SAMPLE_NOTHING;
+	t2p->color.switch_decode = t2p->options.invert;
         
 	
 	TIFFSetDirectory(input, t2p->tiff_pages[t2p->pdf_page].page_directory);
 
-	TIFFGetField(input, TIFFTAG_IMAGEWIDTH, &(t2p->tiff_width));
-	if(t2p->tiff_width == 0){
+	TIFFGetField(input, TIFFTAG_IMAGEWIDTH, &(t2p->image.width));
+	if(t2p->image.width == 0){
 		TIFFError(
 			TIFF2PDF_MODULE, 
 			"No support for %s with zero width", 
@@ -1606,8 +1642,8 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 		return;
 	}
 
-	TIFFGetField(input, TIFFTAG_IMAGELENGTH, &(t2p->tiff_length));
-	if(t2p->tiff_length == 0){
+	TIFFGetField(input, TIFFTAG_IMAGELENGTH, &(t2p->image.length));
+	if(t2p->image.length == 0){
 		TIFFError(
 			TIFF2PDF_MODULE, 
 			"No support for %s with zero length", 
@@ -1616,7 +1652,7 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 		return;
 	}
 
-        if(TIFFGetField(input, TIFFTAG_COMPRESSION, &(t2p->tiff_compression)) == 0){
+	if(TIFFGetField(input, TIFFTAG_COMPRESSION, &(t2p->image.compression)) == 0){
                 TIFFError(
                         TIFF2PDF_MODULE, 
                         "No support for %s with no compression tag", 
@@ -1625,20 +1661,20 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
                 return;
 
         }
-        if( TIFFIsCODECConfigured(t2p->tiff_compression) == 0){
+	if( TIFFIsCODECConfigured(t2p->image.compression) == 0){
 		TIFFError(
 			TIFF2PDF_MODULE, 
 			"No support for %s with compression type %u:  not configured", 
 			TIFFFileName(input), 
-			t2p->tiff_compression	
+			t2p->image.compression
 			);
 		t2p->t2p_error = T2P_ERR_ERROR;
 		return;
 	
 	}
 
-	TIFFGetFieldDefaulted(input, TIFFTAG_BITSPERSAMPLE, &(t2p->tiff_bitspersample));
-	switch(t2p->tiff_bitspersample){
+	TIFFGetFieldDefaulted(input, TIFFTAG_BITSPERSAMPLE, &(t2p->image.bits_per_sample));
+	switch(t2p->image.bits_per_sample){
 		case 1:
 		case 2:
 		case 4:
@@ -1649,34 +1685,34 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 				TIFF2PDF_MODULE, 
 				"Image %s has 0 bits per sample, assuming 1",
 				TIFFFileName(input));
-			t2p->tiff_bitspersample=1;
+			t2p->image.bits_per_sample=1;
 			break;
 		default:
 			TIFFError(
 				TIFF2PDF_MODULE, 
 				"No support for %s with %u bits per sample",
 				TIFFFileName(input),
-				t2p->tiff_bitspersample);
+				t2p->image.bits_per_sample);
 			t2p->t2p_error = T2P_ERR_ERROR;
 			return;
 	}
 
-	TIFFGetFieldDefaulted(input, TIFFTAG_SAMPLESPERPIXEL, &(t2p->tiff_samplesperpixel));
-	if(t2p->tiff_samplesperpixel>4){
+	TIFFGetFieldDefaulted(input, TIFFTAG_SAMPLESPERPIXEL, &(t2p->image.samples_per_pixel));
+	if(t2p->image.samples_per_pixel>4){
 		TIFFError(
 			TIFF2PDF_MODULE, 
 			"No support for %s with %u samples per pixel",
 			TIFFFileName(input),
-			t2p->tiff_samplesperpixel);
+			t2p->image.samples_per_pixel);
 		t2p->t2p_error = T2P_ERR_ERROR;
 		return;
 	}
-	if(t2p->tiff_samplesperpixel==0){
+	if(t2p->image.samples_per_pixel==0){
 		TIFFWarning(
 			TIFF2PDF_MODULE, 
 			"Image %s has 0 samples per pixel, assuming 1",
 			TIFFFileName(input));
-		t2p->tiff_samplesperpixel=1;
+		t2p->image.samples_per_pixel=1;
 	}
 	
 	if(TIFFGetField(input, TIFFTAG_SAMPLEFORMAT, &xuint16) != 0 ){
@@ -1697,9 +1733,9 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 		}
 	}
 	
-	TIFFGetFieldDefaulted(input, TIFFTAG_FILLORDER, &(t2p->tiff_fillorder));
+	TIFFGetFieldDefaulted(input, TIFFTAG_FILLORDER, &(t2p->image.fill_order));
 	
-        if(TIFFGetField(input, TIFFTAG_PHOTOMETRIC, &(t2p->tiff_photometric)) == 0){
+	if(TIFFGetField(input, TIFFTAG_PHOTOMETRIC, &(t2p->image.photometric)) == 0){
                 TIFFError(
                         TIFF2PDF_MODULE, 
                         "No support for %s with no photometric interpretation tag", 
@@ -1709,35 +1745,35 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 
         }
         
-	switch(t2p->tiff_photometric){
+	switch(t2p->image.photometric){
 		case PHOTOMETRIC_MINISWHITE:
 		case PHOTOMETRIC_MINISBLACK: 
-			if (t2p->tiff_bitspersample==1){
-				t2p->pdf_colorspace=T2P_CS_BILEVEL;
-				if(t2p->tiff_photometric==PHOTOMETRIC_MINISWHITE){
-					t2p->pdf_switchdecode ^= 1;
+			if (t2p->image.bits_per_sample==1){
+				t2p->color.space=T2P_CS_BILEVEL;
+				if(t2p->image.photometric==PHOTOMETRIC_MINISWHITE){
+					t2p->color.switch_decode ^= 1;
 				}
 			} else {
-				t2p->pdf_colorspace=T2P_CS_GRAY;
-				if(t2p->tiff_photometric==PHOTOMETRIC_MINISWHITE){
-					t2p->pdf_switchdecode ^= 1;
+				t2p->color.space=T2P_CS_GRAY;
+				if(t2p->image.photometric==PHOTOMETRIC_MINISWHITE){
+					t2p->color.switch_decode ^= 1;
 				} 
 			}
 			break;
 		case PHOTOMETRIC_RGB:
-			t2p->pdf_colorspace = T2P_CS_RGB;
-			if (t2p->tiff_samplesperpixel == 3)
+			t2p->color.space = T2P_CS_RGB;
+			if (t2p->image.samples_per_pixel == 3)
 				break;
 			if (TIFFGetField(input, TIFFTAG_INDEXED, &xuint16) && xuint16 == 1) {
 				if (!t2p_read_palette(t2p, input, 0))
 					return;
-			} else if (t2p->tiff_samplesperpixel == 4) {
+			} else if (t2p->image.samples_per_pixel == 4) {
 				if (!t2p_read_rgb_extra(t2p, input))
 					return;
 			} else {
 				TIFFError(TIFF2PDF_MODULE,
 					"No support for RGB image %s with %u samples per pixel",
-					TIFFFileName(input), t2p->tiff_samplesperpixel);
+					TIFFFileName(input), t2p->image.samples_per_pixel);
 				t2p->t2p_error = T2P_ERR_ERROR;
 			}
 			break;
@@ -1757,82 +1793,82 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return;
 			}
-			if (t2p->tiff_samplesperpixel != 4) {
+			if (t2p->image.samples_per_pixel != 4) {
 				TIFFError(TIFF2PDF_MODULE, "No support for %s because it has %u samples per pixel",
-					TIFFFileName(input), t2p->tiff_samplesperpixel);
+					TIFFFileName(input), t2p->image.samples_per_pixel);
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return;
 			}
-			t2p->pdf_colorspace = T2P_CS_CMYK;
+			t2p->color.space = T2P_CS_CMYK;
 			break;
 		case PHOTOMETRIC_YCBCR:
-			t2p->pdf_colorspace=T2P_CS_RGB;
-			if(t2p->tiff_samplesperpixel==1){
-				t2p->pdf_colorspace=T2P_CS_GRAY;
-				t2p->tiff_photometric=PHOTOMETRIC_MINISBLACK;
+			t2p->color.space=T2P_CS_RGB;
+			if(t2p->image.samples_per_pixel==1){
+				t2p->color.space=T2P_CS_GRAY;
+				t2p->image.photometric=PHOTOMETRIC_MINISBLACK;
 				break;
 			}
-			t2p->pdf_sample=T2P_SAMPLE_YCBCR_TO_RGB;
+			t2p->codec.sample=T2P_SAMPLE_YCBCR_TO_RGB;
 #ifdef JPEG_SUPPORT
-			if(t2p->pdf_defaultcompression==T2P_COMPRESS_JPEG){
-				t2p->pdf_sample=T2P_SAMPLE_NOTHING;
+			if(t2p->options.compression==T2P_COMPRESS_JPEG){
+				t2p->codec.sample=T2P_SAMPLE_NOTHING;
 			}
 #endif
 			break;
 		case PHOTOMETRIC_CIELAB:
-            if( t2p->tiff_samplesperpixel != 3){
+	    if( t2p->image.samples_per_pixel != 3){
                 TIFFError(
                     TIFF2PDF_MODULE, 
                     "Unsupported samplesperpixel = %d for CIELAB", 
-                    t2p->tiff_samplesperpixel);
+		    t2p->image.samples_per_pixel);
                 t2p->t2p_error = T2P_ERR_ERROR;
                 return;
             }
-            if( t2p->tiff_bitspersample != 8){
+	    if( t2p->image.bits_per_sample != 8){
                 TIFFError(
                     TIFF2PDF_MODULE, 
                     "Invalid bitspersample = %d for CIELAB", 
-                    t2p->tiff_bitspersample);
+		    t2p->image.bits_per_sample);
                 t2p->t2p_error = T2P_ERR_ERROR;
                 return;
             }
-			t2p->pdf_labrange[0]= -127;
-			t2p->pdf_labrange[1]= 127;
-			t2p->pdf_labrange[2]= -127;
-			t2p->pdf_labrange[3]= 127;
-			t2p->pdf_sample=T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED;
-			t2p->pdf_colorspace=T2P_CS_LAB;
+			t2p->color.lab_range[0]= -127;
+			t2p->color.lab_range[1]= 127;
+			t2p->color.lab_range[2]= -127;
+			t2p->color.lab_range[3]= 127;
+			t2p->codec.sample=T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED;
+			t2p->color.space=T2P_CS_LAB;
 			break;
 		case PHOTOMETRIC_ICCLAB:
-			t2p->pdf_labrange[0]= 0;
-			t2p->pdf_labrange[1]= 255;
-			t2p->pdf_labrange[2]= 0;
-			t2p->pdf_labrange[3]= 255;
-			t2p->pdf_colorspace=T2P_CS_LAB;
+			t2p->color.lab_range[0]= 0;
+			t2p->color.lab_range[1]= 255;
+			t2p->color.lab_range[2]= 0;
+			t2p->color.lab_range[3]= 255;
+			t2p->color.space=T2P_CS_LAB;
 			break;
 		case PHOTOMETRIC_ITULAB:
-            if( t2p->tiff_samplesperpixel != 3){
+	    if( t2p->image.samples_per_pixel != 3){
                 TIFFError(
                     TIFF2PDF_MODULE, 
                     "Unsupported samplesperpixel = %d for ITULAB", 
-                    t2p->tiff_samplesperpixel);
+		    t2p->image.samples_per_pixel);
                 t2p->t2p_error = T2P_ERR_ERROR;
                 return;
             }
-            if( t2p->tiff_bitspersample != 8){
+	    if( t2p->image.bits_per_sample != 8){
                 TIFFError(
                     TIFF2PDF_MODULE, 
                     "Invalid bitspersample = %d for ITULAB", 
-                    t2p->tiff_bitspersample);
+		    t2p->image.bits_per_sample);
                 t2p->t2p_error = T2P_ERR_ERROR;
                 return;
             }
-			t2p->pdf_labrange[0]=-85;
-			t2p->pdf_labrange[1]=85;
-			t2p->pdf_labrange[2]=-75;
-			t2p->pdf_labrange[3]=124;
-			t2p->pdf_sample=T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED;
-			t2p->pdf_colorspace=T2P_CS_LAB;
+			t2p->color.lab_range[0]=-85;
+			t2p->color.lab_range[1]=85;
+			t2p->color.lab_range[2]=-75;
+			t2p->color.lab_range[3]=124;
+			t2p->codec.sample=T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED;
+			t2p->color.space=T2P_CS_LAB;
 			break;
 		case PHOTOMETRIC_LOGL:
 		case PHOTOMETRIC_LOGLUV:
@@ -1847,29 +1883,29 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 				TIFF2PDF_MODULE, 
 				"No support for %s with photometric interpretation %u", 
 				TIFFFileName(input),
-				t2p->tiff_photometric);
+				t2p->image.photometric);
 			t2p->t2p_error = T2P_ERR_ERROR;
 			return;
 	}
 
-	if(TIFFGetField(input, TIFFTAG_PLANARCONFIG, &(t2p->tiff_planar))){
-		switch(t2p->tiff_planar){
+	if(TIFFGetField(input, TIFFTAG_PLANARCONFIG, &(t2p->image.planar))){
+		switch(t2p->image.planar){
 			case 0:
 				TIFFWarning(
 					TIFF2PDF_MODULE, 
 					"Image %s has planar configuration 0, assuming 1", 
 					TIFFFileName(input));
-				t2p->tiff_planar=PLANARCONFIG_CONTIG;
+				t2p->image.planar=PLANARCONFIG_CONTIG;
 			case PLANARCONFIG_CONTIG:
 				break;
 			case PLANARCONFIG_SEPARATE:
-				t2p->pdf_sample=T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG;
-				if(t2p->tiff_bitspersample!=8){
+				t2p->codec.sample=T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG;
+				if(t2p->image.bits_per_sample!=8){
 					TIFFError(
 						TIFF2PDF_MODULE, 
 						"No support for %s with separated planar configuration and %u bits per sample", 
 						TIFFFileName(input),
-						t2p->tiff_bitspersample);
+						t2p->image.bits_per_sample);
 					t2p->t2p_error = T2P_ERR_ERROR;
 					return;
 				}
@@ -1879,112 +1915,112 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 					TIFF2PDF_MODULE, 
 					"No support for %s with planar configuration %u", 
 					TIFFFileName(input),
-					t2p->tiff_planar);
+					t2p->image.planar);
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return;
 		}
 	}
 
         TIFFGetFieldDefaulted(input, TIFFTAG_ORIENTATION,
-                              &(t2p->tiff_orientation));
-        if(t2p->tiff_orientation>8){
+			      &(t2p->image.orientation));
+	if(t2p->image.orientation>8){
                 TIFFWarning(TIFF2PDF_MODULE,
                             "Image %s has orientation %u, assuming 0",
-                            TIFFFileName(input), t2p->tiff_orientation);
-                t2p->tiff_orientation=0;
+			    TIFFFileName(input), t2p->image.orientation);
+		t2p->image.orientation=0;
         }
 
-        if(TIFFGetField(input, TIFFTAG_XRESOLUTION, &(t2p->tiff_xres) ) == 0){
-                t2p->tiff_xres=0.0;
+	if(TIFFGetField(input, TIFFTAG_XRESOLUTION, &(t2p->image.xres) ) == 0){
+		t2p->image.xres=0.0;
         }
-        if(TIFFGetField(input, TIFFTAG_YRESOLUTION, &(t2p->tiff_yres) ) == 0){
-                t2p->tiff_yres=0.0;
+	if(TIFFGetField(input, TIFFTAG_YRESOLUTION, &(t2p->image.yres) ) == 0){
+		t2p->image.yres=0.0;
         }
 	TIFFGetFieldDefaulted(input, TIFFTAG_RESOLUTIONUNIT,
-			      &(t2p->tiff_resunit));
-	if(t2p->tiff_resunit == RESUNIT_CENTIMETER) {
-		t2p->tiff_xres *= 2.54F;
-		t2p->tiff_yres *= 2.54F;
-	} else if (t2p->tiff_resunit != RESUNIT_INCH
-		   && t2p->pdf_centimeters != 0) {
-		t2p->tiff_xres *= 2.54F;
-		t2p->tiff_yres *= 2.54F;
+			      &(t2p->image.resunit));
+	if(t2p->image.resunit == RESUNIT_CENTIMETER) {
+		t2p->image.xres *= 2.54F;
+		t2p->image.yres *= 2.54F;
+	} else if (t2p->image.resunit != RESUNIT_INCH
+		   && t2p->options.centimeters != 0) {
+		t2p->image.xres *= 2.54F;
+		t2p->image.yres *= 2.54F;
 	}
 
 	t2p_compose_pdf_page(t2p);
         if( t2p->t2p_error == T2P_ERR_ERROR )
 	    return;
 
-	t2p->pdf_transcode = T2P_TRANSCODE_ENCODE;
+	t2p->codec.transcode = T2P_TRANSCODE_ENCODE;
         /* It seems that T2P_TRANSCODE_RAW mode doesn't support separate->contig */
         /* conversion. At least t2p_read_tiff_size and t2p_read_tiff_size_tile */
         /* do not take into account the number of samples, and thus */
         /* that can cause heap buffer overflows such as in */
         /* http://bugzilla.maptools.org/show_bug.cgi?id=2715 */
-	if(t2p->pdf_nopassthrough==0 && t2p->tiff_planar!=PLANARCONFIG_SEPARATE){
+	if(t2p->options.no_passthrough==0 && t2p->image.planar!=PLANARCONFIG_SEPARATE){
 #ifdef CCITT_SUPPORT
-		if(t2p->tiff_compression==COMPRESSION_CCITTFAX4  
+		if(t2p->image.compression==COMPRESSION_CCITTFAX4
 			){
 			if(TIFFIsTiled(input) || (TIFFNumberOfStrips(input)==1) ){
-				t2p->pdf_transcode = T2P_TRANSCODE_RAW;
-				t2p->pdf_compression=T2P_COMPRESS_G4;
+				t2p->codec.transcode = T2P_TRANSCODE_RAW;
+				t2p->codec.compression=T2P_COMPRESS_G4;
 			}
 		}
 #endif
 #ifdef ZIP_SUPPORT
-		if(t2p->tiff_compression== COMPRESSION_ADOBE_DEFLATE 
-			|| t2p->tiff_compression==COMPRESSION_DEFLATE){
+		if(t2p->image.compression== COMPRESSION_ADOBE_DEFLATE
+			|| t2p->image.compression==COMPRESSION_DEFLATE){
 			if(TIFFIsTiled(input) || (TIFFNumberOfStrips(input)==1) ){
-				t2p->pdf_transcode = T2P_TRANSCODE_RAW;
-				t2p->pdf_compression=T2P_COMPRESS_ZIP;
+				t2p->codec.transcode = T2P_TRANSCODE_RAW;
+				t2p->codec.compression=T2P_COMPRESS_ZIP;
 			}
 		}
 #endif
 #ifdef OJPEG_SUPPORT
-		if(t2p->tiff_compression==COMPRESSION_OJPEG){
-			t2p->pdf_transcode = T2P_TRANSCODE_RAW;
-			t2p->pdf_compression=T2P_COMPRESS_JPEG;
+		if(t2p->image.compression==COMPRESSION_OJPEG){
+			t2p->codec.transcode = T2P_TRANSCODE_RAW;
+			t2p->codec.compression=T2P_COMPRESS_JPEG;
 			t2p_process_ojpeg_tables(t2p, input);
 		}
 #endif
 #ifdef JPEG_SUPPORT
-		if (t2p->tiff_compression == COMPRESSION_JPEG &&
+		if (t2p->image.compression == COMPRESSION_JPEG &&
 		    t2p_can_join_jpeg_strips(t2p, input)) {
-			t2p->pdf_transcode = T2P_TRANSCODE_RAW;
-			t2p->pdf_compression=T2P_COMPRESS_JPEG;
+			t2p->codec.transcode = T2P_TRANSCODE_RAW;
+			t2p->codec.compression=T2P_COMPRESS_JPEG;
 		}
 #endif
 		(void)0;
 	}
 
-	if(t2p->pdf_transcode!=T2P_TRANSCODE_RAW){
-		t2p->pdf_compression = t2p->pdf_defaultcompression;
+	if(t2p->codec.transcode!=T2P_TRANSCODE_RAW){
+		t2p->codec.compression = t2p->options.compression;
 	}
 
 #ifdef JPEG_SUPPORT
-	if(t2p->pdf_defaultcompression==T2P_COMPRESS_JPEG){
-		if(t2p->pdf_colorspace & T2P_CS_PALETTE){
-			t2p->pdf_sample|=T2P_SAMPLE_REALIZE_PALETTE;
-			t2p->pdf_colorspace ^= T2P_CS_PALETTE;
+	if(t2p->options.compression==T2P_COMPRESS_JPEG){
+		if(t2p->color.space & T2P_CS_PALETTE){
+			t2p->codec.sample|=T2P_SAMPLE_REALIZE_PALETTE;
+			t2p->color.space ^= T2P_CS_PALETTE;
 			t2p->tiff_pages[t2p->pdf_page].page_extra--;
 		}
 	}
-	if(t2p->tiff_compression==COMPRESSION_JPEG){
+	if(t2p->image.compression==COMPRESSION_JPEG){
 		/* Read complete RGB rows when recompressing multiple YCbCr strips.
 		 * Raw subsampled rows are grouped in clumps, including padding on
 		 * the final strip, and cannot be concatenated as scanlines. */
-		if (t2p->pdf_transcode == T2P_TRANSCODE_ENCODE &&
-		    t2p->tiff_photometric == PHOTOMETRIC_YCBCR &&
-		    t2p->tiff_planar == PLANARCONFIG_CONTIG &&
+		if (t2p->codec.transcode == T2P_TRANSCODE_ENCODE &&
+		    t2p->image.photometric == PHOTOMETRIC_YCBCR &&
+		    t2p->image.planar == PLANARCONFIG_CONTIG &&
 		    !TIFFIsTiled(input) && TIFFNumberOfStrips(input) > 1) {
 			if (!TIFFSetField(input, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB)) {
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return;
 			}
-			t2p->tiff_photometric = PHOTOMETRIC_RGB;
-			t2p->pdf_sample = T2P_SAMPLE_NOTHING;
+			t2p->image.photometric = PHOTOMETRIC_RGB;
+			t2p->codec.sample = T2P_SAMPLE_NOTHING;
 		}
-		if(t2p->tiff_planar==PLANARCONFIG_SEPARATE){
+		if(t2p->image.planar==PLANARCONFIG_SEPARATE){
 			TIFFError(
 				TIFF2PDF_MODULE, 
 				"No support for %s with JPEG compression and separated planar configuration", 
@@ -1995,8 +2031,8 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 	}
 #endif
 #ifdef OJPEG_SUPPORT
-	if(t2p->tiff_compression==COMPRESSION_OJPEG){
-		if(t2p->tiff_planar==PLANARCONFIG_SEPARATE){
+	if(t2p->image.compression==COMPRESSION_OJPEG){
+		if(t2p->image.planar==PLANARCONFIG_SEPARATE){
 			TIFFError(
 				TIFF2PDF_MODULE, 
 				"No support for %s with OJPEG compression and separated planar configuration", 
@@ -2007,75 +2043,75 @@ void t2p_read_tiff_data(T2P* t2p, TIFF* input){
 	}
 #endif
 
-	if(t2p->pdf_sample & T2P_SAMPLE_REALIZE_PALETTE){
-		if(t2p->pdf_colorspace & T2P_CS_CMYK){
-			t2p->tiff_samplesperpixel=4;
-			t2p->tiff_photometric=PHOTOMETRIC_SEPARATED;
+	if(t2p->codec.sample & T2P_SAMPLE_REALIZE_PALETTE){
+		if(t2p->color.space & T2P_CS_CMYK){
+			t2p->image.samples_per_pixel=4;
+			t2p->image.photometric=PHOTOMETRIC_SEPARATED;
 		} else {
-			t2p->tiff_samplesperpixel=3;
-			t2p->tiff_photometric=PHOTOMETRIC_RGB;
+			t2p->image.samples_per_pixel=3;
+			t2p->image.photometric=PHOTOMETRIC_RGB;
 		}
 	}
 
 	if (TIFFGetField(input, TIFFTAG_TRANSFERFUNCTION,
-			 &(t2p->tiff_transferfunction[0]),
-			 &(t2p->tiff_transferfunction[1]),
-			 &(t2p->tiff_transferfunction[2]))) {
-		if((t2p->tiff_transferfunction[1] != (float*) NULL) &&
-                   (t2p->tiff_transferfunction[2] != (float*) NULL) &&
-                   (t2p->tiff_transferfunction[1] !=
-                    t2p->tiff_transferfunction[0])) {
-			t2p->tiff_transferfunctioncount=3;
+			 &(t2p->color.transfer_function[0]),
+			 &(t2p->color.transfer_function[1]),
+			 &(t2p->color.transfer_function[2]))) {
+		if((t2p->color.transfer_function[1] != (float*) NULL) &&
+		   (t2p->color.transfer_function[2] != (float*) NULL) &&
+		   (t2p->color.transfer_function[1] !=
+		    t2p->color.transfer_function[0])) {
+			t2p->color.transfer_count=3;
 		} else {
-			t2p->tiff_transferfunctioncount=1;
+			t2p->color.transfer_count=1;
 		}
 	} else {
-		t2p->tiff_transferfunctioncount=0;
+		t2p->color.transfer_count=0;
 	}
 	if(TIFFGetField(input, TIFFTAG_WHITEPOINT, &xfloatp)!=0){
-		t2p->tiff_whitechromaticities[0]=xfloatp[0];
-		t2p->tiff_whitechromaticities[1]=xfloatp[1];
-		if(t2p->pdf_colorspace & T2P_CS_GRAY){
-			t2p->pdf_colorspace |= T2P_CS_CALGRAY;
+		t2p->color.white_chromaticities[0]=xfloatp[0];
+		t2p->color.white_chromaticities[1]=xfloatp[1];
+		if(t2p->color.space & T2P_CS_GRAY){
+			t2p->color.space |= T2P_CS_CALGRAY;
 		}
-		if(t2p->pdf_colorspace & T2P_CS_RGB){
-			t2p->pdf_colorspace |= T2P_CS_CALRGB;
+		if(t2p->color.space & T2P_CS_RGB){
+			t2p->color.space |= T2P_CS_CALRGB;
 		}
 	}
 	if(TIFFGetField(input, TIFFTAG_PRIMARYCHROMATICITIES, &xfloatp)!=0){
-		t2p->tiff_primarychromaticities[0]=xfloatp[0];
-		t2p->tiff_primarychromaticities[1]=xfloatp[1];
-		t2p->tiff_primarychromaticities[2]=xfloatp[2];
-		t2p->tiff_primarychromaticities[3]=xfloatp[3];
-		t2p->tiff_primarychromaticities[4]=xfloatp[4];
-		t2p->tiff_primarychromaticities[5]=xfloatp[5];
-		if(t2p->pdf_colorspace & T2P_CS_RGB){
-			t2p->pdf_colorspace |= T2P_CS_CALRGB;
+		t2p->color.primary_chromaticities[0]=xfloatp[0];
+		t2p->color.primary_chromaticities[1]=xfloatp[1];
+		t2p->color.primary_chromaticities[2]=xfloatp[2];
+		t2p->color.primary_chromaticities[3]=xfloatp[3];
+		t2p->color.primary_chromaticities[4]=xfloatp[4];
+		t2p->color.primary_chromaticities[5]=xfloatp[5];
+		if(t2p->color.space & T2P_CS_RGB){
+			t2p->color.space |= T2P_CS_CALRGB;
 		}
 	}
-	if(t2p->pdf_colorspace & T2P_CS_LAB){
+	if(t2p->color.space & T2P_CS_LAB){
 		if(TIFFGetField(input, TIFFTAG_WHITEPOINT, &xfloatp) != 0){
-			t2p->tiff_whitechromaticities[0]=xfloatp[0];
-			t2p->tiff_whitechromaticities[1]=xfloatp[1];
+			t2p->color.white_chromaticities[0]=xfloatp[0];
+			t2p->color.white_chromaticities[1]=xfloatp[1];
 		} else {
-			t2p->tiff_whitechromaticities[0]=0.3457F; /* 0.3127F; */
-			t2p->tiff_whitechromaticities[1]=0.3585F; /* 0.3290F; */
+			t2p->color.white_chromaticities[0]=0.3457F; /* 0.3127F; */
+			t2p->color.white_chromaticities[1]=0.3585F; /* 0.3290F; */
 		}
 	}
 	if(TIFFGetField(input, 
 		TIFFTAG_ICCPROFILE, 
-		&(t2p->tiff_iccprofilelength), 
-		&(t2p->tiff_iccprofile))!=0){
-		t2p->pdf_colorspace |= T2P_CS_ICCBASED;
+		&(t2p->color.icc_length),
+		&(t2p->color.icc_profile))!=0){
+		t2p->color.space |= T2P_CS_ICCBASED;
 	} else {
-		t2p->tiff_iccprofilelength=0;
-		t2p->tiff_iccprofile=NULL;
+		t2p->color.icc_length=0;
+		t2p->color.icc_profile=NULL;
 	}
 	
 #ifdef CCITT_SUPPORT
-	if( t2p->tiff_bitspersample==1 &&
-		t2p->tiff_samplesperpixel==1){
-		t2p->pdf_compression = T2P_COMPRESS_G4;
+	if( t2p->image.bits_per_sample==1 &&
+		t2p->image.samples_per_pixel==1){
+		t2p->codec.compression = T2P_COMPRESS_G4;
 	}
 #endif
 
@@ -2099,31 +2135,31 @@ void t2p_read_tiff_size(T2P* t2p, TIFF* input){
 #endif
         uint64 k = 0;
 
-	if(t2p->pdf_transcode == T2P_TRANSCODE_RAW){
+	if(t2p->codec.transcode == T2P_TRANSCODE_RAW){
 #ifdef CCITT_SUPPORT
-		if(t2p->pdf_compression == T2P_COMPRESS_G4 ){
+		if(t2p->codec.compression == T2P_COMPRESS_G4 ){
 			TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sbc);
             if (sbc[0] != (uint64)(tmsize_t)sbc[0]) {
                 TIFFError(TIFF2PDF_MODULE, "Integer overflow");
                 t2p->t2p_error = T2P_ERR_ERROR;
             }
-			t2p->tiff_datasize=(tmsize_t)sbc[0];
+			t2p->image.data_size=(tmsize_t)sbc[0];
 			return;
 		}
 #endif
 #ifdef ZIP_SUPPORT
-		if(t2p->pdf_compression == T2P_COMPRESS_ZIP){
+		if(t2p->codec.compression == T2P_COMPRESS_ZIP){
 			TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sbc);
             if (sbc[0] != (uint64)(tmsize_t)sbc[0]) {
                 TIFFError(TIFF2PDF_MODULE, "Integer overflow");
                 t2p->t2p_error = T2P_ERR_ERROR;
             }
-			t2p->tiff_datasize=(tmsize_t)sbc[0];
+			t2p->image.data_size=(tmsize_t)sbc[0];
 			return;
 		}
 #endif
 #ifdef OJPEG_SUPPORT
-		if(t2p->tiff_compression == COMPRESSION_OJPEG){
+		if(t2p->image.compression == COMPRESSION_OJPEG){
 			if(!TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sbc)){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Input file %s missing field: TIFFTAG_STRIPBYTECOUNTS",
@@ -2135,20 +2171,20 @@ void t2p_read_tiff_size(T2P* t2p, TIFF* input){
 			for(i=0;i<stripcount;i++){
 				k = checkAdd64(k, sbc[i], t2p);
 			}
-			if(TIFFGetField(input, TIFFTAG_JPEGIFOFFSET, &(t2p->tiff_dataoffset))){
-				if(t2p->tiff_dataoffset != 0){
-					if(TIFFGetField(input, TIFFTAG_JPEGIFBYTECOUNT, &(t2p->tiff_datasize))!=0){
-						if((uint64)t2p->tiff_datasize < k) {
+			if(TIFFGetField(input, TIFFTAG_JPEGIFOFFSET, &(t2p->image.data_offset))){
+				if(t2p->image.data_offset != 0){
+					if(TIFFGetField(input, TIFFTAG_JPEGIFBYTECOUNT, &(t2p->image.data_size))!=0){
+						if((uint64)t2p->image.data_size < k) {
 							TIFFWarning(TIFF2PDF_MODULE, 
 								"Input file %s has short JPEG interchange file byte count", 
 								TIFFFileName(input));
-							t2p->pdf_ojpegiflength=t2p->tiff_datasize;
-							k = checkAdd64(k, t2p->tiff_datasize, t2p);
+							t2p->codec.ojpeg_if_length=t2p->image.data_size;
+							k = checkAdd64(k, t2p->image.data_size, t2p);
 							k = checkAdd64(k, 6, t2p);
 							k = checkAdd64(k, stripcount, t2p);
 							k = checkAdd64(k, stripcount, t2p);
-							t2p->tiff_datasize = (tsize_t) k;
-							if ((uint64) t2p->tiff_datasize != k) {
+							t2p->image.data_size = (tsize_t) k;
+							if ((uint64) t2p->image.data_size != k) {
 								TIFFError(TIFF2PDF_MODULE, "Integer overflow");
 								t2p->t2p_error = T2P_ERR_ERROR;
 							}
@@ -2167,8 +2203,8 @@ void t2p_read_tiff_size(T2P* t2p, TIFF* input){
 			k = checkAdd64(k, stripcount, t2p);
 			k = checkAdd64(k, stripcount, t2p);
 			k = checkAdd64(k, 2048, t2p);
-			t2p->tiff_datasize = (tsize_t) k;
-			if ((uint64) t2p->tiff_datasize != k) {
+			t2p->image.data_size = (tsize_t) k;
+			if ((uint64) t2p->image.data_size != k) {
 				TIFFError(TIFF2PDF_MODULE, "Integer overflow");
 				t2p->t2p_error = T2P_ERR_ERROR;
 			}
@@ -2176,7 +2212,7 @@ void t2p_read_tiff_size(T2P* t2p, TIFF* input){
 		}
 #endif
 #ifdef JPEG_SUPPORT
-		if(t2p->tiff_compression == COMPRESSION_JPEG) {
+		if(t2p->image.compression == COMPRESSION_JPEG) {
 			uint32 count = 0;
 			if(TIFFGetField(input, TIFFTAG_JPEGTABLES, &count, &jpt) != 0 ){
 				if(count > 4){
@@ -2201,8 +2237,8 @@ void t2p_read_tiff_size(T2P* t2p, TIFF* input){
 			}
 			k = checkAdd64(k, 2, t2p); /* use EOI of last strip */
 			k = checkAdd64(k, 6, t2p); /* for DRI marker of first strip */
-			t2p->tiff_datasize = (tsize_t) k;
-			if ((uint64) t2p->tiff_datasize != k) {
+			t2p->image.data_size = (tsize_t) k;
+			if ((uint64) t2p->image.data_size != k) {
 				TIFFError(TIFF2PDF_MODULE, "Integer overflow");
 				t2p->t2p_error = T2P_ERR_ERROR;
 			}
@@ -2211,17 +2247,17 @@ void t2p_read_tiff_size(T2P* t2p, TIFF* input){
 #endif
 		(void) 0;
 	}
-	k = checkMultiply64(TIFFScanlineSize(input), t2p->tiff_length, t2p);
-	if(t2p->tiff_planar==PLANARCONFIG_SEPARATE){
-		k = checkMultiply64(k, t2p->tiff_samplesperpixel, t2p);
+	k = checkMultiply64(TIFFScanlineSize(input), t2p->image.length, t2p);
+	if(t2p->image.planar==PLANARCONFIG_SEPARATE){
+		k = checkMultiply64(k, t2p->image.samples_per_pixel, t2p);
 	}
 	if (k == 0) {
 		/* Assume we had overflow inside TIFFScanlineSize */
 		t2p->t2p_error = T2P_ERR_ERROR;
 	}
 
-	t2p->tiff_datasize = (tsize_t) k;
-	if ((uint64) t2p->tiff_datasize != k) {
+	t2p->image.data_size = (tsize_t) k;
+	if ((uint64) t2p->image.data_size != k) {
 		TIFFError(TIFF2PDF_MODULE, "Integer overflow");
 		t2p->t2p_error = T2P_ERR_ERROR;
 	}
@@ -2247,14 +2283,14 @@ void t2p_read_tiff_size_tile(T2P* t2p, TIFF* input, ttile_t tile){
 	edge |= t2p_tile_is_right_edge(t2p->tiff_tiles[t2p->pdf_page], tile);
 	edge |= t2p_tile_is_bottom_edge(t2p->tiff_tiles[t2p->pdf_page], tile);
 	
-	if(t2p->pdf_transcode==T2P_TRANSCODE_RAW){
+	if(t2p->codec.transcode==T2P_TRANSCODE_RAW){
 		if(edge
 #if defined(JPEG_SUPPORT) || defined(OJPEG_SUPPORT)
-		&& !(t2p->pdf_compression==T2P_COMPRESS_JPEG)
+		&& !(t2p->codec.compression==T2P_COMPRESS_JPEG)
 #endif
 		){
-			t2p->tiff_datasize=TIFFTileSize(input);
-			if (t2p->tiff_datasize == 0) {
+			t2p->image.data_size=TIFFTileSize(input);
+			if (t2p->image.data_size == 0) {
 				/* Assume we had overflow inside TIFFTileSize */
 				t2p->t2p_error = T2P_ERR_ERROR;
 			}
@@ -2263,12 +2299,12 @@ void t2p_read_tiff_size_tile(T2P* t2p, TIFF* input, ttile_t tile){
 			TIFFGetField(input, TIFFTAG_TILEBYTECOUNTS, &tbc);
 			k=tbc[tile];
 #ifdef OJPEG_SUPPORT
-			if(t2p->tiff_compression==COMPRESSION_OJPEG){
+			if(t2p->image.compression==COMPRESSION_OJPEG){
 			  	k = checkAdd64(k, 2048, t2p);
 			}
 #endif
 #ifdef JPEG_SUPPORT
-			if(t2p->tiff_compression==COMPRESSION_JPEG) {
+			if(t2p->image.compression==COMPRESSION_JPEG) {
 				uint32 count = 0;
 				if(TIFFGetField(input, TIFFTAG_JPEGTABLES, &count, &jpt)!=0){
 					if(count > 4){
@@ -2278,8 +2314,8 @@ void t2p_read_tiff_size_tile(T2P* t2p, TIFF* input, ttile_t tile){
 				}
 			}
 #endif
-			t2p->tiff_datasize = (tsize_t) k;
-			if ((uint64) t2p->tiff_datasize != k) {
+			t2p->image.data_size = (tsize_t) k;
+			if ((uint64) t2p->image.data_size != k) {
 				TIFFError(TIFF2PDF_MODULE, "Integer overflow");
 				t2p->t2p_error = T2P_ERR_ERROR;
 			}
@@ -2287,16 +2323,16 @@ void t2p_read_tiff_size_tile(T2P* t2p, TIFF* input, ttile_t tile){
 		}
 	}
 	k = TIFFTileSize(input);
-	if(t2p->tiff_planar==PLANARCONFIG_SEPARATE){
-		k = checkMultiply64(k, t2p->tiff_samplesperpixel, t2p);
+	if(t2p->image.planar==PLANARCONFIG_SEPARATE){
+		k = checkMultiply64(k, t2p->image.samples_per_pixel, t2p);
 	}
 	if (k == 0) {
 		/* Assume we had overflow inside TIFFTileSize */
 		t2p->t2p_error = T2P_ERR_ERROR;
 	}
 
-	t2p->tiff_datasize = (tsize_t) k;
-	if ((uint64) t2p->tiff_datasize != k) {
+	t2p->image.data_size = (tsize_t) k;
+	if ((uint64) t2p->image.data_size != k) {
 		TIFFError(TIFF2PDF_MODULE, "Integer overflow");
 		t2p->t2p_error = T2P_ERR_ERROR;
 	}
@@ -2344,7 +2380,7 @@ t2p_copy_jpeg_sampling(T2P *t2p, TIFF *input, TIFF *output)
 	uint16 hor = 0, ver = 0;
 	float *reference;
 
-	if (t2p->tiff_photometric != PHOTOMETRIC_YCBCR)
+	if (t2p->image.photometric != PHOTOMETRIC_YCBCR)
 		return;
 	if (TIFFGetField(input, TIFFTAG_YCBCRSUBSAMPLING, &hor, &ver) && hor && ver)
 		TIFFSetField(output, TIFFTAG_YCBCRSUBSAMPLING, hor, ver);
@@ -2357,14 +2393,14 @@ static void
 t2p_set_jpeg_options(T2P *t2p, TIFF *output)
 {
 	TIFFSetField(output, TIFFTAG_JPEGTABLESMODE, 0);
-	if (t2p->pdf_colorspace & (T2P_CS_RGB | T2P_CS_LAB)) {
+	if (t2p->color.space & (T2P_CS_RGB | T2P_CS_LAB)) {
 		TIFFSetField(output, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR);
 		TIFFSetField(output, TIFFTAG_JPEGCOLORMODE,
-			t2p->tiff_photometric == PHOTOMETRIC_YCBCR
+			t2p->image.photometric == PHOTOMETRIC_YCBCR
 			? JPEGCOLORMODE_RAW : JPEGCOLORMODE_RGB);
 	}
-	if (t2p->pdf_defaultcompressionquality != 0)
-		TIFFSetField(output, TIFFTAG_JPEGQUALITY, t2p->pdf_defaultcompressionquality);
+	if (t2p->options.quality != 0)
+		TIFFSetField(output, TIFFTAG_JPEGQUALITY, t2p->options.quality);
 }
 #endif
 
@@ -2404,104 +2440,104 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 	uint32 max_striplength=0;
 #endif /* ifdef JPEG_SUPPORT */
 
-	/* Fail if prior error (in particular, can't trust tiff_datasize) */
+	/* Fail if prior error (in particular, can't trust image.data_size) */
 	if (t2p->t2p_error != T2P_ERR_OK)
 		return(0);
 
-	if(t2p->pdf_transcode == T2P_TRANSCODE_RAW){
+	if(t2p->codec.transcode == T2P_TRANSCODE_RAW){
 #ifdef CCITT_SUPPORT
-		if(t2p->pdf_compression == T2P_COMPRESS_G4){
+		if(t2p->codec.compression == T2P_COMPRESS_G4){
 			buffer = (unsigned char*)
-				_TIFFmalloc(t2p->tiff_datasize);
+				_TIFFmalloc(t2p->image.data_size);
 			if (buffer == NULL) {
 				TIFFError(TIFF2PDF_MODULE, 
                                           "Can't allocate %lu bytes of memory for "
                                           "t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
 			TIFFReadRawStrip(input, 0, (tdata_t) buffer,
-					 t2p->tiff_datasize);
-			if (t2p->tiff_fillorder==FILLORDER_LSB2MSB){
+					 t2p->image.data_size);
+			if (t2p->image.fill_order==FILLORDER_LSB2MSB){
 					/*
 					 * make sure is lsb-to-msb
 					 * bit-endianness fill order
 					 */
 					TIFFReverseBits(buffer,
-							t2p->tiff_datasize);
+							t2p->image.data_size);
 			}
 			t2pWriteFile(output, (tdata_t) buffer,
-				      t2p->tiff_datasize);
+				      t2p->image.data_size);
 			_TIFFfree(buffer);
-			return(t2p->tiff_datasize);
+			return(t2p->image.data_size);
 		}
 #endif /* ifdef CCITT_SUPPORT */
 #ifdef ZIP_SUPPORT
-		if (t2p->pdf_compression == T2P_COMPRESS_ZIP) {
+		if (t2p->codec.compression == T2P_COMPRESS_ZIP) {
 			buffer = (unsigned char*)
-				_TIFFmalloc(t2p->tiff_datasize);
+				_TIFFmalloc(t2p->image.data_size);
 			if(buffer == NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-                        memset(buffer, 0, t2p->tiff_datasize);
+			memset(buffer, 0, t2p->image.data_size);
 			TIFFReadRawStrip(input, 0, (tdata_t) buffer,
-					 t2p->tiff_datasize);
-			if (t2p->tiff_fillorder==FILLORDER_LSB2MSB) {
+					 t2p->image.data_size);
+			if (t2p->image.fill_order==FILLORDER_LSB2MSB) {
 					TIFFReverseBits(buffer,
-							t2p->tiff_datasize);
+							t2p->image.data_size);
 			}
 			t2pWriteFile(output, (tdata_t) buffer,
-				      t2p->tiff_datasize);
+				      t2p->image.data_size);
 			_TIFFfree(buffer);
-			return(t2p->tiff_datasize);
+			return(t2p->image.data_size);
 		}
 #endif /* ifdef ZIP_SUPPORT */
 #ifdef OJPEG_SUPPORT
-		if(t2p->tiff_compression == COMPRESSION_OJPEG) {
+		if(t2p->image.compression == COMPRESSION_OJPEG) {
 
-			if(t2p->tiff_dataoffset != 0) {
+			if(t2p->image.data_offset != 0) {
 				buffer = (unsigned char*)
-					_TIFFmalloc(t2p->tiff_datasize);
+					_TIFFmalloc(t2p->image.data_size);
 				if(buffer == NULL) {
 					TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-						(unsigned long) t2p->tiff_datasize, 
+						(unsigned long) t2p->image.data_size,
 						TIFFFileName(input));
 					t2p->t2p_error = T2P_ERR_ERROR;
 					return(0);
 				}
-                                memset(buffer, 0, t2p->tiff_datasize);
-				if(t2p->pdf_ojpegiflength==0){
+				memset(buffer, 0, t2p->image.data_size);
+				if(t2p->codec.ojpeg_if_length==0){
 					inputoffset=t2pSeekFile(input, 0,
 								 SEEK_CUR);
 					t2pSeekFile(input,
-						     t2p->tiff_dataoffset,
+						     t2p->image.data_offset,
 						     SEEK_SET);
 					t2pReadFile(input, (tdata_t) buffer,
-						     t2p->tiff_datasize);
+						     t2p->image.data_size);
 					t2pSeekFile(input, inputoffset,
 						     SEEK_SET);
 					t2pWriteFile(output, (tdata_t) buffer,
-						      t2p->tiff_datasize);
+						      t2p->image.data_size);
 					_TIFFfree(buffer);
-					return(t2p->tiff_datasize);
+					return(t2p->image.data_size);
 				} else {
 					inputoffset=t2pSeekFile(input, 0,
 								 SEEK_CUR);
 					t2pSeekFile(input,
-						     t2p->tiff_dataoffset,
+						     t2p->image.data_offset,
 						     SEEK_SET);
 					bufferoffset = t2pReadFile(input,
 						(tdata_t) buffer,
-						t2p->pdf_ojpegiflength);
-					t2p->pdf_ojpegiflength = 0;
+						t2p->codec.ojpeg_if_length);
+					t2p->codec.ojpeg_if_length = 0;
 					t2pSeekFile(input, inputoffset,
 						     SEEK_SET);
 					TIFFGetField(input,
@@ -2513,7 +2549,7 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 					buffer[bufferoffset++]= 0x04;
 					h_samp*=8;
 					v_samp*=8;
-					ri=(t2p->tiff_width+h_samp-1) / h_samp;
+					ri=(t2p->image.width+h_samp-1) / h_samp;
 					TIFFGetField(input,
 						     TIFFTAG_ROWSPERSTRIP,
 						     &rows);
@@ -2536,7 +2572,7 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 					return(bufferoffset);
 				}
 			} else {
-				if(! t2p->pdf_ojpegdata){
+				if(! t2p->codec.ojpeg_data){
 					TIFFError(TIFF2PDF_MODULE, 
 				"No support for OJPEG image %s with bad tables", 
 						TIFFFileName(input));
@@ -2544,18 +2580,18 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 					return(0);
 				}
 				buffer = (unsigned char*)
-					_TIFFmalloc(t2p->tiff_datasize);
+					_TIFFmalloc(t2p->image.data_size);
 				if(buffer==NULL){
 					TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-						(unsigned long) t2p->tiff_datasize, 
+						(unsigned long) t2p->image.data_size,
 						TIFFFileName(input));
 					t2p->t2p_error = T2P_ERR_ERROR;
 					return(0);
 				}
-                                memset(buffer, 0, t2p->tiff_datasize);
-				_TIFFmemcpy(buffer, t2p->pdf_ojpegdata, t2p->pdf_ojpegdatalength);
-				bufferoffset=t2p->pdf_ojpegdatalength;
+				memset(buffer, 0, t2p->image.data_size);
+				_TIFFmemcpy(buffer, t2p->codec.ojpeg_data, t2p->codec.ojpeg_length);
+				bufferoffset=t2p->codec.ojpeg_length;
 				stripcount=TIFFNumberOfStrips(input);
 				for(i=0;i<stripcount;i++){
 					if(i != 0){
@@ -2590,19 +2626,19 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 		}
 #endif /* ifdef OJPEG_SUPPORT */
 #ifdef JPEG_SUPPORT
-		if(t2p->tiff_compression == COMPRESSION_JPEG) {
+		if(t2p->image.compression == COMPRESSION_JPEG) {
 			uint32 count = 0;
 			buffer = (unsigned char*)
-				_TIFFmalloc(t2p->tiff_datasize);
+				_TIFFmalloc(t2p->image.data_size);
 			if(buffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-                        memset(buffer, 0, t2p->tiff_datasize);
+			memset(buffer, 0, t2p->image.data_size);
 			if (TIFFGetField(input, TIFFTAG_JPEGTABLES, &count, &jpt) != 0) {
 				if(count > 4) {
 					_TIFFmemcpy(buffer, jpt, count);
@@ -2638,10 +2674,10 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 					stripbuffer, 
 					&striplength, 
 					buffer,
-					t2p->tiff_datasize,
+					t2p->image.data_size,
 					&bufferoffset, 
 					i, 
-					t2p->tiff_length)){
+					t2p->image.length)){
 						TIFFError(TIFF2PDF_MODULE, 
 				"Can't process JPEG data in input file %s", 
 							TIFFFileName(input));
@@ -2662,17 +2698,17 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 		(void)0;
 	}
 
-	if(t2p->pdf_sample==T2P_SAMPLE_NOTHING){
-		buffer = (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+	if(t2p->codec.sample==T2P_SAMPLE_NOTHING){
+		buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 		if(buffer==NULL){
 			TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-				(unsigned long) t2p->tiff_datasize, 
+				(unsigned long) t2p->image.data_size,
 				TIFFFileName(input));
 			t2p->t2p_error = T2P_ERR_ERROR;
 			return(0);
 		}
-                memset(buffer, 0, t2p->tiff_datasize);
+		memset(buffer, 0, t2p->image.data_size);
 		stripsize=TIFFStripSize(input);
 		stripcount=TIFFNumberOfStrips(input);
 		for(i=0;i<stripcount;i++){
@@ -2680,7 +2716,7 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 				TIFFReadEncodedStrip(input, 
 				i, 
 				(tdata_t) &buffer[bufferoffset], 
-				TIFFmin(stripsize, t2p->tiff_datasize - bufferoffset));
+				TIFFmin(stripsize, t2p->image.data_size - bufferoffset));
 			if(read==-1){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Error on decoding strip %u of %s", 
@@ -2693,29 +2729,29 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 			bufferoffset+=read;
 		}
 	} else {
-		if(t2p->pdf_sample & T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG){
+		if(t2p->codec.sample & T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG){
 		
 			sepstripsize=TIFFStripSize(input);
 			sepstripcount=TIFFNumberOfStrips(input);
 		
-			stripsize=sepstripsize*t2p->tiff_samplesperpixel;
-			stripcount=sepstripcount/t2p->tiff_samplesperpixel;
+			stripsize=sepstripsize*t2p->image.samples_per_pixel;
+			stripcount=sepstripcount/t2p->image.samples_per_pixel;
 			
-			buffer = (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+			buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 			if(buffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-                        memset(buffer, 0, t2p->tiff_datasize);
+			memset(buffer, 0, t2p->image.data_size);
 			samplebuffer = (unsigned char*) _TIFFmalloc(stripsize);
 			if(samplebuffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
                                 _TIFFfree(buffer);
@@ -2723,7 +2759,7 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 			}
 			for(i=0;i<stripcount;i++){
 				samplebufferoffset=0;
-				for(j=0;j<t2p->tiff_samplesperpixel;j++){
+				for(j=0;j<t2p->image.samples_per_pixel;j++){
 					read = 
 						TIFFReadEncodedStrip(input, 
 							i + j*stripcount, 
@@ -2751,16 +2787,16 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 			goto dataready;
 		}
 
-		buffer = (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+		buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 		if(buffer==NULL){
 			TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-				(unsigned long) t2p->tiff_datasize, 
+				(unsigned long) t2p->image.data_size,
 				TIFFFileName(input));
 			t2p->t2p_error = T2P_ERR_ERROR;
 			return(0);
 		}
-                memset(buffer, 0, t2p->tiff_datasize);
+		memset(buffer, 0, t2p->image.data_size);
 		stripsize=TIFFStripSize(input);
 		stripcount=TIFFNumberOfStrips(input);
 		for(i=0;i<stripcount;i++){
@@ -2768,7 +2804,7 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 				TIFFReadEncodedStrip(input, 
 				i, 
 				(tdata_t) &buffer[bufferoffset], 
-				TIFFmin(stripsize, t2p->tiff_datasize - bufferoffset));
+				TIFFmin(stripsize, t2p->image.data_size - bufferoffset));
 			if(read==-1){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Error on decoding strip %u of %s", 
@@ -2782,46 +2818,46 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 			bufferoffset+=read;
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_REALIZE_PALETTE){
+		if(t2p->codec.sample & T2P_SAMPLE_REALIZE_PALETTE){
 			// FIXME: overflow?
 			samplebuffer=(unsigned char*)_TIFFrealloc( 
 				(tdata_t) buffer, 
-				t2p->tiff_datasize * t2p->tiff_samplesperpixel);
+				t2p->image.data_size * t2p->image.samples_per_pixel);
 			if(samplebuffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				_TIFFfree(buffer);
 				return(0);
 			} else {
 				buffer=samplebuffer;
-				t2p->tiff_datasize *= t2p->tiff_samplesperpixel;
+				t2p->image.data_size *= t2p->image.samples_per_pixel;
 			}
 			t2p_sample_realize_palette(t2p, buffer);
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_RGBA_TO_RGB){
-			t2p->tiff_datasize=t2p_sample_rgba_to_rgb(
+		if(t2p->codec.sample & T2P_SAMPLE_RGBA_TO_RGB){
+			t2p->image.data_size=t2p_sample_rgba_to_rgb(
 				(tdata_t)buffer, 
-				t2p->tiff_width*t2p->tiff_length);
+				t2p->image.width*t2p->image.length);
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_RGBAA_TO_RGB){
-			t2p->tiff_datasize=t2p_sample_rgbaa_to_rgb(
+		if(t2p->codec.sample & T2P_SAMPLE_RGBAA_TO_RGB){
+			t2p->image.data_size=t2p_sample_rgbaa_to_rgb(
 				(tdata_t)buffer, 
-				t2p->tiff_width*t2p->tiff_length);
+				t2p->image.width*t2p->image.length);
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_YCBCR_TO_RGB){
+		if(t2p->codec.sample & T2P_SAMPLE_YCBCR_TO_RGB){
 			samplebuffer=(unsigned char*)_TIFFrealloc(
 				(tdata_t)buffer, 
-				t2p->tiff_width*t2p->tiff_length*4);
+				t2p->image.width*t2p->image.length*4);
 			if(samplebuffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				_TIFFfree(buffer);
@@ -2831,8 +2867,8 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 			}
 			if(!TIFFReadRGBAImageOriented(
 				input, 
-				t2p->tiff_width, 
-				t2p->tiff_length, 
+				t2p->image.width,
+				t2p->image.length,
 				(uint32*)buffer, 
 				ORIENTATION_TOPLEFT,
 				0)){
@@ -2842,32 +2878,32 @@ tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-			t2p->tiff_datasize=t2p_sample_abgr_to_rgb(
+			t2p->image.data_size=t2p_sample_abgr_to_rgb(
 				(tdata_t) buffer, 
-				t2p->tiff_width*t2p->tiff_length);
+				t2p->image.width*t2p->image.length);
 
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED){
-			t2p->tiff_datasize=t2p_sample_lab_signed_to_unsigned(
+		if(t2p->codec.sample & T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED){
+			t2p->image.data_size=t2p_sample_lab_signed_to_unsigned(
 				(tdata_t)buffer, 
-				t2p->tiff_width*t2p->tiff_length);
+				t2p->image.width*t2p->image.length);
 		}
 	}
 
 dataready:
 
 	t2p_disable(output);
-	TIFFSetField(output, TIFFTAG_PHOTOMETRIC, t2p->tiff_photometric);
-	TIFFSetField(output, TIFFTAG_BITSPERSAMPLE, t2p->tiff_bitspersample);
-	TIFFSetField(output, TIFFTAG_SAMPLESPERPIXEL, t2p->tiff_samplesperpixel);
-	TIFFSetField(output, TIFFTAG_IMAGEWIDTH, t2p->tiff_width);
-	TIFFSetField(output, TIFFTAG_IMAGELENGTH, t2p->tiff_length);
-	TIFFSetField(output, TIFFTAG_ROWSPERSTRIP, t2p->tiff_length);
+	TIFFSetField(output, TIFFTAG_PHOTOMETRIC, t2p->image.photometric);
+	TIFFSetField(output, TIFFTAG_BITSPERSAMPLE, t2p->image.bits_per_sample);
+	TIFFSetField(output, TIFFTAG_SAMPLESPERPIXEL, t2p->image.samples_per_pixel);
+	TIFFSetField(output, TIFFTAG_IMAGEWIDTH, t2p->image.width);
+	TIFFSetField(output, TIFFTAG_IMAGELENGTH, t2p->image.length);
+	TIFFSetField(output, TIFFTAG_ROWSPERSTRIP, t2p->image.length);
 	TIFFSetField(output, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
 	TIFFSetField(output, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
 
-	switch(t2p->pdf_compression){
+	switch(t2p->codec.compression){
 	case T2P_COMPRESS_NONE:
 		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
 		break;
@@ -2893,15 +2929,15 @@ dataready:
 #ifdef ZIP_SUPPORT
 	case T2P_COMPRESS_ZIP:
 		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_DEFLATE);
-		if(t2p->pdf_defaultcompressionquality%100 != 0){
+		if(t2p->options.quality%100 != 0){
 			TIFFSetField(output, 
 				TIFFTAG_PREDICTOR, 
-				t2p->pdf_defaultcompressionquality % 100);
+				t2p->options.quality % 100);
 		}
-		if(t2p->pdf_defaultcompressionquality/100 != 0){
+		if(t2p->options.quality/100 != 0){
 			TIFFSetField(output, 
 				TIFFTAG_ZIPQUALITY, 
-				(t2p->pdf_defaultcompressionquality / 100));
+				(t2p->options.quality / 100));
 		}
 		break;
 #endif /* ifdef ZIP_SUPPORT */
@@ -2910,10 +2946,10 @@ dataready:
 	}
 
 	t2p_enable(output);
-	t2p->outputwritten = 0;
+	t2p->output.written = 0;
 #ifdef JPEG_SUPPORT
-	if(t2p->pdf_compression == T2P_COMPRESS_JPEG
-	   && t2p->tiff_photometric == PHOTOMETRIC_YCBCR){
+	if(t2p->codec.compression == T2P_COMPRESS_JPEG
+	   && t2p->image.photometric == PHOTOMETRIC_YCBCR){
 		bufferoffset = TIFFWriteEncodedStrip(output, (tstrip_t)0,
 						     buffer,
 						     stripsize * stripcount); 
@@ -2922,7 +2958,7 @@ dataready:
         {
 		bufferoffset = TIFFWriteEncodedStrip(output, (tstrip_t)0,
 						     buffer,
-						     t2p->tiff_datasize); 
+						     t2p->image.data_size);
 	}
 	if (buffer != NULL) {
 		_TIFFfree(buffer);
@@ -2937,7 +2973,7 @@ dataready:
 		return(0);
 	}
 	
-	written = t2p->outputwritten;
+	written = t2p->output.written;
 	return(written);
 }
 
@@ -2967,64 +3003,64 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 	uint32 xuint32=0;
 #endif
 
-	/* Fail if prior error (in particular, can't trust tiff_datasize) */
+	/* Fail if prior error (in particular, can't trust image.data_size) */
 	if (t2p->t2p_error != T2P_ERR_OK)
 		return(0);
 
 	edge |= t2p_tile_is_right_edge(t2p->tiff_tiles[t2p->pdf_page], tile);
 	edge |= t2p_tile_is_bottom_edge(t2p->tiff_tiles[t2p->pdf_page], tile);
 
-	if( (t2p->pdf_transcode == T2P_TRANSCODE_RAW) && ((edge == 0)
+	if( (t2p->codec.transcode == T2P_TRANSCODE_RAW) && ((edge == 0)
 #if defined(JPEG_SUPPORT) || defined(OJPEG_SUPPORT)
-		|| (t2p->pdf_compression == T2P_COMPRESS_JPEG)
+		|| (t2p->codec.compression == T2P_COMPRESS_JPEG)
 #endif
 	)
 	){
 #ifdef CCITT_SUPPORT
-		if(t2p->pdf_compression == T2P_COMPRESS_G4){
-			buffer= (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+		if(t2p->codec.compression == T2P_COMPRESS_G4){
+			buffer= (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 			if(buffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Can't allocate %lu bytes of memory "
                                         "for t2p_readwrite_pdf_image_tile, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-			TIFFReadRawTile(input, tile, (tdata_t) buffer, t2p->tiff_datasize);
-			if (t2p->tiff_fillorder==FILLORDER_LSB2MSB){
-					TIFFReverseBits(buffer, t2p->tiff_datasize);
+			TIFFReadRawTile(input, tile, (tdata_t) buffer, t2p->image.data_size);
+			if (t2p->image.fill_order==FILLORDER_LSB2MSB){
+					TIFFReverseBits(buffer, t2p->image.data_size);
 			}
-			t2pWriteFile(output, (tdata_t) buffer, t2p->tiff_datasize);
+			t2pWriteFile(output, (tdata_t) buffer, t2p->image.data_size);
 			_TIFFfree(buffer);
-			return(t2p->tiff_datasize);
+			return(t2p->image.data_size);
 		}
 #endif
 #ifdef ZIP_SUPPORT
-		if(t2p->pdf_compression == T2P_COMPRESS_ZIP){
-			buffer= (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+		if(t2p->codec.compression == T2P_COMPRESS_ZIP){
+			buffer= (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 			if(buffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Can't allocate %lu bytes of memory "
                                         "for t2p_readwrite_pdf_image_tile, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-			TIFFReadRawTile(input, tile, (tdata_t) buffer, t2p->tiff_datasize);
-			if (t2p->tiff_fillorder==FILLORDER_LSB2MSB){
-					TIFFReverseBits(buffer, t2p->tiff_datasize);
+			TIFFReadRawTile(input, tile, (tdata_t) buffer, t2p->image.data_size);
+			if (t2p->image.fill_order==FILLORDER_LSB2MSB){
+					TIFFReverseBits(buffer, t2p->image.data_size);
 			}
-			t2pWriteFile(output, (tdata_t) buffer, t2p->tiff_datasize);
+			t2pWriteFile(output, (tdata_t) buffer, t2p->image.data_size);
 			_TIFFfree(buffer);
-			return(t2p->tiff_datasize);
+			return(t2p->image.data_size);
 		}
 #endif
 #ifdef OJPEG_SUPPORT
-		if(t2p->tiff_compression == COMPRESSION_OJPEG){
-			if(! t2p->pdf_ojpegdata){
+		if(t2p->image.compression == COMPRESSION_OJPEG){
+			if(! t2p->codec.ojpeg_data){
 				TIFFError(TIFF2PDF_MODULE, 
 					"No support for OJPEG image %s with "
                                         "bad tables", 
@@ -3032,17 +3068,17 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-			buffer=(unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+			buffer=(unsigned char*) _TIFFmalloc(t2p->image.data_size);
 			if(buffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Can't allocate %lu bytes of memory "
                                         "for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-			_TIFFmemcpy(buffer, t2p->pdf_ojpegdata, t2p->pdf_ojpegdatalength);
+			_TIFFmemcpy(buffer, t2p->codec.ojpeg_data, t2p->codec.ojpeg_length);
 			if(edge!=0){
 				if(t2p_tile_is_bottom_edge(t2p->tiff_tiles[t2p->pdf_page], tile)){
 					buffer[7]=
@@ -3057,7 +3093,7 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 						(t2p->tiff_tiles[t2p->pdf_page].tiles_edgetilewidth ) & 0xff;
 				}
 			}
-			bufferoffset=t2p->pdf_ojpegdatalength;
+			bufferoffset=t2p->codec.ojpeg_length;
 			bufferoffset+=TIFFReadRawTile(input, 
 					tile, 
 					(tdata_t) &(((unsigned char*)buffer)[bufferoffset]), 
@@ -3070,15 +3106,15 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 		}
 #endif
 #ifdef JPEG_SUPPORT
-		if(t2p->tiff_compression == COMPRESSION_JPEG){
+		if(t2p->image.compression == COMPRESSION_JPEG){
 			unsigned char table_end[2];
 			uint32 count = 0;
-			buffer= (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+			buffer= (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 			if(buffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Can't allocate " TIFF_SIZE_FORMAT " bytes of memory "
                                         "for t2p_readwrite_pdf_image_tile, %s", 
-                                          (TIFF_SIZE_T) t2p->tiff_datasize, 
+					  (TIFF_SIZE_T) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
@@ -3120,13 +3156,13 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 		(void)0;
 	}
 
-	if(t2p->pdf_sample==T2P_SAMPLE_NOTHING){
-		buffer = (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+	if(t2p->codec.sample==T2P_SAMPLE_NOTHING){
+		buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 		if(buffer==NULL){
 			TIFFError(TIFF2PDF_MODULE, 
 				"Can't allocate %lu bytes of memory for "
                                 "t2p_readwrite_pdf_image_tile, %s", 
-				(unsigned long) t2p->tiff_datasize, 
+				(unsigned long) t2p->image.data_size,
 				TIFFFileName(input));
 			t2p->t2p_error = T2P_ERR_ERROR;
 			return(0);
@@ -3136,7 +3172,7 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 			input, 
 			tile, 
 			(tdata_t) &buffer[bufferoffset], 
-			t2p->tiff_datasize);
+			t2p->image.data_size);
 		if(read==-1){
 			TIFFError(TIFF2PDF_MODULE, 
 				"Error on decoding tile %u of %s", 
@@ -3149,33 +3185,33 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 
 	} else {
 
-		if(t2p->pdf_sample == T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG){
+		if(t2p->codec.sample == T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG){
 			septilesize=TIFFTileSize(input);
 			septilecount=TIFFNumberOfTiles(input);
-			/* tilesize=septilesize*t2p->tiff_samplesperpixel; */
-			tilecount=septilecount/t2p->tiff_samplesperpixel;
-			buffer = (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+			/* tilesize=septilesize*t2p->image.samples_per_pixel; */
+			tilecount=septilecount/t2p->image.samples_per_pixel;
+			buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 			if(buffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Can't allocate %lu bytes of memory "
                                         "for t2p_readwrite_pdf_image_tile, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
-			samplebuffer = (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+			samplebuffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 			if(samplebuffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Can't allocate %lu bytes of memory "
                                         "for t2p_readwrite_pdf_image_tile, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
 			}
 			samplebufferoffset=0;
-			for(i=0;i<t2p->tiff_samplesperpixel;i++){
+			for(i=0;i<t2p->image.samples_per_pixel;i++){
 				read = 
 					TIFFReadEncodedTile(input, 
 						tile + i*tilecount, 
@@ -3203,12 +3239,12 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 		}
 
 		if(buffer==NULL){
-			buffer = (unsigned char*) _TIFFmalloc(t2p->tiff_datasize);
+			buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
 			if(buffer==NULL){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Can't allocate %lu bytes of memory "
                                         "for t2p_readwrite_pdf_image_tile, %s", 
-					(unsigned long) t2p->tiff_datasize, 
+					(unsigned long) t2p->image.data_size,
 					TIFFFileName(input));
 				t2p->t2p_error = T2P_ERR_ERROR;
 				return(0);
@@ -3217,7 +3253,7 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 				input, 
 				tile, 
 				(tdata_t) &buffer[bufferoffset], 
-				t2p->tiff_datasize);
+				t2p->image.data_size);
 			if(read==-1){
 				TIFFError(TIFF2PDF_MODULE, 
 					"Error on decoding tile %u of %s", 
@@ -3229,21 +3265,21 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 			}
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_RGBA_TO_RGB){
-			t2p->tiff_datasize=t2p_sample_rgba_to_rgb(
+		if(t2p->codec.sample & T2P_SAMPLE_RGBA_TO_RGB){
+			t2p->image.data_size=t2p_sample_rgba_to_rgb(
 				(tdata_t)buffer, 
 				t2p->tiff_tiles[t2p->pdf_page].tiles_tilewidth
 				*t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength);
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_RGBAA_TO_RGB){
-			t2p->tiff_datasize=t2p_sample_rgbaa_to_rgb(
+		if(t2p->codec.sample & T2P_SAMPLE_RGBAA_TO_RGB){
+			t2p->image.data_size=t2p_sample_rgbaa_to_rgb(
 				(tdata_t)buffer, 
 				t2p->tiff_tiles[t2p->pdf_page].tiles_tilewidth
 				*t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength);
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_YCBCR_TO_RGB){
+		if(t2p->codec.sample & T2P_SAMPLE_YCBCR_TO_RGB){
 			TIFFError(TIFF2PDF_MODULE, 
 				"No support for YCbCr to RGB in tile for %s", 
 				TIFFFileName(input));
@@ -3252,8 +3288,8 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 			return(0);
 		}
 
-		if(t2p->pdf_sample & T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED){
-			t2p->tiff_datasize=t2p_sample_lab_signed_to_unsigned(
+		if(t2p->codec.sample & T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED){
+			t2p->image.data_size=t2p_sample_lab_signed_to_unsigned(
 				(tdata_t)buffer, 
 				t2p->tiff_tiles[t2p->pdf_page].tiles_tilewidth
 				*t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength);
@@ -3271,9 +3307,9 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 
 
 	t2p_disable(output);
-	TIFFSetField(output, TIFFTAG_PHOTOMETRIC, t2p->tiff_photometric);
-	TIFFSetField(output, TIFFTAG_BITSPERSAMPLE, t2p->tiff_bitspersample);
-	TIFFSetField(output, TIFFTAG_SAMPLESPERPIXEL, t2p->tiff_samplesperpixel);
+	TIFFSetField(output, TIFFTAG_PHOTOMETRIC, t2p->image.photometric);
+	TIFFSetField(output, TIFFTAG_BITSPERSAMPLE, t2p->image.bits_per_sample);
+	TIFFSetField(output, TIFFTAG_SAMPLESPERPIXEL, t2p->image.samples_per_pixel);
 	if(t2p_tile_is_right_edge(t2p->tiff_tiles[t2p->pdf_page], tile) == 0){
 		TIFFSetField(
 			output, 
@@ -3307,7 +3343,7 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 	TIFFSetField(output, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
 	TIFFSetField(output, TIFFTAG_FILLORDER, FILLORDER_MSB2LSB);
 
-	switch(t2p->pdf_compression){
+	switch(t2p->codec.compression){
 	case T2P_COMPRESS_NONE:
 		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
 		break;
@@ -3326,15 +3362,15 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 #ifdef ZIP_SUPPORT
 	case T2P_COMPRESS_ZIP:
 		TIFFSetField(output, TIFFTAG_COMPRESSION, COMPRESSION_DEFLATE);
-		if(t2p->pdf_defaultcompressionquality%100 != 0){
+		if(t2p->options.quality%100 != 0){
 			TIFFSetField(output, 
 				TIFFTAG_PREDICTOR, 
-				t2p->pdf_defaultcompressionquality % 100);
+				t2p->options.quality % 100);
 		}
-		if(t2p->pdf_defaultcompressionquality/100 != 0){
+		if(t2p->options.quality/100 != 0){
 			TIFFSetField(output, 
 				TIFFTAG_ZIPQUALITY, 
-				(t2p->pdf_defaultcompressionquality / 100));
+				(t2p->options.quality / 100));
 		}
 		break;
 #endif
@@ -3343,7 +3379,7 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 	}
 
 	t2p_enable(output);
-	t2p->outputwritten = 0;
+	t2p->output.written = 0;
 	bufferoffset = TIFFWriteEncodedStrip(output, (tstrip_t) 0, buffer,
 					     TIFFStripSize(output)); 
 	if (buffer != NULL) {
@@ -3358,7 +3394,7 @@ tsize_t t2p_readwrite_pdf_image_tile(T2P* t2p, TIFF* input, TIFF* output, ttile_
 		return(0);
 	}
 	
-	written = t2p->outputwritten;
+	written = t2p->output.written;
 	
 	return(written);
 }
@@ -3408,7 +3444,7 @@ int t2p_process_ojpeg_tables(T2P* t2p, TIFF* input){
 			t2p->t2p_error = T2P_ERR_ERROR;
 		return(0);
 	}
-	if(q_length < (64U * t2p->tiff_samplesperpixel)){
+	if(q_length < (64U * t2p->image.samples_per_pixel)){
 		TIFFError(TIFF2PDF_MODULE, 
 			"Bad JPEGQTables field in OJPEG image %s", 
 			TIFFFileName(input));
@@ -3450,12 +3486,12 @@ int t2p_process_ojpeg_tables(T2P* t2p, TIFF* input){
 		h_samp=1;
 		v_samp=1;
 	}
-	if(t2p->pdf_ojpegdata != NULL){
-		_TIFFfree(t2p->pdf_ojpegdata);
-		t2p->pdf_ojpegdata=NULL;
+	if(t2p->codec.ojpeg_data != NULL){
+		_TIFFfree(t2p->codec.ojpeg_data);
+		t2p->codec.ojpeg_data=NULL;
 	} 
-	t2p->pdf_ojpegdata = _TIFFmalloc(2048);
-	if(t2p->pdf_ojpegdata == NULL){
+	t2p->codec.ojpeg_data = _TIFFmalloc(2048);
+	if(t2p->codec.ojpeg_data == NULL){
 		TIFFError(TIFF2PDF_MODULE, 
 			"Can't allocate %u bytes of memory for t2p_process_ojpeg_tables, %s", 
 			2048, 
@@ -3463,146 +3499,146 @@ int t2p_process_ojpeg_tables(T2P* t2p, TIFF* input){
 		t2p->t2p_error = T2P_ERR_ERROR;
 		return(0);
 	}
-	_TIFFmemset(t2p->pdf_ojpegdata, 0x00, 2048);
-	t2p->pdf_ojpegdatalength = 0;
-	table_count=t2p->tiff_samplesperpixel;
+	_TIFFmemset(t2p->codec.ojpeg_data, 0x00, 2048);
+	t2p->codec.ojpeg_length = 0;
+	table_count=t2p->image.samples_per_pixel;
 	if(proc==JPEGPROC_BASELINE){
 		if(table_count>2) table_count=2;
 	}
-	ojpegdata=(unsigned char*)t2p->pdf_ojpegdata;
-	ojpegdata[t2p->pdf_ojpegdatalength++]=0xff;
-	ojpegdata[t2p->pdf_ojpegdatalength++]=0xd8;
-	ojpegdata[t2p->pdf_ojpegdatalength++]=0xff;
+	ojpegdata=(unsigned char*)t2p->codec.ojpeg_data;
+	ojpegdata[t2p->codec.ojpeg_length++]=0xff;
+	ojpegdata[t2p->codec.ojpeg_length++]=0xd8;
+	ojpegdata[t2p->codec.ojpeg_length++]=0xff;
 	if(proc==JPEGPROC_BASELINE){
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0xc0;
+		ojpegdata[t2p->codec.ojpeg_length++]=0xc0;
 	} else {
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0xc3;
+		ojpegdata[t2p->codec.ojpeg_length++]=0xc3;
 	}
-	ojpegdata[t2p->pdf_ojpegdatalength++]=0x00;
-	ojpegdata[t2p->pdf_ojpegdatalength++]=(8 + 3*t2p->tiff_samplesperpixel);
-	ojpegdata[t2p->pdf_ojpegdatalength++]=(t2p->tiff_bitspersample & 0xff);
+	ojpegdata[t2p->codec.ojpeg_length++]=0x00;
+	ojpegdata[t2p->codec.ojpeg_length++]=(8 + 3*t2p->image.samples_per_pixel);
+	ojpegdata[t2p->codec.ojpeg_length++]=(t2p->image.bits_per_sample & 0xff);
 	if(TIFFIsTiled(input)){
-		ojpegdata[t2p->pdf_ojpegdatalength++]=
+		ojpegdata[t2p->codec.ojpeg_length++]=
 			(t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength >> 8) & 0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=
+		ojpegdata[t2p->codec.ojpeg_length++]=
 			(t2p->tiff_tiles[t2p->pdf_page].tiles_tilelength ) & 0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=
+		ojpegdata[t2p->codec.ojpeg_length++]=
 			(t2p->tiff_tiles[t2p->pdf_page].tiles_tilewidth >> 8) & 0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=
+		ojpegdata[t2p->codec.ojpeg_length++]=
 			(t2p->tiff_tiles[t2p->pdf_page].tiles_tilewidth ) & 0xff;
 	} else {
-		ojpegdata[t2p->pdf_ojpegdatalength++]=
-			(t2p->tiff_length >> 8) & 0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=
-			(t2p->tiff_length ) & 0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=
-			(t2p->tiff_width >> 8) & 0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=
-			(t2p->tiff_width ) & 0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]=
+			(t2p->image.length >> 8) & 0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]=
+			(t2p->image.length ) & 0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]=
+			(t2p->image.width >> 8) & 0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]=
+			(t2p->image.width ) & 0xff;
 	}
-	ojpegdata[t2p->pdf_ojpegdatalength++]=(t2p->tiff_samplesperpixel & 0xff);
-	for(i=0;i<t2p->tiff_samplesperpixel;i++){
-		ojpegdata[t2p->pdf_ojpegdatalength++]=i;
+	ojpegdata[t2p->codec.ojpeg_length++]=(t2p->image.samples_per_pixel & 0xff);
+	for(i=0;i<t2p->image.samples_per_pixel;i++){
+		ojpegdata[t2p->codec.ojpeg_length++]=i;
 		if(i==0){
-			ojpegdata[t2p->pdf_ojpegdatalength] |= h_samp<<4 & 0xf0;;
-			ojpegdata[t2p->pdf_ojpegdatalength++] |= v_samp & 0x0f;
+			ojpegdata[t2p->codec.ojpeg_length] |= h_samp<<4 & 0xf0;;
+			ojpegdata[t2p->codec.ojpeg_length++] |= v_samp & 0x0f;
 		} else {
-				ojpegdata[t2p->pdf_ojpegdatalength++]= 0x11;
+				ojpegdata[t2p->codec.ojpeg_length++]= 0x11;
 		}
-		ojpegdata[t2p->pdf_ojpegdatalength++]=i;
+		ojpegdata[t2p->codec.ojpeg_length++]=i;
 	}
-	for(dest=0;dest<t2p->tiff_samplesperpixel;dest++){
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0xdb;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0x00;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0x43;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=dest;
-		_TIFFmemcpy( &(ojpegdata[t2p->pdf_ojpegdatalength++]), 
+	for(dest=0;dest<t2p->image.samples_per_pixel;dest++){
+		ojpegdata[t2p->codec.ojpeg_length++]=0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]=0xdb;
+		ojpegdata[t2p->codec.ojpeg_length++]=0x00;
+		ojpegdata[t2p->codec.ojpeg_length++]=0x43;
+		ojpegdata[t2p->codec.ojpeg_length++]=dest;
+		_TIFFmemcpy( &(ojpegdata[t2p->codec.ojpeg_length++]),
 			&(((unsigned char*)q)[64*dest]), 64);
-		t2p->pdf_ojpegdatalength+=64;
+		t2p->codec.ojpeg_length+=64;
 	}
 	offset_table=0;
 	for(dest=0;dest<table_count;dest++){
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0xc4;
-		offset_ms_l=t2p->pdf_ojpegdatalength;
-		t2p->pdf_ojpegdatalength+=2;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=dest & 0x0f;
-		_TIFFmemcpy( &(ojpegdata[t2p->pdf_ojpegdatalength]), 
+		ojpegdata[t2p->codec.ojpeg_length++]=0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]=0xc4;
+		offset_ms_l=t2p->codec.ojpeg_length;
+		t2p->codec.ojpeg_length+=2;
+		ojpegdata[t2p->codec.ojpeg_length++]=dest & 0x0f;
+		_TIFFmemcpy( &(ojpegdata[t2p->codec.ojpeg_length]),
 			&(((unsigned char*)dc)[offset_table]), 16);
 		code_count=0;
 		offset_table+=16;
 		for(i=0;i<16;i++){
-			code_count+=ojpegdata[t2p->pdf_ojpegdatalength++];
+			code_count+=ojpegdata[t2p->codec.ojpeg_length++];
 		}
 		ojpegdata[offset_ms_l]=((19+code_count)>>8) & 0xff;
 		ojpegdata[offset_ms_l+1]=(19+code_count) & 0xff;
-		_TIFFmemcpy( &(ojpegdata[t2p->pdf_ojpegdatalength]), 
+		_TIFFmemcpy( &(ojpegdata[t2p->codec.ojpeg_length]),
 			&(((unsigned char*)dc)[offset_table]), code_count);
 		offset_table+=code_count;
-		t2p->pdf_ojpegdatalength+=code_count;
+		t2p->codec.ojpeg_length+=code_count;
 	}
 	if(proc==JPEGPROC_BASELINE){
 	offset_table=0;
 		for(dest=0;dest<table_count;dest++){
-			ojpegdata[t2p->pdf_ojpegdatalength++]=0xff;
-			ojpegdata[t2p->pdf_ojpegdatalength++]=0xc4;
-			offset_ms_l=t2p->pdf_ojpegdatalength;
-			t2p->pdf_ojpegdatalength+=2;
-			ojpegdata[t2p->pdf_ojpegdatalength] |= 0x10;
-			ojpegdata[t2p->pdf_ojpegdatalength++] |=dest & 0x0f;
-			_TIFFmemcpy( &(ojpegdata[t2p->pdf_ojpegdatalength]), 
+			ojpegdata[t2p->codec.ojpeg_length++]=0xff;
+			ojpegdata[t2p->codec.ojpeg_length++]=0xc4;
+			offset_ms_l=t2p->codec.ojpeg_length;
+			t2p->codec.ojpeg_length+=2;
+			ojpegdata[t2p->codec.ojpeg_length] |= 0x10;
+			ojpegdata[t2p->codec.ojpeg_length++] |=dest & 0x0f;
+			_TIFFmemcpy( &(ojpegdata[t2p->codec.ojpeg_length]),
 				&(((unsigned char*)ac)[offset_table]), 16);
 			code_count=0;
 			offset_table+=16;
 			for(i=0;i<16;i++){
-				code_count+=ojpegdata[t2p->pdf_ojpegdatalength++];
+				code_count+=ojpegdata[t2p->codec.ojpeg_length++];
 			}	
 			ojpegdata[offset_ms_l]=((19+code_count)>>8) & 0xff;
 			ojpegdata[offset_ms_l+1]=(19+code_count) & 0xff;
-			_TIFFmemcpy( &(ojpegdata[t2p->pdf_ojpegdatalength]), 
+			_TIFFmemcpy( &(ojpegdata[t2p->codec.ojpeg_length]),
 				&(((unsigned char*)ac)[offset_table]), code_count);
 			offset_table+=code_count;
-			t2p->pdf_ojpegdatalength+=code_count;
+			t2p->codec.ojpeg_length+=code_count;
 		}
 	}
 	if(TIFFNumberOfStrips(input)>1){
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0xdd;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0x00;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0x04;
+		ojpegdata[t2p->codec.ojpeg_length++]=0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]=0xdd;
+		ojpegdata[t2p->codec.ojpeg_length++]=0x00;
+		ojpegdata[t2p->codec.ojpeg_length++]=0x04;
 		h_samp*=8;
 		v_samp*=8;
-		ri=(t2p->tiff_width+h_samp-1) / h_samp;
+		ri=(t2p->image.width+h_samp-1) / h_samp;
 		TIFFGetField(input, TIFFTAG_ROWSPERSTRIP, &rows);
 		ri*=(rows+v_samp-1)/v_samp;
-		ojpegdata[t2p->pdf_ojpegdatalength++]= (ri>>8) & 0xff;
-		ojpegdata[t2p->pdf_ojpegdatalength++]= ri & 0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]= (ri>>8) & 0xff;
+		ojpegdata[t2p->codec.ojpeg_length++]= ri & 0xff;
 	}
-	ojpegdata[t2p->pdf_ojpegdatalength++]=0xff;
-	ojpegdata[t2p->pdf_ojpegdatalength++]=0xda;
-	ojpegdata[t2p->pdf_ojpegdatalength++]=0x00;
-	ojpegdata[t2p->pdf_ojpegdatalength++]=(6 + 2*t2p->tiff_samplesperpixel);
-	ojpegdata[t2p->pdf_ojpegdatalength++]=t2p->tiff_samplesperpixel & 0xff;
-	for(i=0;i<t2p->tiff_samplesperpixel;i++){
-		ojpegdata[t2p->pdf_ojpegdatalength++]= i & 0xff;
+	ojpegdata[t2p->codec.ojpeg_length++]=0xff;
+	ojpegdata[t2p->codec.ojpeg_length++]=0xda;
+	ojpegdata[t2p->codec.ojpeg_length++]=0x00;
+	ojpegdata[t2p->codec.ojpeg_length++]=(6 + 2*t2p->image.samples_per_pixel);
+	ojpegdata[t2p->codec.ojpeg_length++]=t2p->image.samples_per_pixel & 0xff;
+	for(i=0;i<t2p->image.samples_per_pixel;i++){
+		ojpegdata[t2p->codec.ojpeg_length++]= i & 0xff;
 		if(proc==JPEGPROC_BASELINE){
-			ojpegdata[t2p->pdf_ojpegdatalength] |= 
+			ojpegdata[t2p->codec.ojpeg_length] |=
 				( ( (i>(table_count-1U)) ? (table_count-1U) : i) << 4U) & 0xf0;
-			ojpegdata[t2p->pdf_ojpegdatalength++] |= 
+			ojpegdata[t2p->codec.ojpeg_length++] |=
 				( (i>(table_count-1U)) ? (table_count-1U) : i) & 0x0f;
 		} else {
-			ojpegdata[t2p->pdf_ojpegdatalength++] =  (i << 4) & 0xf0;
+			ojpegdata[t2p->codec.ojpeg_length++] =  (i << 4) & 0xf0;
 		}
 	}
 	if(proc==JPEGPROC_BASELINE){
-		t2p->pdf_ojpegdatalength++;
-		ojpegdata[t2p->pdf_ojpegdatalength++]=0x3f;
-		t2p->pdf_ojpegdatalength++;
+		t2p->codec.ojpeg_length++;
+		ojpegdata[t2p->codec.ojpeg_length++]=0x3f;
+		t2p->codec.ojpeg_length++;
 	} else {
-		ojpegdata[t2p->pdf_ojpegdatalength++]= (lp[0] & 0xff);
-		t2p->pdf_ojpegdatalength++;
-		ojpegdata[t2p->pdf_ojpegdatalength++]= (pt[0] & 0x0f);
+		ojpegdata[t2p->codec.ojpeg_length++]= (lp[0] & 0xff);
+		t2p->codec.ojpeg_length++;
+		ojpegdata[t2p->codec.ojpeg_length++]= (pt[0] & 0x0f);
 	}
 
 	return(1);
@@ -3808,10 +3844,10 @@ tsize_t t2p_sample_planar_separate_to_contig(
 	tsize_t i=0;
 	tsize_t j=0;
 	
-	stride=samplebuffersize/t2p->tiff_samplesperpixel;
+	stride=samplebuffersize/t2p->image.samples_per_pixel;
 	for(i=0;i<stride;i++){
-		for(j=0;j<t2p->tiff_samplesperpixel;j++){
-			buffer[i*t2p->tiff_samplesperpixel + j] = samplebuffer[i + j*stride];
+		for(j=0;j<t2p->image.samples_per_pixel;j++){
+			buffer[i*t2p->image.samples_per_pixel + j] = samplebuffer[i + j*stride];
 		}
 	}
 
@@ -3828,14 +3864,14 @@ tsize_t t2p_sample_realize_palette(T2P* t2p, unsigned char* buffer){
 	uint32 i=0;
 	uint32 j=0;
         size_t data_size;
-	sample_count=t2p->tiff_width*t2p->tiff_length;
-	component_count=t2p->tiff_samplesperpixel;
+	sample_count=t2p->image.width*t2p->image.length;
+	component_count=t2p->image.samples_per_pixel;
         data_size=TIFFSafeMultiply(size_t,sample_count,component_count);
-        if( (data_size == 0U) || (t2p->tiff_datasize < 0) ||
-            (data_size > (size_t) t2p->tiff_datasize) )
+	if( (data_size == 0U) || (t2p->image.data_size < 0) ||
+	    (data_size > (size_t) t2p->image.data_size) )
         {
             TIFFError(TIFF2PDF_MODULE,
-                      "Error: sample_count * component_count > t2p->tiff_datasize");
+		      "Error: sample_count * component_count > t2p->image.data_size");
             t2p->t2p_error = T2P_ERR_ERROR;
             return 1;
         }
@@ -3844,7 +3880,7 @@ tsize_t t2p_sample_realize_palette(T2P* t2p, unsigned char* buffer){
 		palette_offset=buffer[i-1] * component_count;
 		sample_offset= (i-1) * component_count;
 		for(j=0;j<component_count;j++){
-			buffer[sample_offset+j]=t2p->pdf_palette[palette_offset+j];
+			buffer[sample_offset+j]=t2p->color.palette[palette_offset+j];
 		}
 	}
 
@@ -3958,8 +3994,8 @@ tsize_t t2p_write_pdf_header(T2P* t2p, TIFF* output){
 	int buflen=0;
 	
 	buflen = snprintf(buffer, sizeof(buffer), "%%PDF-%u.%u ",
-			  t2p->pdf_majorversion&0xff,
-			  t2p->pdf_minorversion&0xff);
+			  t2p->pdf.major_version&0xff,
+			  t2p->pdf.minor_version&0xff);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t)"\n%\342\343\317\323\n", 7);
@@ -4182,12 +4218,12 @@ tsize_t t2p_write_pdf_catalog(T2P* t2p, TIFF* output)
 	written += t2pWriteFile(output, 
 		(tdata_t)"<< \n/Type /Catalog \n/Pages ", 
 		27);
-	buflen = snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf_pages);
+	buflen = snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf.pages);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer,
 				TIFFmin((size_t)buflen, sizeof(buffer) - 1));
 	written += t2pWriteFile(output, (tdata_t) " 0 R \n", 6);
-	if(t2p->pdf_fitwindow){
+	if(t2p->options.fit_window){
 		written += t2pWriteFile(output, 
 			(tdata_t) "/ViewerPreferences <</FitWindow true>>\n", 
 			39);
@@ -4208,49 +4244,49 @@ tsize_t t2p_write_pdf_info(T2P* t2p, TIFF* input, TIFF* output)
 	char* info;
 	char buffer[512];
 
-	if(t2p->pdf_datetime[0] == '\0')
+	if(t2p->meta.datetime[0] == '\0')
 		t2p_pdf_tifftime(t2p, input);
-	if (strlen(t2p->pdf_datetime) > 0) {
+	if (strlen(t2p->meta.datetime) > 0) {
 		written += t2pWriteFile(output, (tdata_t) "<< \n/CreationDate ", 18);
-		written += t2p_write_pdf_string(t2p->pdf_datetime, output);
+		written += t2p_write_pdf_string(t2p->meta.datetime, output);
 		written += t2pWriteFile(output, (tdata_t) "\n/ModDate ", 10);
-		written += t2p_write_pdf_string(t2p->pdf_datetime, output);
+		written += t2p_write_pdf_string(t2p->meta.datetime, output);
 	}
 	written += t2pWriteFile(output, (tdata_t) "\n/Producer ", 11);
 	snprintf(buffer, sizeof(buffer), "libtiff / tiff2pdf - %d", TIFFLIB_VERSION);
 	written += t2p_write_pdf_string(buffer, output);
 	written += t2pWriteFile(output, (tdata_t) "\n", 1);
-	if (t2p->pdf_creator[0] != '\0') {
+	if (t2p->meta.creator[0] != '\0') {
 		written += t2pWriteFile(output, (tdata_t) "/Creator ", 9);
-		written += t2p_write_pdf_string(t2p->pdf_creator, output);
+		written += t2p_write_pdf_string(t2p->meta.creator, output);
 		written += t2pWriteFile(output, (tdata_t) "\n", 1);
 	} else {
 		if (TIFFGetField(input, TIFFTAG_SOFTWARE, &info) != 0 && info) {
-			if(strlen(info) >= sizeof(t2p->pdf_creator))
-				info[sizeof(t2p->pdf_creator) - 1] = '\0';
+			if(strlen(info) >= sizeof(t2p->meta.creator))
+				info[sizeof(t2p->meta.creator) - 1] = '\0';
 			written += t2pWriteFile(output, (tdata_t) "/Creator ", 9);
 			written += t2p_write_pdf_string(info, output);
 			written += t2pWriteFile(output, (tdata_t) "\n", 1);
 		}
 	}
-	if (t2p->pdf_author[0] != '\0') {
+	if (t2p->meta.author[0] != '\0') {
 		written += t2pWriteFile(output, (tdata_t) "/Author ", 8);
-		written += t2p_write_pdf_string(t2p->pdf_author, output);
+		written += t2p_write_pdf_string(t2p->meta.author, output);
 		written += t2pWriteFile(output, (tdata_t) "\n", 1);
 	} else {
 		if ((TIFFGetField(input, TIFFTAG_ARTIST, &info) != 0
 		     || TIFFGetField(input, TIFFTAG_COPYRIGHT, &info) != 0)
 		    && info) {
-			if (strlen(info) >= sizeof(t2p->pdf_author))
-				info[sizeof(t2p->pdf_author) - 1] = '\0';
+			if (strlen(info) >= sizeof(t2p->meta.author))
+				info[sizeof(t2p->meta.author) - 1] = '\0';
 			written += t2pWriteFile(output, (tdata_t) "/Author ", 8);
 			written += t2p_write_pdf_string(info, output);
 			written += t2pWriteFile(output, (tdata_t) "\n", 1);
 		}
 	}
-	if (t2p->pdf_title[0] != '\0') {
+	if (t2p->meta.title[0] != '\0') {
 		written += t2pWriteFile(output, (tdata_t) "/Title ", 7);
-		written += t2p_write_pdf_string(t2p->pdf_title, output);
+		written += t2p_write_pdf_string(t2p->meta.title, output);
 		written += t2pWriteFile(output, (tdata_t) "\n", 1);
 	} else {
 		if (TIFFGetField(input, TIFFTAG_DOCUMENTNAME, &info) != 0){
@@ -4262,22 +4298,22 @@ tsize_t t2p_write_pdf_info(T2P* t2p, TIFF* input, TIFF* output)
 			written += t2pWriteFile(output, (tdata_t) "\n", 1);
 		}
 	}
-	if (t2p->pdf_subject[0] != '\0') {
+	if (t2p->meta.subject[0] != '\0') {
 		written += t2pWriteFile(output, (tdata_t) "/Subject ", 9);
-		written += t2p_write_pdf_string(t2p->pdf_subject, output);
+		written += t2p_write_pdf_string(t2p->meta.subject, output);
 		written += t2pWriteFile(output, (tdata_t) "\n", 1);
 	} else {
 		if (TIFFGetField(input, TIFFTAG_IMAGEDESCRIPTION, &info) != 0 && info) {
-			if (strlen(info) >= sizeof(t2p->pdf_subject))
-				info[sizeof(t2p->pdf_subject) - 1] = '\0';
+			if (strlen(info) >= sizeof(t2p->meta.subject))
+				info[sizeof(t2p->meta.subject) - 1] = '\0';
 			written += t2pWriteFile(output, (tdata_t) "/Subject ", 9);
 			written += t2p_write_pdf_string(info, output);
 			written += t2pWriteFile(output, (tdata_t) "\n", 1);
 		}
 	}
-	if (t2p->pdf_keywords[0] != '\0') {
+	if (t2p->meta.keywords[0] != '\0') {
 		written += t2pWriteFile(output, (tdata_t) "/Keywords ", 10);
-		written += t2p_write_pdf_string(t2p->pdf_keywords, output);
+		written += t2p_write_pdf_string(t2p->meta.keywords, output);
 		written += t2pWriteFile(output, (tdata_t) "\n", 1);
 	}
 	written += t2pWriteFile(output, (tdata_t) ">> \n", 4);
@@ -4303,7 +4339,7 @@ void t2p_pdf_currenttime(T2P* t2p)
 	}
 
 	currenttime = localtime(&timenow);
-	snprintf(t2p->pdf_datetime, sizeof(t2p->pdf_datetime),
+	snprintf(t2p->meta.datetime, sizeof(t2p->meta.datetime),
              "D:%.4d%.2d%.2d%.2d%.2d%.2d",
              TIFFclip( (currenttime->tm_year + 1900) % 65536 , 9999),
              TIFFclip( (currenttime->tm_mon + 1) % 256 , 99),
@@ -4326,23 +4362,23 @@ void t2p_pdf_tifftime(T2P* t2p, TIFF* input)
 
 	if (TIFFGetField(input, TIFFTAG_DATETIME, &datetime) != 0
 	    && (strlen(datetime) >= 19) ){
-		t2p->pdf_datetime[0]='D';
-		t2p->pdf_datetime[1]=':';
-		t2p->pdf_datetime[2]=datetime[0];
-		t2p->pdf_datetime[3]=datetime[1];
-		t2p->pdf_datetime[4]=datetime[2];
-		t2p->pdf_datetime[5]=datetime[3];
-		t2p->pdf_datetime[6]=datetime[5];
-		t2p->pdf_datetime[7]=datetime[6];
-		t2p->pdf_datetime[8]=datetime[8];
-		t2p->pdf_datetime[9]=datetime[9];
-		t2p->pdf_datetime[10]=datetime[11];
-		t2p->pdf_datetime[11]=datetime[12];
-		t2p->pdf_datetime[12]=datetime[14];
-		t2p->pdf_datetime[13]=datetime[15];
-		t2p->pdf_datetime[14]=datetime[17];
-		t2p->pdf_datetime[15]=datetime[18];
-		t2p->pdf_datetime[16] = '\0';
+		t2p->meta.datetime[0]='D';
+		t2p->meta.datetime[1]=':';
+		t2p->meta.datetime[2]=datetime[0];
+		t2p->meta.datetime[3]=datetime[1];
+		t2p->meta.datetime[4]=datetime[2];
+		t2p->meta.datetime[5]=datetime[3];
+		t2p->meta.datetime[6]=datetime[5];
+		t2p->meta.datetime[7]=datetime[6];
+		t2p->meta.datetime[8]=datetime[8];
+		t2p->meta.datetime[9]=datetime[9];
+		t2p->meta.datetime[10]=datetime[11];
+		t2p->meta.datetime[11]=datetime[12];
+		t2p->meta.datetime[12]=datetime[14];
+		t2p->meta.datetime[13]=datetime[15];
+		t2p->meta.datetime[14]=datetime[17];
+		t2p->meta.datetime[15]=datetime[18];
+		t2p->meta.datetime[16] = '\0';
 	} else {
 		t2p_pdf_currenttime(t2p);
 	}
@@ -4365,7 +4401,7 @@ tsize_t t2p_write_pdf_pages(T2P* t2p, TIFF* output)
 	int page=0;
 	written += t2pWriteFile(output,
 		(tdata_t) "<< \n/Type /Pages \n/Kids [ ", 26);
-	page = t2p->pdf_pages+1;
+	page = t2p->pdf.pages+1;
 	for (i=0;i<t2p->tiff_pagecount;i++){
 		buflen=snprintf(buffer, sizeof(buffer), "%d", page);
 		check_snprintf_ret(t2p, buflen, buffer);
@@ -4404,24 +4440,24 @@ tsize_t t2p_write_pdf_page(uint32 object, T2P* t2p, TIFF* output){
 	int buflen=0;
 
 	written += t2pWriteFile(output, (tdata_t) "<<\n/Type /Page \n/Parent ", 24);
-	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf_pages);
+	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf.pages);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " 0 R \n", 6);
 	written += t2pWriteFile(output, (tdata_t) "/MediaBox [", 11); 
-	buflen=snprintf(buffer, sizeof(buffer), "%.4f",t2p->pdf_mediabox.x1);
+	buflen=snprintf(buffer, sizeof(buffer), "%.4f",t2p->layout.media_box.x1);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " ", 1); 
-	buflen=snprintf(buffer, sizeof(buffer), "%.4f",t2p->pdf_mediabox.y1);
+	buflen=snprintf(buffer, sizeof(buffer), "%.4f",t2p->layout.media_box.y1);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " ", 1); 
-	buflen=snprintf(buffer, sizeof(buffer), "%.4f",t2p->pdf_mediabox.x2);
+	buflen=snprintf(buffer, sizeof(buffer), "%.4f",t2p->layout.media_box.x2);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " ", 1); 
-	buflen=snprintf(buffer, sizeof(buffer), "%.4f",t2p->pdf_mediabox.y2);
+	buflen=snprintf(buffer, sizeof(buffer), "%.4f",t2p->layout.media_box.y2);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) "] \n", 3); 
@@ -4431,9 +4467,9 @@ tsize_t t2p_write_pdf_page(uint32 object, T2P* t2p, TIFF* output){
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " 0 R \n", 6);
 	written += t2pWriteFile(output, (tdata_t) "/Resources << \n", 15);
-	if (t2p->text) {
+	if (t2p->pdf.text) {
 		buflen = snprintf(buffer, sizeof(buffer), "/Font %lu 0 R\n",
-		                  (unsigned long)t2p->fonts);
+				  (unsigned long)t2p->pdf.fonts);
 		check_snprintf_ret(t2p, buflen, buffer);
 		written += t2pWriteFile(output, (tdata_t)buffer, buflen);
 	}
@@ -4473,7 +4509,7 @@ tsize_t t2p_write_pdf_page(uint32 object, T2P* t2p, TIFF* output){
 			written += t2pWriteFile(output, (tdata_t) " 0 R ", 5);
 		written += t2pWriteFile(output, (tdata_t) ">>\n", 3);
 	}
-	if(t2p->tiff_transferfunctioncount != 0) {
+	if(t2p->color.transfer_count != 0) {
 		written += t2pWriteFile(output, (tdata_t) "/ExtGState <<", 13);
 		t2pWriteFile(output, (tdata_t) "/GS1 ", 5);
 		buflen = snprintf(buffer, sizeof(buffer), "%lu",
@@ -4484,15 +4520,15 @@ tsize_t t2p_write_pdf_page(uint32 object, T2P* t2p, TIFF* output){
 		written += t2pWriteFile(output, (tdata_t) ">> \n", 4);
 	}
 	written += t2pWriteFile(output, (tdata_t) "/ProcSet [ ", 11);
-	if (t2p->text)
+	if (t2p->pdf.text)
 		written += t2pWriteFile(output, (tdata_t) "/Text ", 6);
-	if(t2p->pdf_colorspace & T2P_CS_BILEVEL 
-		|| t2p->pdf_colorspace & T2P_CS_GRAY
+	if(t2p->color.space & T2P_CS_BILEVEL
+		|| t2p->color.space & T2P_CS_GRAY
 		){
 		written += t2pWriteFile(output, (tdata_t) "/ImageB ", 8);
 	} else {
 		written += t2pWriteFile(output, (tdata_t) "/ImageC ", 8);
-		if(t2p->pdf_colorspace & T2P_CS_PALETTE){
+		if(t2p->color.space & T2P_CS_PALETTE){
 			written += t2pWriteFile(output, (tdata_t) "/ImageI ", 8);
 		}
 	}
@@ -4521,155 +4557,155 @@ void t2p_compose_pdf_page(T2P* t2p){
 	float width_ratio=0;
 	float length_ratio=0;
 	
-	t2p->pdf_xres = t2p->tiff_xres;
-	t2p->pdf_yres = t2p->tiff_yres;
-	if(t2p->pdf_overrideres) {
-		t2p->pdf_xres = t2p->pdf_defaultxres;
-		t2p->pdf_yres = t2p->pdf_defaultyres;
+	t2p->layout.xres = t2p->image.xres;
+	t2p->layout.yres = t2p->image.yres;
+	if(t2p->options.override_resolution) {
+		t2p->layout.xres = t2p->options.xres;
+		t2p->layout.yres = t2p->options.yres;
 	}
-	if(t2p->pdf_xres == 0.0)
-		t2p->pdf_xres = t2p->pdf_defaultxres;
-	if(t2p->pdf_yres == 0.0)
-		t2p->pdf_yres = t2p->pdf_defaultyres;
-	if (t2p->pdf_image_fillpage) {
-		width_ratio = t2p->pdf_defaultpagewidth/t2p->tiff_width;
-		length_ratio = t2p->pdf_defaultpagelength/t2p->tiff_length;
+	if(t2p->layout.xres == 0.0)
+		t2p->layout.xres = t2p->options.xres;
+	if(t2p->layout.yres == 0.0)
+		t2p->layout.yres = t2p->options.yres;
+	if (t2p->options.fill_page) {
+		width_ratio = t2p->options.page_width/t2p->image.width;
+		length_ratio = t2p->options.page_length/t2p->image.length;
 		if (width_ratio < length_ratio ) {
-			t2p->pdf_imagewidth = t2p->pdf_defaultpagewidth;
-			t2p->pdf_imagelength = t2p->tiff_length * width_ratio;
+			t2p->layout.image_width = t2p->options.page_width;
+			t2p->layout.image_length = t2p->image.length * width_ratio;
 		} else {
-			t2p->pdf_imagewidth = t2p->tiff_width * length_ratio;
-			t2p->pdf_imagelength = t2p->pdf_defaultpagelength;
+			t2p->layout.image_width = t2p->image.width * length_ratio;
+			t2p->layout.image_length = t2p->options.page_length;
 		}
-	} else if (t2p->tiff_resunit != RESUNIT_CENTIMETER	/* RESUNIT_NONE and */
-		&& t2p->tiff_resunit != RESUNIT_INCH) {	/* other cases */
-		t2p->pdf_imagewidth = ((float)(t2p->tiff_width))/t2p->pdf_xres;
-		t2p->pdf_imagelength = ((float)(t2p->tiff_length))/t2p->pdf_yres;
+	} else if (t2p->image.resunit != RESUNIT_CENTIMETER	/* RESUNIT_NONE and */
+		&& t2p->image.resunit != RESUNIT_INCH) {	/* other cases */
+		t2p->layout.image_width = ((float)(t2p->image.width))/t2p->layout.xres;
+		t2p->layout.image_length = ((float)(t2p->image.length))/t2p->layout.yres;
 	} else {
-		t2p->pdf_imagewidth = 
-			((float)(t2p->tiff_width))*PS_UNIT_SIZE/t2p->pdf_xres;
-		t2p->pdf_imagelength = 
-			((float)(t2p->tiff_length))*PS_UNIT_SIZE/t2p->pdf_yres;
+		t2p->layout.image_width =
+			((float)(t2p->image.width))*PS_UNIT_SIZE/t2p->layout.xres;
+		t2p->layout.image_length =
+			((float)(t2p->image.length))*PS_UNIT_SIZE/t2p->layout.yres;
 	}
-	if(t2p->pdf_overridepagesize != 0) {
-		t2p->pdf_pagewidth = t2p->pdf_defaultpagewidth;
-		t2p->pdf_pagelength = t2p->pdf_defaultpagelength;
+	if(t2p->options.override_size != 0) {
+		t2p->layout.page_width = t2p->options.page_width;
+		t2p->layout.page_length = t2p->options.page_length;
 	} else {
-		t2p->pdf_pagewidth = t2p->pdf_imagewidth;
-		t2p->pdf_pagelength = t2p->pdf_imagelength;
+		t2p->layout.page_width = t2p->layout.image_width;
+		t2p->layout.page_length = t2p->layout.image_length;
 	}
-	t2p->pdf_mediabox.x1=0.0;
-	t2p->pdf_mediabox.y1=0.0;
-	t2p->pdf_mediabox.x2=t2p->pdf_pagewidth;
-	t2p->pdf_mediabox.y2=t2p->pdf_pagelength;
-	t2p->pdf_imagebox.x1=0.0;
-	t2p->pdf_imagebox.y1=0.0;
-	t2p->pdf_imagebox.x2=t2p->pdf_imagewidth;
-	t2p->pdf_imagebox.y2=t2p->pdf_imagelength;
-	if(t2p->pdf_overridepagesize!=0){
-		t2p->pdf_imagebox.x1+=((t2p->pdf_pagewidth-t2p->pdf_imagewidth)/2.0F);
-		t2p->pdf_imagebox.y1+=((t2p->pdf_pagelength-t2p->pdf_imagelength)/2.0F);
-		t2p->pdf_imagebox.x2+=((t2p->pdf_pagewidth-t2p->pdf_imagewidth)/2.0F);
-		t2p->pdf_imagebox.y2+=((t2p->pdf_pagelength-t2p->pdf_imagelength)/2.0F);
+	t2p->layout.media_box.x1=0.0;
+	t2p->layout.media_box.y1=0.0;
+	t2p->layout.media_box.x2=t2p->layout.page_width;
+	t2p->layout.media_box.y2=t2p->layout.page_length;
+	t2p->layout.image_box.x1=0.0;
+	t2p->layout.image_box.y1=0.0;
+	t2p->layout.image_box.x2=t2p->layout.image_width;
+	t2p->layout.image_box.y2=t2p->layout.image_length;
+	if(t2p->options.override_size!=0){
+		t2p->layout.image_box.x1+=((t2p->layout.page_width-t2p->layout.image_width)/2.0F);
+		t2p->layout.image_box.y1+=((t2p->layout.page_length-t2p->layout.image_length)/2.0F);
+		t2p->layout.image_box.x2+=((t2p->layout.page_width-t2p->layout.image_width)/2.0F);
+		t2p->layout.image_box.y2+=((t2p->layout.page_length-t2p->layout.image_length)/2.0F);
 	}
-	if(t2p->tiff_orientation > 4){
-		f=t2p->pdf_mediabox.x2;
-		t2p->pdf_mediabox.x2=t2p->pdf_mediabox.y2;
-		t2p->pdf_mediabox.y2=f;
+	if(t2p->image.orientation > 4){
+		f=t2p->layout.media_box.x2;
+		t2p->layout.media_box.x2=t2p->layout.media_box.y2;
+		t2p->layout.media_box.y2=f;
 	}
 	istiled=((t2p->tiff_tiles[t2p->pdf_page]).tiles_tilecount==0) ? 0 : 1;
 	if(istiled==0){
-		t2p_compose_pdf_page_orient(&(t2p->pdf_imagebox), t2p->tiff_orientation);
+		t2p_compose_pdf_page_orient(&(t2p->layout.image_box), t2p->image.orientation);
 		return;
 	} else {
 		tilewidth=(t2p->tiff_tiles[t2p->pdf_page]).tiles_tilewidth;
 		tilelength=(t2p->tiff_tiles[t2p->pdf_page]).tiles_tilelength;
 		if( tilewidth > INT_MAX ||
 		    tilelength > INT_MAX ||
-		    t2p->tiff_width > INT_MAX - tilewidth ||
-		    t2p->tiff_length > INT_MAX - tilelength )
+		    t2p->image.width > INT_MAX - tilewidth ||
+		    t2p->image.length > INT_MAX - tilelength )
 		{
 		    TIFFError(TIFF2PDF_MODULE, "Integer overflow");
 		    t2p->t2p_error = T2P_ERR_ERROR;
 		    return;
 		}
-		tilecountx=(t2p->tiff_width + 
+		tilecountx=(t2p->image.width +
 			tilewidth -1)/ 
 			tilewidth;
 		(t2p->tiff_tiles[t2p->pdf_page]).tiles_tilecountx=tilecountx;
-		tilecounty=(t2p->tiff_length + 
+		tilecounty=(t2p->image.length +
 			tilelength -1)/ 
 			tilelength;
 		(t2p->tiff_tiles[t2p->pdf_page]).tiles_tilecounty=tilecounty;
 		(t2p->tiff_tiles[t2p->pdf_page]).tiles_edgetilewidth=
-			t2p->tiff_width % tilewidth;
+			t2p->image.width % tilewidth;
 		(t2p->tiff_tiles[t2p->pdf_page]).tiles_edgetilelength=
-			t2p->tiff_length % tilelength;
+			t2p->image.length % tilelength;
 		tiles=(t2p->tiff_tiles[t2p->pdf_page]).tiles_tiles;
 		for(i2=0;i2<tilecounty-1;i2++){
 			for(i=0;i<tilecountx-1;i++){
 				boxp=&(tiles[i2*tilecountx+i].tile_box);
 				boxp->x1 = 
-					t2p->pdf_imagebox.x1 
-					+ ((float)(t2p->pdf_imagewidth * i * tilewidth)
-					/ (float)t2p->tiff_width);
+					t2p->layout.image_box.x1
+					+ ((float)(t2p->layout.image_width * i * tilewidth)
+					/ (float)t2p->image.width);
 				boxp->x2 = 
-					t2p->pdf_imagebox.x1 
-					+ ((float)(t2p->pdf_imagewidth * (i+1) * tilewidth)
-					/ (float)t2p->tiff_width);
+					t2p->layout.image_box.x1
+					+ ((float)(t2p->layout.image_width * (i+1) * tilewidth)
+					/ (float)t2p->image.width);
 				boxp->y1 = 
-					t2p->pdf_imagebox.y2 
-					- ((float)(t2p->pdf_imagelength * (i2+1) * tilelength)
-					/ (float)t2p->tiff_length);
+					t2p->layout.image_box.y2
+					- ((float)(t2p->layout.image_length * (i2+1) * tilelength)
+					/ (float)t2p->image.length);
 				boxp->y2 = 
-					t2p->pdf_imagebox.y2 
-					- ((float)(t2p->pdf_imagelength * i2 * tilelength)
-					/ (float)t2p->tiff_length);
+					t2p->layout.image_box.y2
+					- ((float)(t2p->layout.image_length * i2 * tilelength)
+					/ (float)t2p->image.length);
 			}
 			boxp=&(tiles[i2*tilecountx+i].tile_box);
 			boxp->x1 = 
-				t2p->pdf_imagebox.x1 
-				+ ((float)(t2p->pdf_imagewidth * i * tilewidth)
-				/ (float)t2p->tiff_width);
-			boxp->x2 = t2p->pdf_imagebox.x2;
+				t2p->layout.image_box.x1
+				+ ((float)(t2p->layout.image_width * i * tilewidth)
+				/ (float)t2p->image.width);
+			boxp->x2 = t2p->layout.image_box.x2;
 			boxp->y1 = 
-				t2p->pdf_imagebox.y2 
-				- ((float)(t2p->pdf_imagelength * (i2+1) * tilelength)
-				/ (float)t2p->tiff_length);
+				t2p->layout.image_box.y2
+				- ((float)(t2p->layout.image_length * (i2+1) * tilelength)
+				/ (float)t2p->image.length);
 			boxp->y2 = 
-				t2p->pdf_imagebox.y2 
-				- ((float)(t2p->pdf_imagelength * i2 * tilelength)
-				/ (float)t2p->tiff_length);
+				t2p->layout.image_box.y2
+				- ((float)(t2p->layout.image_length * i2 * tilelength)
+				/ (float)t2p->image.length);
 		}
 		for(i=0;i<tilecountx-1;i++){
 			boxp=&(tiles[i2*tilecountx+i].tile_box);
 			boxp->x1 = 
-				t2p->pdf_imagebox.x1 
-				+ ((float)(t2p->pdf_imagewidth * i * tilewidth)
-				/ (float)t2p->tiff_width);
+				t2p->layout.image_box.x1
+				+ ((float)(t2p->layout.image_width * i * tilewidth)
+				/ (float)t2p->image.width);
 			boxp->x2 = 
-				t2p->pdf_imagebox.x1 
-				+ ((float)(t2p->pdf_imagewidth * (i+1) * tilewidth)
-				/ (float)t2p->tiff_width);
-			boxp->y1 = t2p->pdf_imagebox.y1;
+				t2p->layout.image_box.x1
+				+ ((float)(t2p->layout.image_width * (i+1) * tilewidth)
+				/ (float)t2p->image.width);
+			boxp->y1 = t2p->layout.image_box.y1;
 			boxp->y2 = 
-				t2p->pdf_imagebox.y2 
-				- ((float)(t2p->pdf_imagelength * i2 * tilelength)
-				/ (float)t2p->tiff_length);
+				t2p->layout.image_box.y2
+				- ((float)(t2p->layout.image_length * i2 * tilelength)
+				/ (float)t2p->image.length);
 		}
 		boxp=&(tiles[i2*tilecountx+i].tile_box);
 		boxp->x1 = 
-			t2p->pdf_imagebox.x1 
-			+ ((float)(t2p->pdf_imagewidth * i * tilewidth)
-			/ (float)t2p->tiff_width);
-		boxp->x2 = t2p->pdf_imagebox.x2;
-		boxp->y1 = t2p->pdf_imagebox.y1;
+			t2p->layout.image_box.x1
+			+ ((float)(t2p->layout.image_width * i * tilewidth)
+			/ (float)t2p->image.width);
+		boxp->x2 = t2p->layout.image_box.x2;
+		boxp->y1 = t2p->layout.image_box.y1;
 		boxp->y2 = 
-			t2p->pdf_imagebox.y2 
-			- ((float)(t2p->pdf_imagelength * i2 * tilelength)
-			/ (float)t2p->tiff_length);
+			t2p->layout.image_box.y2
+			- ((float)(t2p->layout.image_length * i2 * tilelength)
+			/ (float)t2p->image.length);
 	}
-	if(t2p->tiff_orientation==0 || t2p->tiff_orientation==1){
+	if(t2p->image.orientation==0 || t2p->image.orientation==1){
 		for(i=0;i<(t2p->tiff_tiles[t2p->pdf_page]).tiles_tilecount;i++){
 			t2p_compose_pdf_page_orient( &(tiles[i].tile_box) , 0);
 		}
@@ -4677,36 +4713,36 @@ void t2p_compose_pdf_page(T2P* t2p){
 	}
 	for(i=0;i<(t2p->tiff_tiles[t2p->pdf_page]).tiles_tilecount;i++){
 		boxp=&(tiles[i].tile_box);
-		boxp->x1 -= t2p->pdf_imagebox.x1;
-		boxp->x2 -= t2p->pdf_imagebox.x1;
-		boxp->y1 -= t2p->pdf_imagebox.y1;
-		boxp->y2 -= t2p->pdf_imagebox.y1;
-		if(t2p->tiff_orientation==2 || t2p->tiff_orientation==3){
-			boxp->x1 = t2p->pdf_imagebox.x2 - t2p->pdf_imagebox.x1 - boxp->x1;
-			boxp->x2 = t2p->pdf_imagebox.x2 - t2p->pdf_imagebox.x1 - boxp->x2;
+		boxp->x1 -= t2p->layout.image_box.x1;
+		boxp->x2 -= t2p->layout.image_box.x1;
+		boxp->y1 -= t2p->layout.image_box.y1;
+		boxp->y2 -= t2p->layout.image_box.y1;
+		if(t2p->image.orientation==2 || t2p->image.orientation==3){
+			boxp->x1 = t2p->layout.image_box.x2 - t2p->layout.image_box.x1 - boxp->x1;
+			boxp->x2 = t2p->layout.image_box.x2 - t2p->layout.image_box.x1 - boxp->x2;
 		}
-		if(t2p->tiff_orientation==3 || t2p->tiff_orientation==4){
-			boxp->y1 = t2p->pdf_imagebox.y2 - t2p->pdf_imagebox.y1 - boxp->y1;
-			boxp->y2 = t2p->pdf_imagebox.y2 - t2p->pdf_imagebox.y1 - boxp->y2;
+		if(t2p->image.orientation==3 || t2p->image.orientation==4){
+			boxp->y1 = t2p->layout.image_box.y2 - t2p->layout.image_box.y1 - boxp->y1;
+			boxp->y2 = t2p->layout.image_box.y2 - t2p->layout.image_box.y1 - boxp->y2;
 		}
-		if(t2p->tiff_orientation==8 || t2p->tiff_orientation==5){
-			boxp->y1 = t2p->pdf_imagebox.y2 - t2p->pdf_imagebox.y1 - boxp->y1;
-			boxp->y2 = t2p->pdf_imagebox.y2 - t2p->pdf_imagebox.y1 - boxp->y2;
+		if(t2p->image.orientation==8 || t2p->image.orientation==5){
+			boxp->y1 = t2p->layout.image_box.y2 - t2p->layout.image_box.y1 - boxp->y1;
+			boxp->y2 = t2p->layout.image_box.y2 - t2p->layout.image_box.y1 - boxp->y2;
 		}
-		if(t2p->tiff_orientation==5 || t2p->tiff_orientation==6){
-			boxp->x1 = t2p->pdf_imagebox.x2 - t2p->pdf_imagebox.x1 - boxp->x1;
-			boxp->x2 = t2p->pdf_imagebox.x2 - t2p->pdf_imagebox.x1 - boxp->x2;
+		if(t2p->image.orientation==5 || t2p->image.orientation==6){
+			boxp->x1 = t2p->layout.image_box.x2 - t2p->layout.image_box.x1 - boxp->x1;
+			boxp->x2 = t2p->layout.image_box.x2 - t2p->layout.image_box.x1 - boxp->x2;
 		}
-		if(t2p->tiff_orientation > 4){
+		if(t2p->image.orientation > 4){
 			f=boxp->x1;
 			boxp->x1 = boxp->y1;
 			boxp->y1 = f;
 			f=boxp->x2;
 			boxp->x2 = boxp->y2;
 			boxp->y2 = f; 
-			t2p_compose_pdf_page_orient_flip(boxp, t2p->tiff_orientation);
+			t2p_compose_pdf_page_orient_flip(boxp, t2p->image.orientation);
 		} else {
-			t2p_compose_pdf_page_orient(boxp, t2p->tiff_orientation);
+			t2p_compose_pdf_page_orient(boxp, t2p->image.orientation);
 		}
 		
 	}
@@ -4867,7 +4903,7 @@ tsize_t t2p_write_pdf_page_content_stream(T2P* t2p, TIFF* output){
 			box=t2p->tiff_tiles[t2p->pdf_page].tiles_tiles[i].tile_box;
 			buflen=snprintf(buffer, sizeof(buffer), 
 				"q %s %.4f %.4f %.4f %.4f %.4f %.4f cm /Im%d_%ld Do Q\n", 
-				t2p->tiff_transferfunctioncount?"/GS1 gs ":"",
+				t2p->color.transfer_count?"/GS1 gs ":"",
 				box.mat[0],
 				box.mat[1],
 				box.mat[3],
@@ -4880,10 +4916,10 @@ tsize_t t2p_write_pdf_page_content_stream(T2P* t2p, TIFF* output){
 			written += t2p_write_pdf_stream(buffer, buflen, output);
 		}
 	} else {
-		box=t2p->pdf_imagebox;
+		box=t2p->layout.image_box;
 		buflen=snprintf(buffer, sizeof(buffer), 
 			"q %s %.4f %.4f %.4f %.4f %.4f %.4f cm /Im%d Do Q\n", 
-			t2p->tiff_transferfunctioncount?"/GS1 gs ":"",
+			t2p->color.transfer_count?"/GS1 gs ":"",
 			box.mat[0],
 			box.mat[1],
 			box.mat[3],
@@ -4895,10 +4931,10 @@ tsize_t t2p_write_pdf_page_content_stream(T2P* t2p, TIFF* output){
 		written += t2p_write_pdf_stream(buffer, buflen, output);
 	}
 
-	if (t2p->text) {
-		size_t length = t2p->text(t2p->outputfile, t2p->pdf_pagewidth,
-		                          t2p->pdf_pagelength, t2p->map);
-		if (ferror(t2p->outputfile) || length > INT_MAX)
+	if (t2p->pdf.text) {
+		size_t length = t2p->pdf.text(t2p->output.file, t2p->layout.page_width,
+					  t2p->layout.page_length, t2p->pdf.map);
+		if (ferror(t2p->output.file) || length > INT_MAX)
 			t2p->t2p_error = T2P_ERR_ERROR;
 		else
 			written += (tsize_t)length;
@@ -4919,7 +4955,7 @@ tsize_t t2p_write_pdf_xobject_stream_dict(ttile_t tile,
 	char buffer[32];
 	int buflen=0;
 
-	written += t2p_write_pdf_stream_dict(0, t2p->pdf_xrefcount+1, output); 
+	written += t2p_write_pdf_stream_dict(0, t2p->pdf.xref_count+1, output);
 	written += t2pWriteFile(output, 
 		(tdata_t) "/Type /XObject \n/Subtype /Image \n/Name /Im", 
 		42);
@@ -4934,7 +4970,7 @@ tsize_t t2p_write_pdf_xobject_stream_dict(ttile_t tile,
 	}
 	written += t2pWriteFile(output, (tdata_t) "\n/Width ", 8);
 	if(tile==0){
-		buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->tiff_width);
+		buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->image.width);
 	} else {
 		if(t2p_tile_is_right_edge(t2p->tiff_tiles[t2p->pdf_page], tile-1)!=0){
 			buflen=snprintf(buffer, sizeof(buffer), "%lu",
@@ -4948,7 +4984,7 @@ tsize_t t2p_write_pdf_xobject_stream_dict(ttile_t tile,
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) "\n/Height ", 9);
 	if(tile==0){
-		buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->tiff_length);
+		buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->image.length);
 	} else {
 		if(t2p_tile_is_bottom_edge(t2p->tiff_tiles[t2p->pdf_page], tile-1)!=0){
 			buflen=snprintf(buffer, sizeof(buffer), "%lu",
@@ -4961,18 +4997,18 @@ tsize_t t2p_write_pdf_xobject_stream_dict(ttile_t tile,
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) "\n/BitsPerComponent ", 19);
-	buflen=snprintf(buffer, sizeof(buffer), "%u", t2p->tiff_bitspersample);
+	buflen=snprintf(buffer, sizeof(buffer), "%u", t2p->image.bits_per_sample);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) "\n/ColorSpace ", 13);
 	written += t2p_write_pdf_xobject_cs(t2p, output);
-	if (t2p->pdf_image_interpolate)
+	if (t2p->options.interpolate)
 		written += t2pWriteFile(output,
 					 (tdata_t) "\n/Interpolate true", 18);
-	if( (t2p->pdf_switchdecode != 0)
+	if( (t2p->color.switch_decode != 0)
 #ifdef CCITT_SUPPORT
-		&& ! (t2p->pdf_colorspace & T2P_CS_BILEVEL 
-		&& t2p->pdf_compression == T2P_COMPRESS_G4)
+		&& ! (t2p->color.space & T2P_CS_BILEVEL
+		&& t2p->codec.compression == T2P_COMPRESS_G4)
 #endif
 		){
 		written += t2p_write_pdf_xobject_decode(t2p, output);
@@ -4998,50 +5034,50 @@ tsize_t t2p_write_pdf_xobject_cs(T2P* t2p, TIFF* output){
 	float Y_W=1.0;
 	float Z_W=1.0;
 	
-	if( (t2p->pdf_colorspace & T2P_CS_ICCBASED) != 0){
+	if( (t2p->color.space & T2P_CS_ICCBASED) != 0){
 		written += t2p_write_pdf_xobject_icccs(t2p, output);
 		return(written);
 	}
-	if( (t2p->pdf_colorspace & T2P_CS_PALETTE) != 0){
+	if( (t2p->color.space & T2P_CS_PALETTE) != 0){
 		written += t2pWriteFile(output, (tdata_t) "[ /Indexed ", 11);
-		t2p->pdf_colorspace ^= T2P_CS_PALETTE;
+		t2p->color.space ^= T2P_CS_PALETTE;
 		written += t2p_write_pdf_xobject_cs(t2p, output);
-		t2p->pdf_colorspace |= T2P_CS_PALETTE;
-		buflen=snprintf(buffer, sizeof(buffer), "%u", (0x0001 << t2p->tiff_bitspersample)-1 );
+		t2p->color.space |= T2P_CS_PALETTE;
+		buflen=snprintf(buffer, sizeof(buffer), "%u", (0x0001 << t2p->image.bits_per_sample)-1 );
 		check_snprintf_ret(t2p, buflen, buffer);
 		written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 		written += t2pWriteFile(output, (tdata_t) " ", 1);
-		buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf_palettecs ); 
+		buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf.palette_cs );
 		check_snprintf_ret(t2p, buflen, buffer);
 		written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 		written += t2pWriteFile(output, (tdata_t) " 0 R ]\n", 7);
 		return(written);
 	}
-	if(t2p->pdf_colorspace & T2P_CS_BILEVEL){
+	if(t2p->color.space & T2P_CS_BILEVEL){
 			written += t2pWriteFile(output, (tdata_t) "/DeviceGray \n", 13);
 	}
-	if(t2p->pdf_colorspace & T2P_CS_GRAY){
-			if(t2p->pdf_colorspace & T2P_CS_CALGRAY){
+	if(t2p->color.space & T2P_CS_GRAY){
+			if(t2p->color.space & T2P_CS_CALGRAY){
 				written += t2p_write_pdf_xobject_calcs(t2p, output);
 			} else {
 				written += t2pWriteFile(output, (tdata_t) "/DeviceGray \n", 13);
 			}
 	}
-	if(t2p->pdf_colorspace & T2P_CS_RGB){
-			if(t2p->pdf_colorspace & T2P_CS_CALRGB){
+	if(t2p->color.space & T2P_CS_RGB){
+			if(t2p->color.space & T2P_CS_CALRGB){
 				written += t2p_write_pdf_xobject_calcs(t2p, output);
 			} else {
 				written += t2pWriteFile(output, (tdata_t) "/DeviceRGB \n", 12);
 			}
 	}
-	if(t2p->pdf_colorspace & T2P_CS_CMYK){
+	if(t2p->color.space & T2P_CS_CMYK){
 			written += t2pWriteFile(output, (tdata_t) "/DeviceCMYK \n", 13);
 	}
-	if(t2p->pdf_colorspace & T2P_CS_LAB){
+	if(t2p->color.space & T2P_CS_LAB){
 			written += t2pWriteFile(output, (tdata_t) "[/Lab << \n", 10);
 			written += t2pWriteFile(output, (tdata_t) "/WhitePoint ", 12);
-			X_W = t2p->tiff_whitechromaticities[0];
-			Y_W = t2p->tiff_whitechromaticities[1];
+			X_W = t2p->color.white_chromaticities[0];
+			Y_W = t2p->color.white_chromaticities[1];
 			Z_W = 1.0F - (X_W + Y_W);
 			X_W /= Y_W;
 			Z_W /= Y_W;
@@ -5051,10 +5087,10 @@ tsize_t t2p_write_pdf_xobject_cs(T2P* t2p, TIFF* output){
 			written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 			written += t2pWriteFile(output, (tdata_t) "/Range ", 7);
 			buflen=snprintf(buffer, sizeof(buffer), "[%d %d %d %d] \n", 
-				t2p->pdf_labrange[0], 
-				t2p->pdf_labrange[1], 
-				t2p->pdf_labrange[2], 
-				t2p->pdf_labrange[3]);
+				t2p->color.lab_range[0],
+				t2p->color.lab_range[1],
+				t2p->color.lab_range[2],
+				t2p->color.lab_range[3]);
 			check_snprintf_ret(t2p, buflen, buffer);
 			written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 			written += t2pWriteFile(output, (tdata_t) ">>] \n", 5);
@@ -5072,26 +5108,26 @@ tsize_t t2p_write_pdf_transfer(T2P* t2p, TIFF* output){
 	int buflen=0;
 
 	written += t2pWriteFile(output, (tdata_t) "<< /Type /ExtGState \n/TR ", 25);
-	if(t2p->tiff_transferfunctioncount == 1){
+	if(t2p->color.transfer_count == 1){
 		buflen=snprintf(buffer, sizeof(buffer), "%lu",
-			       (unsigned long)(t2p->pdf_xrefcount + 1));
+			       (unsigned long)(t2p->pdf.xref_count + 1));
 		check_snprintf_ret(t2p, buflen, buffer);
 		written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 		written += t2pWriteFile(output, (tdata_t) " 0 R ", 5);
 	} else {
 		written += t2pWriteFile(output, (tdata_t) "[ ", 2);
 		buflen=snprintf(buffer, sizeof(buffer), "%lu",
-			       (unsigned long)(t2p->pdf_xrefcount + 1));
+			       (unsigned long)(t2p->pdf.xref_count + 1));
 		check_snprintf_ret(t2p, buflen, buffer);
 		written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 		written += t2pWriteFile(output, (tdata_t) " 0 R ", 5);
 		buflen=snprintf(buffer, sizeof(buffer), "%lu",
-			       (unsigned long)(t2p->pdf_xrefcount + 2));
+			       (unsigned long)(t2p->pdf.xref_count + 2));
 		check_snprintf_ret(t2p, buflen, buffer);
 		written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 		written += t2pWriteFile(output, (tdata_t) " 0 R ", 5);
 		buflen=snprintf(buffer, sizeof(buffer), "%lu",
-			       (unsigned long)(t2p->pdf_xrefcount + 3));
+			       (unsigned long)(t2p->pdf.xref_count + 3));
 		check_snprintf_ret(t2p, buflen, buffer);
 		written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 		written += t2pWriteFile(output, (tdata_t) " 0 R ", 5);
@@ -5114,11 +5150,11 @@ tsize_t t2p_write_pdf_transfer_dict(T2P* t2p, TIFF* output, uint16 i){
 	written += t2pWriteFile(output, (tdata_t) "/FunctionType 0 \n", 17);
 	written += t2pWriteFile(output, (tdata_t) "/Domain [0.0 1.0] \n", 19);
 	written += t2pWriteFile(output, (tdata_t) "/Range [0.0 1.0] \n", 18);
-	buflen=snprintf(buffer, sizeof(buffer), "/Size [%u] \n", (1<<t2p->tiff_bitspersample));
+	buflen=snprintf(buffer, sizeof(buffer), "/Size [%u] \n", (1<<t2p->image.bits_per_sample));
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) "/BitsPerSample 16 \n", 19);
-	written += t2p_write_pdf_stream_dict(((tsize_t)1)<<(t2p->tiff_bitspersample+1), 0, output);
+	written += t2p_write_pdf_stream_dict(((tsize_t)1)<<(t2p->image.bits_per_sample+1), 0, output);
 
 	return(written);
 }
@@ -5129,8 +5165,8 @@ tsize_t t2p_write_pdf_transfer_stream(T2P* t2p, TIFF* output, uint16 i){
 	tsize_t written=0;
 
 	written += t2p_write_pdf_stream(
-		t2p->tiff_transferfunction[i], 
-		(((tsize_t)1)<<(t2p->tiff_bitspersample+1)), 
+		t2p->color.transfer_function[i],
+		(((tsize_t)1)<<(t2p->image.bits_per_sample+1)),
 		output);
 
 	return(written);
@@ -5173,25 +5209,25 @@ tsize_t t2p_write_pdf_xobject_calcs(T2P* t2p, TIFF* output){
 	float B=1.0;
 	
 	written += t2pWriteFile(output, (tdata_t) "[", 1);
-	if(t2p->pdf_colorspace & T2P_CS_CALGRAY){
+	if(t2p->color.space & T2P_CS_CALGRAY){
 		written += t2pWriteFile(output, (tdata_t) "/CalGray ", 9);
-		X_W = t2p->tiff_whitechromaticities[0];
-		Y_W = t2p->tiff_whitechromaticities[1];
+		X_W = t2p->color.white_chromaticities[0];
+		Y_W = t2p->color.white_chromaticities[1];
 		Z_W = 1.0F - (X_W + Y_W);
 		X_W /= Y_W;
 		Z_W /= Y_W;
 		Y_W = 1.0F;
 	}
-	if(t2p->pdf_colorspace & T2P_CS_CALRGB){
+	if(t2p->color.space & T2P_CS_CALRGB){
 		written += t2pWriteFile(output, (tdata_t) "/CalRGB ", 8);
-		x_w = t2p->tiff_whitechromaticities[0];
-		y_w = t2p->tiff_whitechromaticities[1];
-		x_r = t2p->tiff_primarychromaticities[0];
-		y_r = t2p->tiff_primarychromaticities[1];
-		x_g = t2p->tiff_primarychromaticities[2];
-		y_g = t2p->tiff_primarychromaticities[3];
-		x_b = t2p->tiff_primarychromaticities[4];
-		y_b = t2p->tiff_primarychromaticities[5];
+		x_w = t2p->color.white_chromaticities[0];
+		y_w = t2p->color.white_chromaticities[1];
+		x_r = t2p->color.primary_chromaticities[0];
+		y_r = t2p->color.primary_chromaticities[1];
+		x_g = t2p->color.primary_chromaticities[2];
+		y_g = t2p->color.primary_chromaticities[3];
+		x_b = t2p->color.primary_chromaticities[4];
+		y_b = t2p->color.primary_chromaticities[5];
 		z_w = y_w * ((x_g - x_b)*y_r - (x_r-x_b)*y_g + (x_r-x_g)*y_b);
 		Y_R = (y_r/R) * ((x_g-x_b)*y_w - (x_w-x_b)*y_g + (x_w-x_g)*y_b) / z_w;
 		X_R = Y_R * x_r / y_r;
@@ -5210,14 +5246,14 @@ tsize_t t2p_write_pdf_xobject_calcs(T2P* t2p, TIFF* output){
 		Y_W = 1.0;
 	}
 	written += t2pWriteFile(output, (tdata_t) "<< \n", 4);
-	if(t2p->pdf_colorspace & T2P_CS_CALGRAY){
+	if(t2p->color.space & T2P_CS_CALGRAY){
 		written += t2pWriteFile(output, (tdata_t) "/WhitePoint ", 12);
 		buflen=snprintf(buffer, sizeof(buffer), "[%.4f %.4f %.4f] \n", X_W, Y_W, Z_W);
 		check_snprintf_ret(t2p, buflen, buffer);
 		written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 		written += t2pWriteFile(output, (tdata_t) "/Gamma 2.2 \n", 12);
 	}
-	if(t2p->pdf_colorspace & T2P_CS_CALRGB){
+	if(t2p->color.space & T2P_CS_CALRGB){
 		written += t2pWriteFile(output, (tdata_t) "/WhitePoint ", 12);
 		buflen=snprintf(buffer, sizeof(buffer), "[%.4f %.4f %.4f] \n", X_W, Y_W, Z_W);
 		check_snprintf_ret(t2p, buflen, buffer);
@@ -5248,7 +5284,7 @@ tsize_t t2p_write_pdf_xobject_icccs(T2P* t2p, TIFF* output){
 	int buflen=0;
 	
 	written += t2pWriteFile(output, (tdata_t) "[/ICCBased ", 11);
-	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf_icccs);
+	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf.icc_cs);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " 0 R] \n", 7);
@@ -5264,14 +5300,14 @@ tsize_t t2p_write_pdf_xobject_icccs_dict(T2P* t2p, TIFF* output){
 	int buflen=0;
 	
 	written += t2pWriteFile(output, (tdata_t) "/N ", 3);
-	buflen=snprintf(buffer, sizeof(buffer), "%u \n", t2p->tiff_samplesperpixel);
+	buflen=snprintf(buffer, sizeof(buffer), "%u \n", t2p->image.samples_per_pixel);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) "/Alternate ", 11);
-	t2p->pdf_colorspace ^= T2P_CS_ICCBASED;
+	t2p->color.space ^= T2P_CS_ICCBASED;
 	written += t2p_write_pdf_xobject_cs(t2p, output);
-	t2p->pdf_colorspace |= T2P_CS_ICCBASED;
-	written += t2p_write_pdf_stream_dict(t2p->tiff_iccprofilelength, 0, output);
+	t2p->color.space |= T2P_CS_ICCBASED;
+	written += t2p_write_pdf_stream_dict(t2p->color.icc_length, 0, output);
 	
 	return(written);
 }
@@ -5282,8 +5318,8 @@ tsize_t t2p_write_pdf_xobject_icccs_stream(T2P* t2p, TIFF* output){
 	tsize_t written=0;
 
 	written += t2p_write_pdf_stream(
-				(tdata_t) t2p->tiff_iccprofile, 
-				(tsize_t) t2p->tiff_iccprofilelength, 
+				(tdata_t) t2p->color.icc_profile,
+				(tsize_t) t2p->color.icc_length,
 				output);
 	
 	return(written);
@@ -5299,8 +5335,8 @@ tsize_t t2p_write_pdf_xobject_palettecs_stream(T2P* t2p, TIFF* output){
 	tsize_t written=0;
 
 	written += t2p_write_pdf_stream(
-				(tdata_t) t2p->pdf_palette, 
-				(tsize_t) t2p->pdf_palettesize, 
+				(tdata_t) t2p->color.palette,
+				(tsize_t) t2p->color.palette_size,
 				output);
 	
 	return(written);
@@ -5317,7 +5353,7 @@ tsize_t t2p_write_pdf_xobject_decode(T2P* t2p, TIFF* output){
 	int i=0;
 
 	written += t2pWriteFile(output, (tdata_t) "/Decode [ ", 10);
-	for (i=0;i<t2p->tiff_samplesperpixel;i++){
+	for (i=0;i<t2p->image.samples_per_pixel;i++){
 		written += t2pWriteFile(output, (tdata_t) "1 0 ", 4);
 	}
 	written += t2pWriteFile(output, (tdata_t) "]\n", 2);
@@ -5330,7 +5366,7 @@ tsize_t t2p_write_pdf_xobject_decode(T2P* t2p, TIFF* output){
 static tsize_t
 t2p_write_g4_filter(ttile_t tile, T2P *t2p, TIFF *output)
 {
-	uint32 columns = t2p->tiff_width, rows = t2p->tiff_length;
+	uint32 columns = t2p->image.width, rows = t2p->image.length;
 	char buffer[32];
 	int buflen;
 	tsize_t written = 0;
@@ -5354,7 +5390,7 @@ t2p_write_g4_filter(ttile_t tile, T2P *t2p, TIFF *output)
 	buflen = snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)rows);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
-	if (t2p->pdf_switchdecode == 0)
+	if (t2p->color.switch_decode == 0)
 		written += t2pWriteFile(output, (tdata_t) " /BlackIs1 true ", 16);
 	written += t2pWriteFile(output, (tdata_t) ">>\n", 3);
 	return written;
@@ -5375,11 +5411,11 @@ tsize_t t2p_write_pdf_xobject_stream_filter(ttile_t tile, T2P* t2p, TIFF* output
 	int buflen=0;
 #endif
 
-	if(t2p->pdf_compression==T2P_COMPRESS_NONE){
+	if(t2p->codec.compression==T2P_COMPRESS_NONE){
 		return(written);
 	}
 	written += t2pWriteFile(output, (tdata_t) "/Filter ", 8);
-	switch(t2p->pdf_compression){
+	switch(t2p->codec.compression){
 #ifdef CCITT_SUPPORT
 		case T2P_COMPRESS_G4:
 			written += t2p_write_g4_filter(tile, t2p, output);
@@ -5389,7 +5425,7 @@ tsize_t t2p_write_pdf_xobject_stream_filter(ttile_t tile, T2P* t2p, TIFF* output
 		case T2P_COMPRESS_JPEG:
 			written += t2pWriteFile(output, (tdata_t) "/DCTDecode ", 11);
 
-			if(t2p->tiff_photometric != PHOTOMETRIC_YCBCR) {
+			if(t2p->image.photometric != PHOTOMETRIC_YCBCR) {
 				written += t2pWriteFile(output, (tdata_t) "/DecodeParms ", 13);
 				written += t2pWriteFile(output, (tdata_t) "<< /ColorTransform 1 >>\n", 24);
 			}
@@ -5398,23 +5434,23 @@ tsize_t t2p_write_pdf_xobject_stream_filter(ttile_t tile, T2P* t2p, TIFF* output
 #ifdef ZIP_SUPPORT
 		case T2P_COMPRESS_ZIP:
 			written += t2pWriteFile(output, (tdata_t) "/FlateDecode ", 13);
-			if(t2p->pdf_compressionquality%100){
+			if(t2p->codec.quality%100){
 				written += t2pWriteFile(output, (tdata_t) "/DecodeParms ", 13);
 				written += t2pWriteFile(output, (tdata_t) "<< /Predictor ", 14);
-				buflen=snprintf(buffer, sizeof(buffer), "%u", t2p->pdf_compressionquality%100);
+				buflen=snprintf(buffer, sizeof(buffer), "%u", t2p->codec.quality%100);
 				check_snprintf_ret(t2p, buflen, buffer);
 				written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 				written += t2pWriteFile(output, (tdata_t) " /Columns ", 10);
 				buflen = snprintf(buffer, sizeof(buffer), "%lu",
-						 (unsigned long)t2p->tiff_width);
+						 (unsigned long)t2p->image.width);
 				check_snprintf_ret(t2p, buflen, buffer);
 				written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 				written += t2pWriteFile(output, (tdata_t) " /Colors ", 9);
-				buflen=snprintf(buffer, sizeof(buffer), "%u", t2p->tiff_samplesperpixel);
+				buflen=snprintf(buffer, sizeof(buffer), "%u", t2p->image.samples_per_pixel);
 				check_snprintf_ret(t2p, buflen, buffer);
 				written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 				written += t2pWriteFile(output, (tdata_t) " /BitsPerComponent ", 19);
-				buflen=snprintf(buffer, sizeof(buffer), "%u", t2p->tiff_bitspersample);
+				buflen=snprintf(buffer, sizeof(buffer), "%u", t2p->image.bits_per_sample);
 				check_snprintf_ret(t2p, buflen, buffer);
 				written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 				written += t2pWriteFile(output, (tdata_t) ">>\n", 3);
@@ -5441,13 +5477,13 @@ tsize_t t2p_write_pdf_xreftable(T2P* t2p, TIFF* output){
 	uint32 i=0;
 
 	written += t2pWriteFile(output, (tdata_t) "xref\n0 ", 7);
-	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)(t2p->pdf_xrefcount + 1));
+	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)(t2p->pdf.xref_count + 1));
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " \n0000000000 65535 f \n", 22);
-	for (i=0;i<t2p->pdf_xrefcount;i++){
+	for (i=0;i<t2p->pdf.xref_count;i++){
 		snprintf(buffer, sizeof(buffer), "%.10lu 00000 n \n",
-			(unsigned long)t2p->pdf_xrefoffsets[i]);
+			(unsigned long)t2p->pdf.xref_offsets[i]);
 		written += t2pWriteFile(output, (tdata_t) buffer, 20);
 	}
 
@@ -5467,29 +5503,29 @@ tsize_t t2p_write_pdf_trailer(T2P* t2p, TIFF* output)
 	int buflen = 0;
 	size_t i = 0;
 
-	for (i = 0; i < sizeof(t2p->pdf_fileid) - 8; i += 8)
-		snprintf(t2p->pdf_fileid + i, 9, "%.8X", rand());
+	for (i = 0; i < sizeof(t2p->meta.fileid) - 8; i += 8)
+		snprintf(t2p->meta.fileid + i, 9, "%.8X", rand());
 
 	written += t2pWriteFile(output, (tdata_t) "trailer\n<<\n/Size ", 17);
-	buflen = snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)(t2p->pdf_xrefcount+1));
+	buflen = snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)(t2p->pdf.xref_count+1));
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) "\n/Root ", 7);
-	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf_catalog);
+	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf.catalog);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " 0 R \n/Info ", 12);
-	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf_info);
+	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf.info);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) " 0 R \n/ID[<", 11);
-	written += t2pWriteFile(output, (tdata_t) t2p->pdf_fileid,
-				sizeof(t2p->pdf_fileid) - 1);
+	written += t2pWriteFile(output, (tdata_t) t2p->meta.fileid,
+				sizeof(t2p->meta.fileid) - 1);
 	written += t2pWriteFile(output, (tdata_t) "><", 2);
-	written += t2pWriteFile(output, (tdata_t) t2p->pdf_fileid,
-				sizeof(t2p->pdf_fileid) - 1);
+	written += t2pWriteFile(output, (tdata_t) t2p->meta.fileid,
+				sizeof(t2p->meta.fileid) - 1);
 	written += t2pWriteFile(output, (tdata_t) ">]\n>>\nstartxref\n", 16);
-	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf_startxref);
+	buflen=snprintf(buffer, sizeof(buffer), "%lu", (unsigned long)t2p->pdf.start_xref);
 	check_snprintf_ret(t2p, buflen, buffer);
 	written += t2pWriteFile(output, (tdata_t) buffer, buflen);
 	written += t2pWriteFile(output, (tdata_t) "\n%%EOF\n", 7);
@@ -5536,13 +5572,13 @@ static tsize_t
 t2p_write_text_fonts(T2P *t2p, TIFF *output, tsize_t written)
 {
 	char buffer[5120];
-	unsigned int fonts = (t2p->map->count + 255) / 256;
+	unsigned int fonts = (t2p->pdf.map->count + 255) / 256;
 	unsigned int block;
-	unsigned long base = t2p->fonts, cmap = base + 4;
+	unsigned long base = t2p->pdf.fonts, cmap = base + 4;
 	int len;
 #define TEXT_OBJECT() do { \
-	t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++] = written; \
-	written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output); \
+	t2p->pdf.xref_offsets[t2p->pdf.xref_count++] = written; \
+	written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output); \
 } while (0)
 #define TEXT_LITERAL(s) written += t2pWriteFile(output, (tdata_t)(s), sizeof(s)-1)
 	TEXT_OBJECT();
@@ -5581,11 +5617,11 @@ t2p_write_text_fonts(T2P *t2p, TIFF *output, tsize_t written)
 			"/FirstChar 0 /LastChar 255 /Widths %lu 0 R /Encoding %lu 0 R "
 			"/CharProcs << /blank %lu 0 R >> /ToUnicode %lu 0 R >>\n",
 			block, block, base+1, base+2, base+3,
-			(unsigned long)t2p->pdf_xrefcount + 1);
+			(unsigned long)t2p->pdf.xref_count + 1);
 		check_snprintf_ret(t2p, len, buffer);
 		written += t2pWriteFile(output, (tdata_t)buffer, len);
 		written += t2p_write_pdf_obj_end(output);
-		len = t2p_text_cmap(buffer, sizeof(buffer), t2p->map, block);
+		len = t2p_text_cmap(buffer, sizeof(buffer), t2p->pdf.map, block);
 		if (len < 0) {
 			t2p->t2p_error = T2P_ERR_ERROR;
 			return written;
@@ -5655,52 +5691,52 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 
 	t2p_read_tiff_init(t2p, input);
 	if(t2p->t2p_error!=T2P_ERR_OK){return(0);}
-	if (t2p->text) {
+	if (t2p->pdf.text) {
 		/* Reserve space for shared resources plus one font and CMap
 		   per 256 code points. Only used fonts are written. */
-		t2p->fonts = t2p->pdf_xrefcount + 1;
-		t2p->pdf_xrefcount += 4 + 2 * 0x1100;
+		t2p->pdf.fonts = t2p->pdf.xref_count + 1;
+		t2p->pdf.xref_count += 4 + 2 * 0x1100;
 	}
-	t2p->pdf_xrefoffsets= (uint32*) _TIFFmalloc(TIFFSafeMultiply(tmsize_t,t2p->pdf_xrefcount,sizeof(uint32)) );
-	if(t2p->pdf_xrefoffsets==NULL){
+	t2p->pdf.xref_offsets= (uint32*) _TIFFmalloc(TIFFSafeMultiply(tmsize_t,t2p->pdf.xref_count,sizeof(uint32)) );
+	if(t2p->pdf.xref_offsets==NULL){
 		TIFFError(
 			TIFF2PDF_MODULE, 
 			"Can't allocate %u bytes of memory for t2p_write_pdf", 
-			(unsigned int) (t2p->pdf_xrefcount * sizeof(uint32)) );
+			(unsigned int) (t2p->pdf.xref_count * sizeof(uint32)) );
 		t2p->t2p_error = T2P_ERR_ERROR;
 		return(written);
 	}
-	t2p->pdf_xrefcount=0;
-	t2p->pdf_catalog=1;
-	t2p->pdf_info=2;
-	t2p->pdf_pages=3;
+	t2p->pdf.xref_count=0;
+	t2p->pdf.catalog=1;
+	t2p->pdf.info=2;
+	t2p->pdf.pages=3;
 	written += t2p_write_pdf_header(t2p, output);
-	t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-	t2p->pdf_catalog=t2p->pdf_xrefcount;
-	written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+	t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+	t2p->pdf.catalog=t2p->pdf.xref_count;
+	written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 	written += t2p_write_pdf_catalog(t2p, output);
 	written += t2p_write_pdf_obj_end(output);
-	t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-	t2p->pdf_info=t2p->pdf_xrefcount;
-	written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+	t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+	t2p->pdf.info=t2p->pdf.xref_count;
+	written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 	written += t2p_write_pdf_info(t2p, input, output);
 	written += t2p_write_pdf_obj_end(output);
-	t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-	t2p->pdf_pages=t2p->pdf_xrefcount;
-	written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+	t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+	t2p->pdf.pages=t2p->pdf.xref_count;
+	written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 	written += t2p_write_pdf_pages(t2p, output);
 	written += t2p_write_pdf_obj_end(output);
 	for(t2p->pdf_page=0;t2p->pdf_page<t2p->tiff_pagecount;t2p->pdf_page++){
 		t2p_read_tiff_data(t2p, input);
 		if(t2p->t2p_error!=T2P_ERR_OK){return(0);}
-		t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-		written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
-		written += t2p_write_pdf_page(t2p->pdf_xrefcount, t2p, output);
+		t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+		written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
+		written += t2p_write_pdf_page(t2p->pdf.xref_count, t2p, output);
 		written += t2p_write_pdf_obj_end(output);
-		t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-		written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+		t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+		written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 		written += t2p_write_pdf_stream_dict_start(output);
-		written += t2p_write_pdf_stream_dict(0, t2p->pdf_xrefcount+1, output);
+		written += t2p_write_pdf_stream_dict(0, t2p->pdf.xref_count+1, output);
 		written += t2p_write_pdf_stream_dict_end(output);
 		written += t2p_write_pdf_stream_start(output);
 		streamlen=written;
@@ -5708,18 +5744,18 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 		streamlen=written-streamlen;
 		written += t2p_write_pdf_stream_end(output);
 		written += t2p_write_pdf_obj_end(output);
-		t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-		written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+		t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+		written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 		written += t2p_write_pdf_stream_length(streamlen, output);
 		written += t2p_write_pdf_obj_end(output);
-		if(t2p->tiff_transferfunctioncount != 0){
-			t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-			written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+		if(t2p->color.transfer_count != 0){
+			t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+			written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 			written += t2p_write_pdf_transfer(t2p, output);
 			written += t2p_write_pdf_obj_end(output);
-			for(i=0; i < t2p->tiff_transferfunctioncount; i++){
-				t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-				written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+			for(i=0; i < t2p->color.transfer_count; i++){
+				t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+				written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 				written += t2p_write_pdf_stream_dict_start(output);
 				written += t2p_write_pdf_transfer_dict(t2p, output, i);
 				written += t2p_write_pdf_stream_dict_end(output);
@@ -5731,12 +5767,12 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 				written += t2p_write_pdf_obj_end(output);
 			}
 		}
-		if( (t2p->pdf_colorspace & T2P_CS_PALETTE) != 0){
-			t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-			t2p->pdf_palettecs=t2p->pdf_xrefcount;
-			written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+		if( (t2p->color.space & T2P_CS_PALETTE) != 0){
+			t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+			t2p->pdf.palette_cs=t2p->pdf.xref_count;
+			written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 			written += t2p_write_pdf_stream_dict_start(output);
-			written += t2p_write_pdf_stream_dict(t2p->pdf_palettesize, 0, output);
+			written += t2p_write_pdf_stream_dict(t2p->color.palette_size, 0, output);
 			written += t2p_write_pdf_stream_dict_end(output);
 			written += t2p_write_pdf_stream_start(output);
 			/* streamlen=written; */ /* value not used */
@@ -5745,10 +5781,10 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 			written += t2p_write_pdf_stream_end(output);
 			written += t2p_write_pdf_obj_end(output);
 		}
-		if( (t2p->pdf_colorspace & T2P_CS_ICCBASED) != 0){
-			t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-			t2p->pdf_icccs=t2p->pdf_xrefcount;
-			written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+		if( (t2p->color.space & T2P_CS_ICCBASED) != 0){
+			t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+			t2p->pdf.icc_cs=t2p->pdf.xref_count;
+			written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 			written += t2p_write_pdf_stream_dict_start(output);
 			written += t2p_write_pdf_xobject_icccs_dict(t2p, output);
 			written += t2p_write_pdf_stream_dict_end(output);
@@ -5761,8 +5797,8 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 		}
 		if(t2p->tiff_tiles[t2p->pdf_page].tiles_tilecount !=0){
 			for(i2=0;i2<t2p->tiff_tiles[t2p->pdf_page].tiles_tilecount;i2++){
-				t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-				written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+				t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+				written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 				written += t2p_write_pdf_stream_dict_start(output);
 				written += t2p_write_pdf_xobject_stream_dict(
 					i2+1, 
@@ -5778,14 +5814,14 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 				streamlen=written-streamlen;
 				written += t2p_write_pdf_stream_end(output);
 				written += t2p_write_pdf_obj_end(output);
-				t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-				written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+				t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+				written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 				written += t2p_write_pdf_stream_length(streamlen, output);
 				written += t2p_write_pdf_obj_end(output);
 			}
 		} else {
-			t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-			written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+			t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+			written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 			written += t2p_write_pdf_stream_dict_start(output);
 			written += t2p_write_pdf_xobject_stream_dict(
 				0, 
@@ -5801,20 +5837,20 @@ tsize_t t2p_write_pdf(T2P* t2p, TIFF* input, TIFF* output){
 			streamlen=written-streamlen;
 			written += t2p_write_pdf_stream_end(output);
 			written += t2p_write_pdf_obj_end(output);
-			t2p->pdf_xrefoffsets[t2p->pdf_xrefcount++]=written;
-			written += t2p_write_pdf_obj_start(t2p->pdf_xrefcount, output);
+			t2p->pdf.xref_offsets[t2p->pdf.xref_count++]=written;
+			written += t2p_write_pdf_obj_start(t2p->pdf.xref_count, output);
 			written += t2p_write_pdf_stream_length(streamlen, output);
 			written += t2p_write_pdf_obj_end(output);
 		}
 	}
-	if (t2p->text) {
-		if (t2p->pdf_xrefcount + 1 != t2p->fonts) {
+	if (t2p->pdf.text) {
+		if (t2p->pdf.xref_count + 1 != t2p->pdf.fonts) {
 			t2p->t2p_error = T2P_ERR_ERROR;
 			return 0;
 		}
 		written = t2p_write_text_fonts(t2p, output, written);
 	}
-	t2p->pdf_startxref = written;
+	t2p->pdf.start_xref = written;
 	written += t2p_write_pdf_xreftable(t2p, output);
 	written += t2p_write_pdf_trailer(t2p, output);
 	t2p_disable(output);

@@ -103,3 +103,21 @@ for these throwaway probes.
 ```sh
 python3 tests/master2/field-layout.py "$BASE" "$BUILD"
 ```
+
+## T2P · 83 to 13
+
+The converter embeds eight groups in its existing allocation. They
+cover options, input tags, page geometry, color, compression, metadata,
+PDF objects and output callbacks. No group has more than 14 fields.
+The unused `tiff_referenceblackwhite` array was removed. `T2P` is
+private to `tools/tiff2pdf.c` and never crosses the library boundary.
+
+The TIFF test retains the multi-strip JPEG pixel and marker checks.
+All 16 conditional combinations of JPEG, old JPEG, Group 4 and ZIP
+support compiled. In 66 additional cases, including rotated ICC input,
+two-page documents and separate JPEG tables, complete PDFs with a fixed
+creation date and converter diagnostics matched ec464d8.
+
+```sh
+python3 tests/master2/switch-tiff.py "$BUILD" --baseline "$BASE"
+```
