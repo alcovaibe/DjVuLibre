@@ -33,6 +33,8 @@ template void retain_destructor(JB2Dict::JB2Codec::NumberCells *);
 // LLVM-MinGW uses a different set of out-of-line constructors, destructors
 // and methods. Explicit instantiations refer to the real types, even for
 // protected members. The helpers need no exported names or runtime calls.
+#include "DataPool.h"
+#include "DjVuInfo.h"
 #include "DjVuDocument.h"
 #include "DjVuFile.h"
 #include "JB2Image.h"
@@ -76,6 +78,12 @@ using Image = GP<DjVuImage> (*)(const GP<DjVuFile> &);
 using List = GListTemplate<lt_XMLContents, lt_XMLContents>;
 using Append = void (List::*)(const lt_XMLContents &);
 using Copy = size_t (IFFByteStream::*)(ByteStream &, size_t);
+using PageInfoFactory = GP<DjVuInfo> (*)();
+using Readers = GListTemplate<GP<DataPool::Reader>, GPBase>;
+using ReaderSearch = int (Readers::*)(const GP<DataPool::Reader> &, GPosition &) const;
+// Header decoding and reader cleanup now inline these last two calls.
+template PageInfoFactory retain_method<PageInfoFactory, &DjVuInfo::create>();
+template ReaderSearch retain_method<ReaderSearch, &Readers::search>();
 template Init retain_method<Init, &GIFFManager::init>();
 // The reorganized codec loops can inline every call to the context decoder.
 template DecodeBit retain_method<DecodeBit, &ZPCodec::decoder>();

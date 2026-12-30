@@ -607,6 +607,36 @@ read_include_url(IFFByteStream &input, const GURL &parent, GUTF8String &name)
   return GURL::UTF8(name, parent.base());
 }
 
+// Reuse an existing include under its original ID, even when the caller
+// supplied a different filename. A matching pool can record the alias
+// early, but only equal IFF contents finish the insertion here.
+static bool
+reuse_include(DjVuDocument &document, DjVmDir &dir, DataPool &incoming,
+              const GUTF8String &name, GMap<GUTF8String,GUTF8String> &aliases)
+{
+  GPList<DjVmDir::File> files=dir.get_files_list();
+  for (GPosition pos=files; pos; ++pos)
+    {
+      const GP<DjVmDir::File> entry=files[pos];
+      if (!entry->is_include() || (entry->size && entry->size!=incoming.get_length()))
+        continue;
+      const GUTF8String id=entry->get_load_name();
+      GP<DjVuFile> file=document.get_djvu_file(id, false);
+      const GP<DataPool> pool=file->get_djvu_data(false);
+      if (incoming.simple_compare(*pool))
+        aliases[name]=id;
+      const GP<IFFByteStream> existing=IFFByteStream::create(pool->get_stream());
+      const GP<IFFByteStream> candidate=IFFByteStream::create(incoming.get_stream());
+      file=0;
+      if (existing->compare(*candidate))
+        {
+          aliases[name]=id;
+          return true;
+        }
+    }
+  return false;
+}
+
 bool
 DjVuDocEditor::insert_file(const GP<DataPool> &file_pool,
   const GURL &file_url, bool is_page,
@@ -628,39 +658,8 @@ DjVuDocEditor::insert_file(const GP<DataPool> &file_pool,
         id=name2id[name];
       }else
       {
-           // Check to see if this page exists with a different name.
-        if(!is_page)
-        {
-          GPList<DjVmDir::File> list(dir->get_files_list());
-          for(GPosition pos=list;pos;++pos)
-          {
-            DEBUG_MSG("include " << list[pos]->is_include() 
-                      << " size=" << list[pos]->size << " length=" 
-                      << file_pool->get_length() << "\n");
-            if(list[pos]->is_include() 
-               && (!list[pos]->size 
-                   || (list[pos]->size == file_pool->get_length())))
-            {
-              id=list[pos]->get_load_name();
-              GP<DjVuFile> file(get_djvu_file(id,false));
-              const GP<DataPool> pool(file->get_djvu_data(false));
-              if(file_pool->simple_compare(*pool))
-              {
-                // The files are the same, so just store the alias.
-                name2id[name]=id;
-              }
-              const GP<IFFByteStream> giff_old(IFFByteStream::create(pool->get_stream()));
-              const GP<IFFByteStream> giff_new(IFFByteStream::create(file_pool->get_stream()));
-              file=0;
-              if(giff_old->compare(*giff_new))
-              {
-                // The files are the same, so just store the alias.
-                name2id[name]=id;
-                return true;
-              }
-            } 
-          }
-        }
+        if (!is_page && reuse_include(*this, *dir, *file_pool, name, name2id))
+          return true;
         // Otherwise create a new unique ID and remember the translation
         id=find_unique_id(name);
         name2id[name]=id;
@@ -2032,6 +2031,54 @@ refresh_saved_files(EditorFiles &files, const GURL &target, bool moved, bool bun
     }
 }
 
+static bool
+can_overwrite_as_bundle(int type, int pages)
+{
+  return type==DjVuDocument::BUNDLED || type==DjVuDocument::OLD_BUNDLED ||
+         type==DjVuDocument::SINGLE_PAGE ||
+         (type==DjVuDocument::OLD_INDEXED && pages==1);
+}
+
+static bool
+can_save_standalone(DjVmDir &dir, const GP<DjVmNav> &nav)
+{
+  if (dir.get_files_num()!=1 || nav)
+    return false;
+  const GP<DjVmDir::File> file=dir.page_to_file(0);
+  return file->get_title()==file->get_load_name();
+}
+
+// Save pages first so dependent files are remapped before writing the
+// remaining components. Only the index has to replace the document pool.
+template<class SaveFile>
+static void
+store_indirect(DjVmDir &dir, const GP<DjVmNav> &nav, const GURL &url,
+               GP<DataPool> &pool, GP<DataPool> &initial, SaveFile save)
+{
+  GPList<DjVmDir::File> files=dir.resolve_duplicates(false);
+  const GURL base=url.base();
+  const int count=dir.get_pages_num();
+  GMap<GUTF8String, GUTF8String> map;
+  for (int page=0; page<count; ++page)
+    {
+      const GUTF8String id=dir.page_to_file(page)->get_load_name();
+      save(id, base, map);
+    }
+  for (GPosition pos=files; pos; ++pos)
+    save(files[pos]->get_load_name(), base, map);
+  for (GPosition pos=files; pos; ++pos)
+    {
+      files[pos]->offset=0;
+      files[pos]->size=0;
+    }
+  DataPool::load_file(url);
+  const GP<ByteStream> stream=ByteStream::create(url, "wb");
+  const GP<IFFByteStream> iff=IFFByteStream::create(stream);
+  write_indirect_index(*iff, dir, nav);
+  pool=DataPool::create(url);
+  initial=pool;
+}
+
 void
 DjVuDocEditor::save_as(const GURL &where, bool bundled)
 {
@@ -2059,12 +2106,7 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
    {
          // Assume, that we just want to 'save'. Check, that it's possible
          // and proceed.
-      bool can_be_saved_bundled =
-	orig_doc_type==BUNDLED ||
-	orig_doc_type==OLD_BUNDLED ||
-	orig_doc_type==SINGLE_PAGE ||
-	(orig_doc_type==OLD_INDEXED && orig_doc_pages==1);
-      if ((bundled ^ can_be_saved_bundled)!=0)
+      if (bundled != can_overwrite_as_bundle(orig_doc_type, orig_doc_pages))
          G_THROW( ERR_MSG("DjVuDocEditor.cant_save2") );
       save_doc_url=doc_url;
    } else
@@ -2094,15 +2136,7 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
      doc_url=GURL();
    }else
    {
-     bool singlepage = (djvm_dir->get_files_num()==1 && !djvm_nav);
-     if (singlepage)
-     {
-       // maybe save as single page
-       DjVmDir::File *file = djvm_dir->page_to_file(0);
-       if (file->get_title() != file->get_load_name())
-         singlepage = false;
-     }
-     if (singlepage)
+     if (can_save_standalone(*djvm_dir, djvm_nav))
      {
        // Here 'bundled' has no effect: we will save it as one page.
        DEBUG_MSG("saving one file...\n");
@@ -2112,39 +2146,12 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
      {
        DEBUG_MSG("Saving in INDIRECT format to '" << save_doc_url << "'\n");
        bool save_only_modified=!(save_doc_url!=doc_url || save_doc_type!=orig_doc_type);
-       GPList<DjVmDir::File> xfiles_list=djvm_dir->resolve_duplicates(false);
-       const GURL codebase=save_doc_url.base();
-       int pages_num=djvm_dir->get_pages_num();
-       GMap<GUTF8String, GUTF8String> map;
-       // First go thru the pages
-       for(int page_num=0;page_num<pages_num;page_num++)
-       {
-         const GUTF8String id(djvm_dir->page_to_file(page_num)->get_load_name());
-         save_file(id, codebase, save_only_modified, map);
-       }
-       // Next go thru thumbnails and similar stuff
-       GPosition pos;
-       for(pos=xfiles_list;pos;++pos)
-         save_file(xfiles_list[pos]->get_load_name(), codebase, save_only_modified, map);
-
-         // Finally - save the top-level index file
-       for(pos=xfiles_list;pos;++pos)
-       {
-         const GP<DjVmDir::File> file(xfiles_list[pos]);
-         file->offset=0;
-         file->size=0;
-       }
-       DataPool::load_file(save_doc_url);
-       const GP<ByteStream> gstr(ByteStream::create(save_doc_url, "wb"));
-       const GP<IFFByteStream> giff(IFFByteStream::create(gstr));
-       write_indirect_index(*giff, *djvm_dir, djvm_nav);
-
-       // Update the document data pool (not required, but will save memory)
-       doc_pool=DataPool::create(save_doc_url);
-       init_data_pool=doc_pool;
-
-       // No reason to update DjVmDir as for this format it doesn't
-       // contain DJVM offsets
+       store_indirect(*djvm_dir, djvm_nav, save_doc_url, doc_pool, init_data_pool,
+         [this, save_only_modified](const GUTF8String &id, const GURL &base,
+                                   GMap<GUTF8String, GUTF8String> &map)
+         {
+           save_file(id, base, save_only_modified, map);
+         });
      } else if (save_doc_type==BUNDLED || save_doc_type==OLD_BUNDLED)
      {
         DEBUG_MSG("Saving in BUNDLED format to '" << save_doc_url << "'\n");

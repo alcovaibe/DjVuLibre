@@ -61,6 +61,7 @@
 #endif
 
 #include "DjVuToPS.h"
+#include "PageRange.h"
 #include "IFFByteStream.h"
 #include "BSByteStream.h"
 #include "DjVuImage.h"
@@ -2069,76 +2070,10 @@ append_page_range(int doc_pages, GUTF8String &page_range, GList<int> &pages_todo
   if (!page_range.length())
     page_range.format("1-%d", doc_pages);
   DEBUG_MSG("page_range='" << (const char *)page_range << "'\n");
-  int spec = 0;
-  int both = 1;
-  int start_page = 1;
-  int end_page = doc_pages;
-  const char *q = (const char*)page_range;
-  char *p = (char*)q;
-  while (*p)
-    {
-      while (*p==' ')
-        p += 1;
-      if (! *p)
-        break;
-      if (*p>='0' && *p<='9') 
-        {
-          end_page = strtol(p, &p, 10);
-          spec = 1;
-        } 
-      else if (*p=='$') 
-        {
-          spec = 1;
-          end_page = doc_pages;
-          p += 1;
-        } 
-      else if (both) 
-        {
-          end_page = 1;
-        } 
-      else 
-        {
-          end_page = doc_pages;
-        }
-      while (*p==' ')
-        p += 1;
-      if (both)
-        {
-          start_page = end_page;
-          if (*p == '-') 
-            {
-              p += 1;
-              both = 0;
-              continue;
-            }
-        }
-      both = 1;
-      while (*p==' ')
-        p += 1;
-      if (*p && *p != ',')
-        G_THROW(ERR_MSG("DjVuToPS.bad_range") 
-                + GUTF8String("\t") + GUTF8String(p) );
-      if (*p == ',')
-        p += 1;
-      if (! spec)
-        G_THROW(ERR_MSG("DjVuToPS.bad_range") 
-                + GUTF8String("\t") + page_range );
-      spec = 0;
-      if (end_page < 0)
-        end_page = 0;
-      if (start_page < 0)
-        start_page = 0;
-      if (end_page > doc_pages)
-        end_page = doc_pages;
-      if (start_page > doc_pages)
-        start_page = doc_pages;
-      if (start_page <= end_page)
-        for(int page_num=start_page; page_num<=end_page; page_num++)
-          pages_todo.append(page_num-1);
-      else
-        for(int page_num=start_page; page_num>=end_page; page_num--)
-          pages_todo.append(page_num-1);
-    }
+  const char *error = PageRange::parse(page_range, doc_pages, PageRange::Print,
+    [&pages_todo](int page) { pages_todo.append(page - 1); });
+  if (error)
+    G_THROW(ERR_MSG("DjVuToPS.bad_range") + GUTF8String("\t") + GUTF8String(error));
 }
 
 void

@@ -112,6 +112,7 @@ using namespace DJVU;
 #include "DjVuText.h"
 #include "DjVuAnno.h"
 #include "DjVuToPS.h"
+#include "PageRange.h"
 #include "DjVmDir.h"
 #include "DjVmDir0.h"
 #include "DjVuNavDir.h"
@@ -1411,6 +1412,60 @@ ddjvu_document_get_pageinfo(ddjvu_document_t *d, int p, ddjvu_pageinfo_t *i)
   return ddjvu_document_get_pageinfo_imp(d,p,i,sizeof(struct info17_s));
 }
 
+static bool
+read_djvu_info(IFFByteStream &iff, ddjvu_pageinfo_t &result)
+{
+  GUTF8String id;
+  while (iff.get_chunk(id) && id != "INFO")
+    iff.close_chunk();
+  if (id != "INFO")
+    return false;
+  GP<ByteStream> bytes = iff.get_bytestream();
+  GP<DjVuInfo> info = DjVuInfo::create();
+  info->decode(*bytes);
+  result.rotation = info->orientation;
+  result.width = (result.rotation & 1) ? info->height : info->width;
+  result.height = (result.rotation & 1) ? info->width : info->height;
+  result.dpi = info->dpi;
+  result.version = info->version;
+  return true;
+}
+
+static bool
+read_iw44_info(IFFByteStream &iff, ddjvu_pageinfo_t &result)
+{
+  GUTF8String id;
+  while (iff.get_chunk(id) && id != "BM44" && id != "PM44")
+    iff.close_chunk();
+  if (id != "BM44" && id != "PM44")
+    return false;
+  GP<ByteStream> bytes = iff.get_bytestream();
+  if (bytes->read8() != 0)
+    return false;
+  bytes->read8(); // Number of slices in the initial chunk.
+  result.version = bytes->read16();
+  result.width = bytes->read16();
+  result.height = bytes->read16();
+  result.dpi = 100;
+  result.rotation = 0;
+  return true;
+}
+
+static bool
+read_page_header(DjVuFile &file, ddjvu_pageinfo_t &result)
+{
+  const GP<ByteStream> bytes = file.get_djvu_bytestream(false, false);
+  const GP<IFFByteStream> iff = IFFByteStream::create(bytes);
+  GUTF8String id;
+  if (!iff->get_chunk(id))
+    return false;
+  if (id == "FORM:DJVU")
+    return read_djvu_info(*iff, result);
+  if (id == "FORM:BM44" || id == "FORM:PM44")
+    return read_iw44_info(*iff, result);
+  return false;
+}
+
 ddjvu_status_t
 ddjvu_document_get_pageinfo_imp(ddjvu_document_t *document, int pageno, 
                                 ddjvu_pageinfo_t *pageinfo, 
@@ -1429,57 +1484,10 @@ ddjvu_document_get_pageinfo_imp(ddjvu_document_t *document, int pageno,
           GP<DjVuFile> file = doc->get_djvu_file(pageno);
           if (! file || ! file->is_data_present() )
             return DDJVU_JOB_STARTED;
-          const GP<ByteStream> pbs(file->get_djvu_bytestream(false, false));
-          const GP<IFFByteStream> iff(IFFByteStream::create(pbs));
-          GUTF8String chkid;
-          if (iff->get_chunk(chkid))
+          if (read_page_header(*file, myinfo))
             {
-              if (chkid == "FORM:DJVU")
-                {
-                  while (iff->get_chunk(chkid) && chkid!="INFO")
-                    iff->close_chunk();
-                  if (chkid == "INFO")
-                    {
-                      GP<ByteStream> gbs = iff->get_bytestream();
-                      GP<DjVuInfo> info=DjVuInfo::create();
-                      info->decode(*gbs);
-                      int rot = info->orientation;
-                      myinfo.rotation = rot;
-                      myinfo.width = (rot&1) ? info->height : info->width;
-                      myinfo.height = (rot&1) ? info->width : info->height;
-                      myinfo.dpi = info->dpi;
-                      myinfo.version = info->version;
-                      memcpy(pageinfo, &myinfo, infosz);
-                      return DDJVU_JOB_OK;
-                    }
-                }
-              else if (chkid == "FORM:BM44" || chkid == "FORM:PM44")
-                {
-                  while (iff->get_chunk(chkid) && 
-                         chkid!="BM44" && chkid!="PM44")
-                    iff->close_chunk();
-                  if (chkid=="BM44" || chkid=="PM44")
-                    {
-                      GP<ByteStream> gbs = iff->get_bytestream();
-                      if (gbs->read8() == 0)
-                        {
-                          gbs->read8();
-                          unsigned char vhi = gbs->read8();
-                          unsigned char vlo = gbs->read8();
-                          unsigned char xhi = gbs->read8();
-                          unsigned char xlo = gbs->read8();
-                          unsigned char yhi = gbs->read8();
-                          unsigned char ylo = gbs->read8();
-                          myinfo.width = (xhi<<8)+xlo;
-                          myinfo.height = (yhi<<8)+ylo;
-                          myinfo.dpi = 100;
-                          myinfo.rotation = 0;
-                          myinfo.version = (vhi<<8)+vlo;
-                          memcpy(pageinfo, &myinfo, infosz);
-                          return DDJVU_JOB_OK;
-                        }
-                    }
-                }
+              memcpy(pageinfo, &myinfo, infosz);
+              return DDJVU_JOB_OK;
             }
         }
     }
@@ -3311,68 +3319,8 @@ ddjvu_savejob_s::notify_file_flags_changed(const DjVuFile *file,
 bool
 ddjvu_savejob_s::parse_pagespec(const char *s, int npages, bool *flags)
 {
-  int spec = 0;
-  int both = 1;
-  int start_page = 1;
-  int end_page = npages;
-  int pageno;
-  char *p = (char*)s;
-  while (*p)
-    {
-      spec = 0;
-      while (*p==' ')
-        p += 1;
-      if (! *p)
-        break;
-      if (*p>='0' && *p<='9') {
-        end_page = strtol(p, &p, 10);
-        spec = 1;
-      } else if (*p=='$') {
-        spec = 1;
-        end_page = npages;
-        p += 1;
-      } else if (both) {
-        end_page = 1;
-      } else {
-        end_page = npages;
-      }
-      while (*p==' ')
-        p += 1;
-      if (both) {
-        start_page = end_page;
-        if (*p == '-') {
-          p += 1;
-          both = 0;
-          continue;
-        }
-      }
-      both = 1;
-      while (*p==' ')
-        p += 1;
-      if (*p && *p != ',')
-        return false;
-      if (*p == ',')
-        p += 1;
-      if (! spec)
-        return false;
-      if (end_page <= 0)
-        end_page = 1;
-      if (start_page <= 0)
-        start_page = 1;
-      if (end_page > npages)
-        end_page = npages;
-      if (start_page > npages)
-        start_page = npages;
-      if (start_page <= end_page)
-        for(pageno=start_page; pageno<=end_page; pageno++)
-          flags[pageno-1] = true;
-      else
-        for(pageno=start_page; pageno>=end_page; pageno--)
-          flags[pageno-1] = true;
-    }
-  if (!spec)
-    return false;
-  return true;
+  return !PageRange::parse(s, npages, PageRange::Save,
+    [flags](int page) { flags[page - 1] = true; });
 }
 
 static void
@@ -3411,6 +3359,49 @@ ddjvu_savejob_s::mark_included_files(DjVuFile *file)
   include_dependencies(file, components);
 }
 
+// Numeric destinations refer to the original page sequence.
+static GUTF8String
+remap_outline_url(const GUTF8String &url, const GP<DjVmDir> &dir,
+                  const GTArray<int> &target, int pages)
+{
+  if (!url.length() || url[0] != '#')
+    return url;
+  const GUTF8String id=url.substr(1,url.length()-1);
+  int end=0;
+  long page=id.toLong(0,end,10);
+  if (!id.length() || end!=(int)id.length() || id[0]<'0' || id[0]>'9')
+    {
+      GP<DjVmDir::File> file=dir->id_to_file(id);
+      page=(file && file->is_page()) ? file->get_page_num()+1 : 0;
+    }
+  if (page>0 && page<=pages && target[(int)page-1])
+    return GUTF8String("#")+GUTF8String(target[(int)page-1]);
+  return GUTF8String();
+}
+
+// Walk backwards so each child's survival is known before its parent.
+static GP<DjVmNav>
+prune_outline(GPArray<DjVmNav::DjVuBookMark> &marks, const GTArray<int> &parent,
+              const GTArray<int> &remaining, int count)
+{
+  for (int i=count-1; i>=0; --i)
+    {
+      if (remaining[i])
+        G_THROW("Incomplete document outline");
+      if (!marks[i]->url.length() && !marks[i]->count)
+        marks[i]=0;
+      else if (parent[i]>=0)
+        ++marks[parent[i]]->count;
+    }
+  GP<DjVmNav> result=DjVmNav::create();
+  for (int i=0; i<count; ++i)
+    if (marks[i])
+      result->append(marks[i]);
+  if (!result->getBookMarkCount())
+    return 0;
+  return result;
+}
+
 // Copy in preorder. Retain a parent as a heading only when a child
 // survives. Numeric local targets refer to the original page sequence.
 static GP<DjVmNav>
@@ -3440,39 +3431,10 @@ subset_outline(DjVuDocument *doc, const bool *selected, int pages)
         --remaining[top];
       remaining[i]=mark->count;
       top=i;
-      GUTF8String url=mark->url;
-      if (url.length() && url[0]=='#')
-        {
-          GUTF8String id=url.substr(1,url.length()-1);
-          int end=0;
-          long page=id.toLong(0,end,10);
-          if (!id.length() || end!=(int)id.length() || id[0]<'0' || id[0]>'9')
-            {
-              GP<DjVmDir::File> file=dir->id_to_file(id);
-              page=(file && file->is_page()) ? file->get_page_num()+1 : 0;
-            }
-          url=GUTF8String();
-          if (page>0 && page<=pages && target[(int)page-1])
-            url=GUTF8String("#")+GUTF8String(target[(int)page-1]);
-        }
+      const GUTF8String url=remap_outline_url(mark->url,dir,target,pages);
       marks[i]=DjVmNav::DjVuBookMark::create(0,mark->displayname,url);
     }
-  for (int i=count-1; i>=0; --i)
-    {
-      if (remaining[i])
-        G_THROW("Incomplete document outline");
-      if (!marks[i]->url.length() && !marks[i]->count)
-        marks[i]=0;
-      else if (parent[i]>=0)
-        ++marks[parent[i]]->count;
-    }
-  GP<DjVmNav> result=DjVmNav::create();
-  for (int i=0; i<count; ++i)
-    if (marks[i])
-      result->append(marks[i]);
-  if (!result->getBookMarkCount())
-    return 0;
-  return result;
+  return prune_outline(marks,parent,remaining,count);
 }
 
 namespace {

@@ -1213,6 +1213,22 @@ struct PixmapBand
   GP<GPixmap> operator()(const GRect &r) const { return (image.*get)(r,1,gamma,white); }
 };
 
+// Accept the rounding error of a single subsampling step in each axis.
+static int
+integral_reduction(int w, int h, int rw, int rh)
+{
+  for (int red=1; red<=15; ++red)
+    if (rw*red>w-red && rw*red<w+red && rh*red>h-red && rh*red<h+red)
+      return red;
+  return 0;
+}
+
+static bool
+suitable_reduction(int w, int h, int rw, int rh, int red)
+{
+  return (rw*red < w && rh*red < h) || rw*red*3 < w || rh*red*3 < h;
+}
+
 static GP<GBitmap>
 do_bitmap(const DjVuImage &dimg, BImager get,
           const GRect &inrect, const GRect &inall, int align )
@@ -1232,17 +1248,12 @@ do_bitmap(const DjVuImage &dimg, BImager get,
   if (! ( all.contains(rect.xmin, rect.ymin) &&
           all.contains(rect.xmax-1, rect.ymax-1) ))
     G_THROW( ERR_MSG("DjVuImage.bad_rect") );
-  // Check for integral reduction
-  int red;
-  int w = dimg.get_real_width();
-  int h = dimg.get_real_height();
-
-  int rw = all.width();
-  int rh = all.height();
-  GRect zrect = rect; 
+  const int w = dimg.get_real_width(), h = dimg.get_real_height();
+  const int rw = all.width(), rh = all.height();
+  GRect zrect = rect;
   zrect.translate(-all.xmin, -all.ymin);
-  for (red=1; red<=15; red++)
-    if (rw*red>w-red && rw*red<w+red && rh*red>h-red && rh*red<h+red)
+  int red = integral_reduction(w, h, rw, rh);
+  if (red)
     {
         GP<GBitmap> bm=(dimg.*get)(zrect, red, align);
         if(bm)
@@ -1262,8 +1273,7 @@ do_bitmap(const DjVuImage &dimg, BImager get,
     }
   // Find best reduction
   for (red=15; red>1; red--)
-    if ( (rw*red < w && rh*red < h) ||
-         (rw*red*3 < w || rh*red*3 < h) )
+    if (suitable_reduction(w, h, rw, rh, red))
       break;
   // Setup bitmap scaler
   if (w<=0 || h<=0) return 0;
@@ -1308,16 +1318,12 @@ do_pixmap(const DjVuImage &dimg, PImager get,
   if (! ( all.contains(rect.xmin, rect.ymin) &&
           all.contains(rect.xmax-1, rect.ymax-1) ))
     G_THROW( ERR_MSG("DjVuImage.bad_rect2") );
-  // Check for integral reduction
-  int red, w=0, h=0, rw=0, rh=0;
-  w = dimg.get_real_width();
-  h = dimg.get_real_height();
-  rw = all.width();
-  rh = all.height();
-  GRect zrect = rect; 
+  const int w = dimg.get_real_width(), h = dimg.get_real_height();
+  const int rw = all.width(), rh = all.height();
+  GRect zrect = rect;
   zrect.translate(-all.xmin, -all.ymin);
-  for (red=1; red<=15; red++)
-    if (rw*red>w-red && rw*red<w+red && rh*red>h-red && rh*red<h+red)
+  int red = integral_reduction(w, h, rw, rh);
+  if (red)
     {
       GP<GPixmap> pm = (dimg.*get)(zrect, red, gamma, white);
         if( pm ) 
@@ -1337,8 +1343,7 @@ do_pixmap(const DjVuImage &dimg, PImager get,
   static int fastred[] = { 12,6,4,3,2,1 };
   // Find best reduction
   for (int i=0; (red=fastred[i])>1; i++)
-    if ( (rw*red < w && rh*red < h) ||
-         (rw*red*3 < w || rh*red*3 < h) )
+    if (suitable_reduction(w, h, rw, rh, red))
       break;
   // Setup pixmap scaler
   if (w<=0 || h<=0) return 0;

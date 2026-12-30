@@ -278,6 +278,76 @@ get_name(const DjVmDir::File &file)
   return save_name.length()?save_name:(file.get_load_name());
 }
 
+static bool
+has_reserved_name(const GPList<DjVmDir::File> &files,
+                  const GMap<GUTF8String,void *> &reserved)
+{
+  if (!reserved.size())
+    return false;
+  for (GPosition pos=files; pos; ++pos)
+    if (reserved.contains(files[pos]->get_load_name()) ||
+        reserved.contains(files[pos]->get_save_name()))
+      return true;
+  return false;
+}
+
+static GUTF8String
+available_name(const GUTF8String &name, const GMap<GUTF8String,void *> &reserved,
+               const GMap<GUTF8String,void *> &used)
+{
+  const int dot=name.rsearch('.');
+  const GUTF8String stem=dot>0 ? name.substr(0,dot) : name;
+  const GUTF8String extension=dot>0 ? name.substr(dot,-1) : GUTF8String();
+  int series=0;
+  GUTF8String candidate;
+  do
+    candidate=stem+"_"+GUTF8String(++series)+extension;
+  while (reserved.contains(candidate) || used.contains(candidate));
+  return candidate;
+}
+
+static void
+rename_reserved_files(DjVmDir &dir, GPList<DjVmDir::File> &files,
+                      const GMap<GUTF8String,void *> &reserved)
+{
+  for (;;)
+    {
+      GMap<GUTF8String,void *> used;
+      for (GPosition pos=files; pos; ++pos)
+        used[::get_name(*files[pos])]=0;
+      bool changed=false;
+      for (GPosition pos=files; pos; ++pos)
+        {
+          const GP<DjVmDir::File> file=files[pos];
+          const GUTF8String name=::get_name(*file);
+          if (reserved.contains(name))
+            {
+              dir.set_file_name(file->get_load_name(), available_name(name, reserved, used));
+              changed=true;
+            }
+        }
+      if (!changed)
+        return;
+      files=dir.resolve_duplicates(true);
+    }
+}
+
+// Use the same header for offset measurement and the final output.
+static void
+begin_bundle(IFFByteStream &iff, DjVmDir &dir, const GP<DjVmNav> &nav, bool rename)
+{
+  iff.put_chunk("FORM:DJVM", 1);
+  iff.put_chunk("DIRM");
+  dir.encode(iff.get_bytestream(),rename);
+  iff.close_chunk();
+  if (nav)
+    {
+      iff.put_chunk("NAVM");
+      nav->encode(iff.get_bytestream());
+      iff.close_chunk();
+    }
+}
+
 void
 DjVmDoc::write(const GP<ByteStream> &gstr,
                const GMap<GUTF8String,void *> &reserved)
@@ -286,67 +356,12 @@ DjVmDoc::write(const GP<ByteStream> &gstr,
   DEBUG_MAKE_INDENT(3);
 
   GPList<DjVmDir::File> files_list=dir->resolve_duplicates(true);
-  bool do_rename=false;
-  GPosition pos(reserved);
+  const bool do_rename=has_reserved_name(files_list, reserved);
+  if (do_rename)
+    rename_reserved_files(*dir, files_list, reserved);
 
+  GPosition pos;
   GMap<GUTF8String,GUTF8String> incl;
-  DEBUG_MSG("pass 1: looking for reserved names.");
-  if(pos)
-  {
-      // Check if there are any conflicting file names.
-    for(pos=files_list;pos;++pos)
-    {
-      GP<DjVmDir::File> file=files_list[pos];
-      if((do_rename=(reserved.contains(file->get_load_name())?true:false))
-		  ||(do_rename=(reserved.contains(file->get_save_name())?true:false)))
-      {
-        break;
-      }
-    }
-    // If there are conflicting file names, check if the save names
-    // are OK.  If not, generate new save names.
-    if(do_rename)
-    {
-      DEBUG_MSG("pass 1: renaming reserved names.");
-      for(;;files_list=dir->resolve_duplicates(true))
-      {
-        GMap<GUTF8String,void *> this_doc;
-        for(pos=files_list;pos;++pos)
-        {
-          GP<DjVmDir::File> file=files_list[pos];
-          this_doc[::get_name(*file)]=0;
-        }
-        bool need_new_list=false;
-        for(pos=files_list;pos;++pos)
-        {
-          GP<DjVmDir::File> file=files_list[pos];
-          const GUTF8String name(::get_name(*file));
-          if(reserved.contains(name))
-          {
-            GUTF8String new_name;
-            int series=0;
-            do
-            {
-              int dot=name.rsearch('.');
-              if(dot>0)
-              {
-                new_name=name.substr(0,dot)+
-                  "_"+GUTF8String(++series)+name.substr(dot,-1);
-              }else
-              {
-                new_name=name+"_"+GUTF8String(++series);
-              }
-            } while(reserved.contains(new_name)||this_doc.contains(new_name));
-            dir->set_file_name(file->get_load_name(),new_name);
-            need_new_list=true;
-          }
-        }
-        if(!need_new_list)
-          break;
-      }
-    }
-  }
-
   DEBUG_MSG("pass 2: create dummy DIRM chunk and calculate offsets...\n");
   for(pos=files_list;pos;++pos)
   {
@@ -375,16 +390,7 @@ DjVmDoc::write(const GP<ByteStream> &gstr,
   const GP<ByteStream> tmp_str(ByteStream::create());
   const GP<IFFByteStream> gtmp_iff(IFFByteStream::create(tmp_str));
   IFFByteStream &tmp_iff=*gtmp_iff;
-  tmp_iff.put_chunk("FORM:DJVM", 1);
-  tmp_iff.put_chunk("DIRM");
-  dir->encode(tmp_iff.get_bytestream(),do_rename);
-  tmp_iff.close_chunk();
-  if (nav)
-    {
-      tmp_iff.put_chunk("NAVM");
-      nav->encode(tmp_iff.get_bytestream());
-      tmp_iff.close_chunk();
-    }
+  begin_bundle(tmp_iff, *dir, nav, do_rename);
   tmp_iff.close_chunk();
   int offset=tmp_iff.tell();
 
@@ -402,16 +408,7 @@ DjVmDoc::write(const GP<ByteStream> &gstr,
 
   GP<IFFByteStream> giff=IFFByteStream::create(gstr);
   IFFByteStream &iff=*giff;
-  iff.put_chunk("FORM:DJVM", 1);
-  iff.put_chunk("DIRM");
-  dir->encode(iff.get_bytestream(),do_rename);
-  iff.close_chunk();
-  if (nav)
-    {
-      iff.put_chunk("NAVM");
-      nav->encode(iff.get_bytestream());
-      iff.close_chunk();
-    }
+  begin_bundle(iff, *dir, nav, do_rename);
 
   for(pos=files_list;pos;++pos)
   {

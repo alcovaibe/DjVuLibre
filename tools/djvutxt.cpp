@@ -76,6 +76,7 @@
 
 #include "libdjvu/miniexp.h"
 #include "libdjvu/ddjvuapi.h"
+#include "libdjvu/PageRange.h"
 
 
 /* Some day we'll redo i18n right. */
@@ -188,66 +189,7 @@ void
 parse_pagespec(const char *s, int max_page, void (*dopage)(int))
 {
   static const char *err = I18N("invalid page specification: %s");
-  int spec = 0;
-  int both = 1;
-  int start_page = 1;
-  int end_page = max_page;
-  int pageno;
-  char *p = (char*)s;
-  while (*p)
-    {
-      spec = 0;
-      while (*p==' ')
-        p += 1;
-      if (! *p)
-        break;
-      if (*p>='0' && *p<='9') {
-        end_page = strtol(p, &p, 10);
-        spec = 1;
-      } else if (*p=='$') {
-        spec = 1;
-        end_page = max_page;
-        p += 1;
-      } else if (both) {
-        end_page = 1;
-      } else {
-        end_page = max_page;
-      }
-      while (*p==' ')
-        p += 1;
-      if (both) {
-        start_page = end_page;
-        if (*p == '-') {
-          p += 1;
-          both = 0;
-          continue;
-        }
-      }
-      both = 1;
-      while (*p==' ')
-        p += 1;
-      if (*p && *p != ',')
-        die(i18n(err), s);
-      if (*p == ',')
-        p += 1;
-      if (! spec)
-        die(i18n(err), s);
-      if (end_page < 0)
-        end_page = 0;
-      if (start_page < 0)
-        start_page = 0;
-      if (end_page > max_page)
-        end_page = max_page;
-      if (start_page > max_page)
-        start_page = max_page;
-      if (start_page <= end_page)
-        for(pageno=start_page; pageno<=end_page; pageno++)
-          (*dopage)(pageno);
-      else
-        for(pageno=start_page; pageno>=end_page; pageno--)
-          (*dopage)(pageno);
-    }
-  if (! spec)
+  if (PageRange::parse(s, max_page, PageRange::Text, dopage))
     die(i18n(err), s);
 }
 

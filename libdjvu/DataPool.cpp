@@ -518,86 +518,75 @@ DataPool::BlockList::clear(void)
    list.empty();
 }
 
+// Split one missing block into an optional gap, known bytes and an
+// optional trailing gap. Leave pos on the last piece of the old block.
+static void
+fill_gap(GList<int> &blocks, GPosition &pos, int begin, int end,
+         int first, int limit)
+{
+  if (begin < first)
+    {
+      blocks[pos] = -(first - begin);
+      blocks.insert_after(pos, 0);
+      ++pos;
+      begin = first;
+    }
+  if (end > limit)
+    {
+      blocks[pos] = limit - begin;
+      blocks.insert_after(pos, -(end - limit));
+      ++pos;
+    }
+  else
+    blocks[pos] = end - begin;
+}
+
+static void
+merge_blocks(GList<int> &blocks)
+{
+  for (GPosition pos=blocks; pos;)
+    {
+      GPosition next=pos;
+      ++next;
+      while (next && (blocks[pos] < 0) == (blocks[next] < 0))
+        {
+          blocks[pos] += blocks[next];
+          GPosition old=next;
+          ++next;
+          blocks.del(old);
+        }
+      pos=next;
+    }
+}
+
 void
 DataPool::BlockList::add_range(int start, int length)
-      // Adds range of known data.
 {
   DEBUG_MSG("DataPool::BlockList::add_range: start=" << start << " length=" << length << "\n");
   DEBUG_MAKE_INDENT(3);
-   if (start<0)
-     G_THROW( ERR_MSG("DataPool.neg_start") );
-   if (length<=0)
-     G_THROW( ERR_MSG("DataPool.bad_length") );
-   if (length>0)
-   {
-      GCriticalSectionLock lk(&lock);
-
-	 // Look thru existing zones, change their sign and split if
-	 // necessary.
-      GPosition pos=list;
-      int block_start=0, block_end=0;
-      while(pos && block_start<start+length)
-      {
-	 int size=list[pos];
-	 block_end=block_start+abs(size);
-	 if (size<0)
-	   {
-	     if (block_start<start)
-	       {
-		 if (block_end>start && block_end<=start+length)
-		   {
-		     list[pos]=-(start-block_start);
-		     list.insert_after(pos, block_end-start);
-		     ++pos;
-		     block_start=start;
-		   } else if (block_end>start+length)
-		   {
-		     list[pos]=-(start-block_start);
-		     list.insert_after(pos, length);
-		     ++pos;
-		     list.insert_after(pos, -(block_end-(start+length)));
-		     ++pos;
-		     block_start=start+length;
-		   }
-	       } else if (block_start>=start && block_start<start+length)
-	       {
-		 if (block_end<=start+length) list[pos]=abs(size);
-		 else
-		   {
-		     list[pos]=start+length-block_start;
-		     list.insert_after(pos, -(block_end-(start+length)));
-		     ++pos;
-		     block_start=start+length;
-		   }
-	       }
-	   }
-	 block_start=block_end;
-	 ++pos;
-      }
-      if (block_end<start)
-      {
-	 list.append(-(start-block_end));
-	 list.append(length);
-      } else if (block_end<start+length) list.append(start+length-block_end);
-
-	 // Now merge adjacent areas with the same sign
-      pos=list;
-      while(pos)
-      {
-	 GPosition pos1=pos; ++pos1;
-	 while(pos1)
-	   {
-	     if ( (list[pos]<0 && list[pos1]>0) ||
-		  (list[pos]>0 && list[pos1]<0) )
-	       break;
-	     list[pos]+=list[pos1];
-	     GPosition this_pos=pos1;
-	     ++pos1;
-	     list.del(this_pos);
-	   }
-	 pos=pos1;
-      }
-   } // if (length>0)
+  if (start<0)
+    G_THROW( ERR_MSG("DataPool.neg_start") );
+  if (length<=0)
+    G_THROW( ERR_MSG("DataPool.bad_length") );
+  GCriticalSectionLock lk(&lock);
+  const int limit = start + length;
+  int end = 0;
+  for (GPosition pos=list; pos && end<limit; ++pos)
+    {
+      const int begin = end;
+      const int size = list[pos];
+      end += abs(size);
+      if (size<0 && end>start)
+        fill_gap(list, pos, begin, end, start, limit);
+    }
+  if (end < start)
+    {
+      list.append(-(start-end));
+      list.append(length);
+    }
+  else if (end < limit)
+    list.append(limit-end);
+  merge_blocks(list);
 }
 
 int
@@ -1103,161 +1092,128 @@ private:
    Counter      & counter;
 public:
    Incrementor(Counter & xcounter) : counter(xcounter) {counter.inc();}
+#if defined(__ELF__) && defined(__GNUC__) && !defined(__clang__) && !defined(PIC)
+   // Preserve the weak destructor symbols in the GCC static archive even
+   // when get_data inlines every call. The libtool PIC build omits them.
+   __attribute__((used))
+#endif
    ~Incrementor() {counter.dec();}
 };
 
-int
-DataPool::get_data(void * buffer, int offset, int sz, int level)
+static int
+bounded_read_size(int offset, int size, int length)
 {
-   DEBUG_MSG("DataPool::get_data()\n");
-   DEBUG_MAKE_INDENT(3);
-   Incrementor inc(*active_readers);
-   
-   if (read_state.stop)
-     G_THROW( DataPool::Stop );
-   if (read_state.stop_blocked && !is_eof() &&
-       !has_data(offset, sz))
-     G_THROW( DataPool::Stop );
-   
-   if (sz < 0)
-     G_THROW( ERR_MSG("DataPool.bad_size") );
-   
-   if (! sz)
-     return 0;
+  if (length > 0 && offset + size > length)
+    return offset < length ? length - offset : 0;
+  return size;
+}
 
-   GP<DataPool> pool = this->pool;
-   if (pool)
-     {
-       DEBUG_MSG("DataPool::get_data(): from pool\n");
-       DEBUG_MAKE_INDENT(3);
-       int retval=0;
-       if (range.length>0 && offset+sz>range.length)
-	 sz=range.length-offset;
-       if (sz<0)
-	 sz=0;
-       for(;;)
-	 {
-	   // Ask the underlying (master) DataPool for data. Note, that
-	   // master DataPool may throw the "DATA_POOL_REENTER" exception
-	   // demanding all readers to restart. This happens when
-	   // a DataPool in the chain of DataPools stops. All readers
-	   // should return to the most upper level and then reenter the
-	   // DataPools hierarchy. Some of them will be stopped by
-	   // DataPool::Stop exception.
-	   G_TRY
-	     {
-	       if(read_state.stop
-		  || (read_state.stop_blocked && !is_eof() && !has_data(offset, sz)))
-		 G_THROW( DataPool::Stop );
-	       retval=pool->get_data(buffer, range.start+offset, sz, level+1);
-	     }
-	   G_CATCH(exc)
-	   {
-	     pool->clear_stream(true);
-	     if ((exc.get_cause() != GUTF8String(ERR_MSG("DataPool.reenter")))
-		 || level)
-	       G_RETHROW;
-	   } G_ENDCATCH;
-	   pool->clear_stream(true);
-	   return retval;
-	 }
-     }
-   else if (furl.is_local_file_url())
-     {
-       DEBUG_MSG("DataPool::get_data(): from file\n");
-       DEBUG_MAKE_INDENT(3);
-       if (range.length>0 && offset+sz>range.length)
-	 sz=range.length-offset;
-       if (sz<0)
-         sz=0;
-       
-       GP<OpenFiles_File> f=fstream;
-       if (!f)
-         {
-           GCriticalSectionLock lock(&class_stream_lock);
-           f=fstream;
-           if(!f)
-             {
-               fstream=f=OpenFiles::get()->request_stream(furl, this);
-             }
-         }
-       GCriticalSectionLock lock2(&(f->stream_lock));
-       f->stream->seek(range.start+offset, SEEK_SET);
-       return f->stream->readall(buffer, sz);
-     } 
-   else
-     {
-       DEBUG_MSG("DataPool::get_data(): direct\n");
-       DEBUG_MAKE_INDENT(3);
-       // We're not connected to anybody => handle the data
-       int size=block_list->get_range(offset, sz);
-       if (size>0)
-         {
-           // Hooray! Some data is there
-           GCriticalSectionLock lock(&data_lock);
-           data->seek(offset, SEEK_SET);
-           return data->readall(buffer, size);
-         }
-       
-       // No data available.
-       
-       // If there is no data and nothing else is expected, we can do
-       // two things: throw ByteStream::EndOfFile exception or return ZERO bytes.
-       // The exception is for the cases when the data flow has been
-       // terminated in the middle. ZERO bytes is for regular read() beyond
-       // the boundaries of legal data. The problem is to distinguish
-       // these two cases. We do it here with the help of analysis of the
-       // IFF structure of the data (which sets the 'length' variable).
-       // If we attempt to read beyond the [0, length[, ZERO bytes will be
-       // returned. Otherwise an ByteStream::EndOfFile exception will be thrown.
-       if (read_state.eof)
-         {
-           if (range.length>0 && offset<range.length)
-             {
-               G_THROW( ByteStream::EndOfFile );
-             }
-           else 
-             {
-               return 0;
-             }
-         } 
-       // Some data is still expected => add this reader to the
-       // list of readers and call virtual wait_for_data()
-       DEBUG_MSG("DataPool::get_data(): There is no data in the pool.\n");
-       DEBUG_MSG("offset=" << offset << ", size=" << sz <<
-                 ", data_size=" << data->size() << "\n");
-       GP<Reader> reader=new Reader(offset, sz);
-       G_TRY 
-         {
-           {
-             GCriticalSectionLock slock(&readers_lock);
-             readers_list.append(reader);
-           }
-           wait_for_data(reader);
-         } 
-       G_CATCH_ALL 
-         {
-           {
-             GCriticalSectionLock slock(&readers_lock);
-             GPosition pos;
-             if (readers_list.search(reader, pos)) readers_list.del(pos);
-           }
-           G_RETHROW;
-         } 
-       G_ENDCATCH;
-       
-       {
-         GCriticalSectionLock slock(&readers_lock);
-         GPosition pos;
-         if (readers_list.search(reader, pos)) readers_list.del(pos);
-       }
-       
-       // This call to get_data() should return immediately as there MUST
-       // be data in the buffer after wait_for_data(reader) returns
-       // or read_state.eof should be TRUE
-       return get_data(buffer, reader->offset, reader->size, level);
-     }
-   return 0;
+static void
+check_read_stop(DataPool &source, bool stop, bool blocked, int offset, int size)
+{
+  if (stop || (blocked && !source.is_eof() && !source.has_data(offset, size)))
+    G_THROW(DataPool::Stop);
+}
+
+static GP<DataPool::OpenFiles_File>
+open_pool_stream(DataPool &owner, const GURL &url,
+                 GP<DataPool::OpenFiles_File> &cached, GCriticalSection &lock)
+{
+  GP<DataPool::OpenFiles_File> file=cached;
+  if (!file)
+    {
+      GCriticalSectionLock guard(&lock);
+      file=cached;
+      if (!file)
+        cached=file=DataPool::OpenFiles::get()->request_stream(url, &owner);
+    }
+  return file;
+}
+
+static void
+remove_waiting_reader(GPList<DataPool::Reader> &readers, GCriticalSection &lock,
+                      const GP<DataPool::Reader> &reader)
+{
+  GCriticalSectionLock guard(&lock);
+  GPosition pos;
+  if (readers.search(reader, pos))
+    readers.del(pos);
+}
+
+int
+DataPool::get_data(void *buffer, int offset, int sz, int level)
+{
+  DEBUG_MSG("DataPool::get_data()\n");
+  DEBUG_MAKE_INDENT(3);
+  Incrementor inc(*active_readers);
+  check_read_stop(*this, read_state.stop, read_state.stop_blocked, offset, sz);
+  if (sz < 0)
+    G_THROW( ERR_MSG("DataPool.bad_size") );
+  if (!sz)
+    return 0;
+
+  GP<DataPool> master = pool;
+  if (master)
+    {
+      sz=bounded_read_size(offset, sz, range.length);
+      int result=0;
+      G_TRY
+        {
+          check_read_stop(*this, read_state.stop, read_state.stop_blocked, offset, sz);
+          result=master->get_data(buffer, range.start+offset, sz, level+1);
+        }
+      G_CATCH(exc)
+        {
+          master->clear_stream(true);
+          // Only the top level consumes a reentry request.
+          if (exc.get_cause() != GUTF8String(ERR_MSG("DataPool.reenter")) || level)
+            G_RETHROW;
+        }
+      G_ENDCATCH;
+      master->clear_stream(true);
+      return result;
+    }
+  if (furl.is_local_file_url())
+    {
+      sz=bounded_read_size(offset, sz, range.length);
+      GP<OpenFiles_File> file=open_pool_stream(*this, furl, fstream, class_stream_lock);
+      GCriticalSectionLock guard(&file->stream_lock);
+      file->stream->seek(range.start+offset, SEEK_SET);
+      return file->stream->readall(buffer, sz);
+    }
+
+  const int size=block_list->get_range(offset, sz);
+  if (size>0)
+    {
+      GCriticalSectionLock guard(&data_lock);
+      data->seek(offset, SEEK_SET);
+      return data->readall(buffer, size);
+    }
+  if (read_state.eof)
+    {
+      // A gap inside a known IFF extent means truncation. Beyond it EOF is normal.
+      if (range.length>0 && offset<range.length)
+        G_THROW(ByteStream::EndOfFile);
+      return 0;
+    }
+  GP<Reader> reader=new Reader(offset, sz);
+  // Only registration needs the list lock. Release it before waiting.
+  G_TRY
+    {
+      {
+        GCriticalSectionLock guard(&readers_lock);
+        readers_list.append(reader);
+      }
+      wait_for_data(reader);
+    }
+  G_CATCH_ALL
+    {
+      remove_waiting_reader(readers_list, readers_lock, reader);
+      G_RETHROW;
+    }
+  G_ENDCATCH;
+  remove_waiting_reader(readers_list, readers_lock, reader);
+  return get_data(buffer, reader->offset, reader->size, level);
 }
 
 void
