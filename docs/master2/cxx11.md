@@ -16,6 +16,99 @@ C++11. The former private `DjVuOverride.h` shim was removed. Use native
 `override` when maintaining downstream subclasses. The change covers
 121 implementation declarations and 170 declarations in 30 headers.
 
+## Moving an application from upstream
+
+Choose the migration path by looking at the headers and libraries used
+to build the application. The fork at [1479d7a](https://github.com/alcovaibe/DjVuLibre/commit/1479d7ab63bdae13bd144bb60c0f54e4f5db2aeb)
+already required C++11 internally. This follow-up preserves its two
+installed headers byte for byte.
+
+| Application | Migration |
+| --- | --- |
+| Dynamically linked through `ddjvuapi.h` and `miniexp.h` | On Linux x86-64, test the existing binary with the new `libdjvulibre.so.21` in a separate prefix. The tested C11 and C++98 clients required no source changes or relinking. |
+| Statically linked | Rebuild or relink with the new archive and its codec dependencies. A shared library replacement cannot update code already in the executable. |
+| Built from source with the installed headers | Use `pkg-config --cflags --libs ddjvuapi` from the chosen prefix. The application's language mode can stay unchanged for the tested interfaces. |
+| Uses internal C++ headers, subclasses or objects | Rebuild all modules together against the matching headers, configuration and C++ runtime, using C++11 or later. Do not mix objects from different private layouts. Review the [68 protected field paths](field-groups.md#source-and-binary-compatibility) if the application accesses them. |
+
+The upstream tags tested were [3.5.28](https://github.com/alcovaibe/DjVuLibre/tree/release.3.5.28),
+[3.5.29](https://github.com/alcovaibe/DjVuLibre/tree/release.3.5.29) and
+[3.5.30.1](https://github.com/alcovaibe/DjVuLibre/tree/release.3.5.30.1).
+They expose API 23. The fork exposes API 24. Code that checks for an
+exact API version should check the minimum version it actually requires.
+Guard the optional subpixel call with `#ifdef DDJVUAPI_HAS_SUBPIXEL`
+when building against both sets of headers. A binary using that new
+function also needs a library that exports it.
+
+For a staged Linux check, set `prefix` to the candidate installation,
+`old` to an independent installation of one of those tags and `app` to
+a trusted client executable. Use the same architecture and runtime ABI.
+Do not install over the system copy during this test.
+
+```sh
+python3 tests/master2/abi-check.py --from-api-23 "$old" "$prefix"
+LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$app"
+```
+
+The [comparison](../../tests/master2/abi-check.py) uses the C compiler,
+a C++ compiler, GNU binutils and `ldd`. For each original installation
+it checks the SONAME, 152 non-mangled C symbols, 25 C++ MiniExp symbols,
+and the sizes, alignment and field offsets of 16 C structures and unions.
+It compiles the [reader](../../tests/master2/read.c) and a C++98 client
+once against the original headers and library. Both run with each shared
+library. It then rebuilds the same sources against the new installation.
+All 219 page renders at 96 by 128 grayscale pixels matched across the
+three combinations for each tag. The C++ client constructs and copies
+a MiniExp variable containing an embedded NUL. The print and thumbnail
+client is also linked with each old library and run with the fork.
+The ordinary two-prefix check still enforces identical headers and
+compares **all** exported definitions between revisions of the fork.
+
+### Limits of the upstream comparison
+
+The original Linux libraries each have 90 C++ symbol name and type pairs
+absent from both 1479d7a and this revision. These include private codec
+classes, the XML implementation, `MMRDecoder::scanrle` and older integer
+cache setters. Check code that calls private methods directly. For
+example, `scanruns` returns run lengths and cannot replace a call expecting
+the old encoded RLE bytes without converting the result. The public C
+decoder avoids the dependency on these methods.
+
+As a separate source compatibility check, the same
+[field client](../../tests/master2/field-groups.cpp) compiled with each
+tag in C++98 and the fork in C++11. The original builds passed seven
+groups and failed the last test for a positioned write beyond a gap.
+Both fork revisions passed all eight. This example does not guarantee
+binary compatibility for private C++ users.
+
+The Windows checks used LLVM-MinGW. Clients using each of the three
+original header sets linked with the new import library for x86, x64
+and ARM64. A separate x64 executable linked against the 3.5.30.1 import
+library had all 19 DjVuLibre imports available in the new DLL. All 141
+names with the ddjvu, miniexp, minilisp and minivar C prefixes remained
+available. Across the complete x64 export table, 93 names from that
+upstream DLL were absent. This comparison checks imports by name only.
+Native Windows execution, MSVC and other distribution builds remain
+unverified.
+
+### C++11 build cleanup after 1479d7a
+
+Autoconf no longer probes built-in bool, typename, member templates,
+namespaces or legacy include names separately. The build uses native
+C++ exceptions and rejects `-fno-exceptions` at configure time. The
+compatibility macros for catching and rethrowing `GException` remain.
+Standard headers provide integer types and the new handler. The two
+throw-only helpers use `[[noreturn]]` and deallocation uses `noexcept`.
+The experimental `NEED_DJVU_MEMORY` configuration requires an external
+`DjVu.h` and was not tested.
+
+Keep the historical release and debug namespace choices and the MSVC
+container representation. These affect C++ names and layouts. Release
+builds passed in C++11, and a C++17 debug build without JPEG or TIFF
+passed `make check`. Explicit C++98 and C++03 library configurations
+were rejected. The C++98 client test uses GCC's normal `-std=c++98`
+mode. Strict `-pedantic-errors` in that mode still rejects the trailing
+enumerator commas in the installed header.
+
 ## Why some exports need explicit references
 
 Compilers can inline a member completely and omit the external definition.

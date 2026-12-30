@@ -4,6 +4,10 @@ This is an independent fork maintained by alcovaibe. Work on `master2` and use i
 
 ## C++11 and codec migration
 
+For applications built with upstream 3.5.28 through 3.5.30.1, start with
+[the migration guide](cxx11.md#moving-an-application-from-upstream).
+It distinguishes the installed API, static linking and private C++ headers.
+
 Building the library requires a compiler in C++11 or a later mode. See
 [the compatibility checks](cxx11.md) for the installed C headers, symbol
 comparisons and the C++98 client. The [codec build](codecs.md) pins
@@ -160,9 +164,11 @@ functions above CCN 30 down to 15 or less. Across the tree, 100 functions
 still score between 16 and 30. The report lists each change, the mandatory
 regressions and the checks for binary compatibility.
 
-The [second dependency review](dependencies.md#second-pass-after-5e861f0)
-records 74 remaining class findings, the XML implementation symbol
-changes and the checks for existing clients.
+The [third dependency review](dependencies.md#third-pass-after-1479d7a)
+records 76 findings in the new baseline and 65 after the changes. It
+lists the 11 resolved classes and the mandatory tests. The
+[second review](dependencies.md#second-pass-after-5e861f0) documents
+the earlier XML implementation symbol changes.
 
 See the [field grouping review](field-groups.md) for the seven large types, tests and compatibility notes.
 

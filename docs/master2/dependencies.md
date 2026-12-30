@@ -2,6 +2,99 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Third pass after 1479d7a
+
+Rebuilding [1479d7a](https://github.com/alcovaibe/DjVuLibre/commit/1479d7ab63bdae13bd144bb60c0f54e4f5db2aeb)
+gave **76** findings. The last report of 74 predates the changes to
+`ImageRecord` and `IFFByteStream`. The current result is **65**, all in
+`cpp/architecture/classes-with-many-dependencies`. Eleven findings
+disappeared and no new class crossed the threshold. The other four
+queries returned zero on each build.
+
+| Class | Before | After |
+| --- | ---: | ---: |
+| `ddjvu_job_s` | 11 | 10 |
+| `ddjvu_runnablejob_s` | 15 | 9 |
+| `ddjvu_printjob_s` | 16 | 10 |
+| `ddjvu_page_s` | 18 | 10 |
+| `ddjvu_thumbnail_p` | 18 | 9 |
+| `BSByteStream::Encode` | 11 | 9 |
+| `JPEGDecoder` | 12 | 7 |
+| `ImageRecord` | 18 | 9 |
+| `IFFByteStream` | 11 | 10 |
+| `DJVUMAKEGlobal` | 11 | 8 |
+| `DJVUSEDGlobal` | 12 | 10 |
+
+The new JPEG reader has nine dependencies and the foreground palette
+has seven. The score for the existing `GMapImpl` changed from 16 to 12
+with the different template instantiations and remains above ten.
+
+### Responsibilities and regression tests
+
+* [Job and page events](../../libdjvu/ddjvuapi.cpp) share message
+  construction. Page callbacks keep the monitor while scheduling the
+  first layout, and the thumbnail callback keeps a reference to the pool
+  while consuming its data. The [C client](../../tests/master2/print-options.c)
+  checks message ownership, progress from zero to completion, page
+  information before display, and thumbnail rendering.
+* [BZZ](../../libdjvu/BSEncodeByteStream.cpp) validates the requested
+  block size in KiB before conversion. [JPEG](../../libdjvu/JPEGDecoder.cpp)
+  keeps the decompressor and error target together. The output stream
+  owner stays outside the libjpeg jump frame. Tests cover BZZ boundaries
+  and channel values in gray and RGB JPEGs, both sequential and progressive.
+* [JB2](../../libdjvu/JB2Image.cpp) separates dictionary index updates
+  and matched-copy placement from record classification. The
+  [round trip](../../tests/master2/codec-roundtrip.cpp) includes an inset
+  shape whose ink bounds differ from its bitmap dimensions.
+* [IFF comparison](../../libdjvu/IFFByteStream.cpp) pairs the headers
+  before comparing buffered payloads. The original self-comparison
+  looked up the wrapped byte stream through an overloaded address
+  operator and attempted to open a second chunk. The new
+  [identity test](../../tests/master2/stream-structures.cpp) reproduced
+  `IFFByteStream.not_ready` at 1479d7a. Using `std::addressof` returns
+  the wrapper's address. Tests also vary IDs, sizes and the last byte
+  beyond a 4096-byte block.
+* [djvumake](../../tools/djvumake.cpp) keeps foreground colors and
+  delayed emission with the page being written. [djvused](../../tools/djvused.cpp)
+  keeps the file name, command input and save request local to the
+  invocation. The command tests compare implicit and explicit black
+  palettes and the same script supplied inline, by file and on stdin.
+
+### Reproducing the third pass
+
+Use a fresh full build for each revision with the pinned codecs and
+`CXXFLAGS=-std=c++11`. Set `src` to an absolute, bootstrapped source path,
+`build` to its freshly configured build directory and `out` to a separate
+empty directory. CodeQL CLI 2.27.7 used `codeql/cpp-queries` 1.10.2.
+Only the [five maintainability queries](../../tests/master2/quality.qls)
+were run. The threshold is still greater than ten. Use the
+[direct metric](#first-pass-measurements) with the names above to
+include entries at or below ten.
+
+```sh
+codeql database create "$out/db" --language=cpp --source-root="$src" \
+  --command="make -C $build -j4"
+codeql database analyze "$out/db" "$src/tests/master2/quality.qls" \
+  --format=sarifv2.1.0 --output="$out/results.sarif"
+make -C "$build" check
+```
+
+On Linux x86-64, the full and minimal checks emitted 45 and 40 PASS
+lines before and 49 and 44 after the added coverage. The installed
+smoke suites passed 20 and 16 groups in each revision. All six
+documents matched in pixels and text, as did 657 PDF page comparisons.
+Each profile produced 87 byte-identical JB2 file pairs. The four
+configured clang-tidy rules reported no diagnostics in 80 translation
+units and the header checks. ShellCheck passed five scripts.
+
+Against 1479d7a, all 2,864 dynamic and 2,867 distinct static Linux
+definitions matched, with no additions. The C++11 and C++17 probes
+matched 72 virtual tables and 262 class sizes and alignments against
+the pre-migration reference. The three LLVM-MinGW export sets matched
+1479d7a exactly, with 3,052 names on x86, 3,053 on x64 and 3,055 on
+ARM64. See the [upstream migration tests](cxx11.md#moving-an-application-from-upstream)
+for a separate comparison against the original public API.
+
 ## Second pass after 5e861f0
 
 The full Linux x86-64 build at
