@@ -91,8 +91,27 @@ public dimensions, and toggles the modified flag.
 External subclasses that reach into the internal protected fields of
 `ZPCodec`, `JB2Codec`, `DjVuDocument` or `DjVuFile` must update those
 member paths when rebuilding. The [layout probe](../../tests/master2/field-layout.py)
-lists each old name and new path. Public method signatures, public
+prints the complete migration map. Public method signatures, public
 fields and base classes are unchanged.
+
+Run `python3 tests/master2/field-layout.py --paths` from the source
+root for all 68 protected paths. Change the receiver's member expression
+inside the subclass. Leave unrelated locals and public methods alone.
+For example, the expression `this->inc_files_list` becomes
+`this->state.includes.files`. Keep using the associated lock, now
+`this->state.includes.lock`.
+
+| Subclass of | Moved fields | Examples of the new paths |
+| --- | ---: | --- |
+| `ZPCodec` | 4 | `adaptation.p`, `adaptation.dn` |
+| `JB2Dict::JB2Codec` | 36 | `cells.bitcells`, `record.refinementp`, `absolute.abs_loc_x`, `relative.rel_size_x`, `placement.last_left`, `bitmap.bitdist` |
+| `DjVuDocument` | 18 | `properties.type`, `services.cache`, `legacy.directory`, `pending.thumbnails`, `worker.thread` |
+| `DjVuFile` | 10 | `state.source.url`, `state.includes.files`, `state.anno_lock`, `state.chunks_number` |
+
+The layout command below first compiles C++98 subclasses against both
+sets of headers with access control enabled. Each subclass must reach
+every listed member. The separate offset check also covers private
+members. The installed C headers require no migration.
 
 Run the following on Linux with GCC for each configured build. The
 probe compiles two small executables with the same configuration. It

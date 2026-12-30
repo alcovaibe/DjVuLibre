@@ -64,10 +64,46 @@ FIELDS = {
 }
 
 
-def probe(current):
+# Only these types had protected fields regrouped. DjVuFile::state also
+# holds private decoder and event data that must stay hidden from subclasses.
+FILE_PROTECTED = set("""
+    url data_pool inc_files_list inc_files_lock anno_lock text_lock meta_lock
+    recover_errors verbose_eof chunks_number
+""".split())
+
+
+def protected_paths():
+    for name in ("ZPCodec", "JB2Dict::JB2Codec", "DjVuDocument", "DjVuFile"):
+        for pair in FIELDS[name].split():
+            old, _, new = pair.partition("=")
+            if new and (name != "DjVuFile" or old in FILE_PROTECTED):
+                yield name, old, new
+
+
+def includes():
     yield '#include "config.h"'
     for header in ("DjVuToPS", "DataPool", "JB2Image", "ZPCodec", "DjVuDocEditor", "DjVuFile"):
         yield f'#include "{header}.h"'
+
+
+def check_subclasses(source, build, current):
+    # Compile as ordinary clients, with the compiler enforcing access control.
+    lines = list(includes())
+    for name in dict.fromkeys(name for name, _, _ in protected_paths()):
+        lines.append(f"struct Check{name.split('::')[-1]} : public {name} {{")
+        lines.append("  void check_paths() {")
+        for owner, old, new in protected_paths():
+            if name == owner:
+                lines.append(f"    (void)sizeof(this->{new if current else old});")
+        lines.extend(["  }", "};"])
+    cmd = [*shlex.split(os.environ.get("CXX", "g++")), "-std=c++98", "-DHAVE_CONFIG_H",
+           "-I", build, "-I", source / "libdjvu", *shlex.split(os.environ.get("CPPFLAGS", "")),
+           "-fsyntax-only", "-x", "c++", "-"]
+    subprocess.run(cmd, input="\n".join(lines), text=True, check=True)
+
+
+def probe(current):
+    yield from includes()
     yield '#include <stdio.h>'
     yield 'int main() {'
     for name, fields in FIELDS.items():
@@ -94,11 +130,22 @@ def measure(source, build, current):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path, help="ec464d8 source tree")
-    parser.add_argument("build", type=Path, help="configured build directory used for both probes")
+    parser.add_argument("--paths", action="store_true", help="list protected member path changes")
+    parser.add_argument("baseline", type=Path, nargs="?", help="ec464d8 source tree")
+    parser.add_argument("build", type=Path, nargs="?", help="configured build directory")
     args = parser.parse_args()
+    if args.paths:
+        for name, old, new in protected_paths():
+            print(f"{name}::{old} -> {new}")
+        raise SystemExit(0)
+    if not args.baseline or not args.build:
+        parser.error("provide both baseline and build, or use --paths")
+    source = Path(__file__).resolve().parents[2]
+    check_subclasses(args.baseline, args.build, False)
+    check_subclasses(source, args.build, True)
+    print(f"PASS {sum(1 for _ in protected_paths())} protected paths in C++98 subclasses")
     before = measure(args.baseline, args.build, False)
-    after = measure(Path(__file__).resolve().parents[2], args.build, True)
+    after = measure(source, args.build, True)
     if before != after:
         raise SystemExit("".join(difflib.unified_diff(before, after, "baseline", "current")))
     for name, fields in FIELDS.items():
