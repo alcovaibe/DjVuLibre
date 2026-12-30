@@ -1,0 +1,10 @@
+- description: C and C++ maintainability checks for DjVuLibre
+- queries: .
+  from: codeql/cpp-queries
+- include:
+    id:
+      - cpp/architecture/classes-with-many-dependencies
+      - cpp/class-many-fields
+      - cpp/architecture/cyclomatic-complexity
+      - cpp/complex-condition
+      - cpp/long-switch

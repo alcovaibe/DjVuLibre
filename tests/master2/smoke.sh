@@ -21,12 +21,18 @@ cd "$workdir"
 count=0
 ok(){ count=$((count+1)); printf 'OK %02d   %s\n' "$count" "$*"; }
 printf "DjVuLibre %s, %s profile\n" "$(pkg-config --modversion ddjvuapi)" "$profile"
-cc -std=c11 -Wall -Wextra $(pkg-config --cflags ddjvuapi) -c "$source_dir/tests/master2/read.c" -o read.o
+flags=$(pkg-config --cflags ddjvuapi)
+read -r -a cflags <<< "$flags"
+cc -std=c11 -Wall -Wextra "${cflags[@]}" -c "$source_dir/tests/master2/read.c" -o read.o
 if [[ $profile == small ]]; then
-  c++ read.o $(pkg-config --static --libs ddjvuapi) -o read
+  linker=c++
+  flags=$(pkg-config --static --libs ddjvuapi)
 else
-  cc read.o $(pkg-config --libs ddjvuapi) -o read
+  linker=cc
+  flags=$(pkg-config --libs ddjvuapi)
 fi
+read -r -a libs <<< "$flags"
+"$linker" read.o "${libs[@]}" -o read
 ok 'C11 public headers, API 24 and link'
 for i in 'djvu2spec 39' 'djvu3spec 71' 'djvulibre-book-en 57' 'djvulibre-book-ru 48' 'lizard2002 2' 'lizard2007 2'; do
   file="$source_dir/doc/${i% *}.djvu"
