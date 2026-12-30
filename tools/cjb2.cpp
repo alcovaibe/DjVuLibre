@@ -728,6 +728,61 @@ usage()
 }
 
 
+static void
+parse_arguments(const GArray<GUTF8String> &args, cjb2opts &opts,
+                GList<GUTF8String> &inputs, GUTF8String &output)
+{
+  for (int i = 1; i <= args.hbound(); ++i)
+    {
+      const GUTF8String &arg = args[i];
+      if (arg == "-dpi" && i < args.hbound())
+        opts.dpi = opts.forcedpi = parse_option_int(args[++i], 25, 1200, usage);
+      else if (arg == "-losslevel" && i < args.hbound())
+        opts.losslevel = parse_option_int(args[++i], 0, 200, usage);
+      else if (arg == "-lossless")
+        opts.losslevel = 0;
+      else if (arg == "-lossy")
+        opts.losslevel = 100;
+      else if (arg == "-clean")
+        opts.losslevel = 1;
+      else if (arg == "-verbose" || arg == "-v")
+        opts.verbose = true;
+      else if (arg[0] == '-' && arg[1])
+        usage();
+      else
+        {
+          if (output.length())
+            inputs.append(output);
+          output = arg;
+        }
+    }
+}
+
+// Interpret commas as separators only for one nonexistent input path.
+static void
+encode_inputs(GList<GUTF8String> &inputs, const cjb2opts &opts, PageWriter &pages)
+{
+  for (GPosition pos=inputs; pos; ++pos)
+    {
+      const GUTF8String &name = inputs[pos];
+      if (inputs.size() == 1 && name.search(',') >= 0 &&
+          !GURL::Filename::UTF8(name).is_file())
+        {
+          int start = 0, comma;
+          while ((comma = name.search(',', start)) >= 0)
+            {
+              if (comma == start) usage();
+              encode_input(GUTF8String(name, start, comma-start), opts, pages);
+              start = comma+1;
+            }
+          if (start >= (int)name.length()) usage();
+          encode_input(GUTF8String(name, start, name.length()-start), opts, pages);
+        }
+      else
+        encode_input(name, opts, pages);
+    }
+}
+
 int 
 main(int argc, const char **argv)
 {
@@ -745,63 +800,11 @@ main(int argc, const char **argv)
       opts.dpi = 300;
       opts.losslevel = 0;
       opts.verbose = false;
-      // Parse options
-      for (int i=1; i<argc; i++)
-        {
-          GUTF8String arg = dargv[i];
-          if (arg == "-dpi" && i+1<argc)
-            {
-              char *end;
-              opts.dpi = opts.forcedpi = strtol(dargv[++i], &end, 10);
-              if (*end || opts.dpi<25 || opts.dpi>1200)
-                usage();
-            }
-          else if (arg == "-losslevel" && i+1<argc)
-            {
-              char *end;
-              opts.losslevel = strtol(dargv[++i], &end, 10);
-              if (*end || opts.losslevel<0 || opts.losslevel>200)
-                usage();
-            }
-          else if (arg == "-lossless")
-            opts.losslevel = 0;
-          else if (arg == "-lossy")
-            opts.losslevel = 100;
-          else if (arg == "-clean") // almost deprecated
-            opts.losslevel = 1;
-          else if (arg == "-verbose" || arg == "-v")
-            opts.verbose = true;
-          else if (arg[0] == '-' && arg[1])
-            usage();
-          else
-            {
-              if (output.length())
-                inputs.append(output);
-              output = arg;
-            }
-        }
+      parse_arguments(dargv, opts, inputs, output);
       if (!inputs.size() || !output.length())
         usage();
       PageWriter pages;
-      for (GPosition pos=inputs; pos; ++pos)
-        {
-          const GUTF8String &name = inputs[pos];
-          if (inputs.size() == 1 && name.search(',') >= 0 &&
-              !GURL::Filename::UTF8(name).is_file())
-            {
-              int start = 0, comma;
-              while ((comma = name.search(',', start)) >= 0)
-                {
-                  if (comma == start) usage();
-                  encode_input(GUTF8String(name, start, comma-start), opts, pages);
-                  start = comma+1;
-                }
-              if (start >= (int)name.length()) usage();
-              encode_input(GUTF8String(name, start, name.length()-start), opts, pages);
-            }
-          else
-            encode_input(name, opts, pages);
-        }
+      encode_inputs(inputs, opts, pages);
       pages.write(GURL::Filename::UTF8(output));
     }
   G_CATCH(ex)

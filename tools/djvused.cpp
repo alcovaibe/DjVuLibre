@@ -268,74 +268,74 @@ ParsingByteStream::get_error_context(int c)
   return buffer;
 }
 
+static bool
+token_separator(int c)
+{
+  return c == ' ' || c == '\t' || c == '\r' || c == ';' ||
+         c == '\n' || c == '#' || c == EOF;
+}
+
+static int
+read_escape(ParsingByteStream &stream)
+{
+  int c = stream.get();
+  if (c >= '0' && c <= '7')
+    {
+      int value = 0;
+      for (int i = 0; i < 3 && c >= '0' && c <= '7'; ++i)
+        {
+          value = value * 8 + c - '0';
+          c = stream.get();
+        }
+      stream.unget(c);
+      return value;
+    }
+  const char *names = "tnrbfva";
+  const char *values = "\t\n\r\b\f\013\007";
+  for (int i = 0; names[i]; ++i)
+    if (c == names[i])
+      return values[i];
+  return c;
+}
+
+static GUTF8String
+quoted_token(ParsingByteStream &stream, int delim, bool compat)
+{
+  GUTF8String str;
+  for (int c = stream.get(); c != delim && c != EOF; c = stream.get())
+    {
+      if (c == '\\')
+        {
+          // Compatibility mode only unescapes a double quote.
+          if (compat)
+            {
+              c = stream.get();
+              if (c != '"')
+                str += '\\';
+            }
+          else
+            c = read_escape(stream);
+        }
+      if (c != EOF)
+        str += c;
+    }
+  return str;
+}
+
 GUTF8String
 ParsingByteStream::get_token(bool skipseparator, bool compat)
 {
-  GUTF8String str;
   int c = get_spaces(skipseparator);
-  if (c == EOF)
+  if (c == '"' || c == '\'')
+    return quoted_token(*this, c, compat);
+
+  GUTF8String str;
+  while (!token_separator(c))
     {
-      return str;
-    }
-  if (!skipseparator && (c=='\n' || c=='\r' || c==';'))
-    {
-      unget(c);
-      return str;
-    }
-  if (c != '\"' && c != '\'') 
-    {
-      while (c!=' ' && c!='\t' && c!='\r' && c!=';'
-             && c!='\n' && c!='#' && c!=EOF)
-        {
-          str += c;
-          c = get();
-        }
-      unget(c);
-    }
-  else 
-    {
-      int delim = c;
+      str += c;
       c = get();
-      while (c != delim && c!=EOF) 
-        {
-          if (c == '\\') 
-            {
-              c = get();
-              if (compat && c!='\"')
-                {
-                  str += '\\';
-                }
-              else if (c>='0' && c<='7')
-                {
-                  int x = 0;
-                  { // extra nesting for windows
-                    for (int i=0; i<3 && c>='0' && c<='7'; i++) 
-                    {
-                      x = x * 8 + c - '0';
-                      c = get();
-                    }
-                  }
-                  unget(c);
-                  c = x;
-                }
-              else 
-                {
-                  const char *tr1 = "tnrbfva";
-                  const char *tr2 = "\t\n\r\b\f\013\007";
-                  { // extra nesting for windows
-                    for (int i=0; tr1[i]; i++)
-                    {
-                      if (c == tr1[i])
-                        c = tr2[i];
-                    }
-                  }
-                }
-            }
-          if (c != EOF)
-            str += c;
-          c = get();
-        }
     }
+  unget(c);
   return str;
 }
 
@@ -1639,6 +1639,37 @@ command_remove_txt(ParsingByteStream &)
   }
 }
 
+static int
+read_zone_coordinate(ParsingByteStream &pbs)
+{
+  const GUTF8String str = pbs.get_token(true);
+  if (!str || !str.is_int())
+    verror("Syntax error in txt data: number expected,\n\tnear '%s%s'",
+           (const char*)ToNative(str), pbs.get_error_context());
+  return atoi(str);
+}
+
+static void
+read_zone_rect(ParsingByteStream &pbs, GRect &rect)
+{
+  rect.xmin = read_zone_coordinate(pbs);
+  rect.ymin = read_zone_coordinate(pbs);
+  rect.xmax = read_zone_coordinate(pbs);
+  rect.ymax = read_zone_coordinate(pbs);
+  if (rect.xmin > rect.xmax)
+    {
+      int tmp = rect.xmin;
+      rect.xmin = rect.xmax;
+      rect.xmax = tmp;
+    }
+  if (rect.ymin > rect.ymax)
+    {
+      int tmp = rect.ymin;
+      rect.ymin = rect.ymax;
+      rect.ymax = tmp;
+    }
+}
+
 void
 construct_djvutxt_sub(ParsingByteStream &pbs, 
                       const GP<DjVuTXT> &txt, DjVuTXT::Zone &zone,
@@ -1663,44 +1694,14 @@ construct_djvutxt_sub(ParsingByteStream &pbs,
   if (zone.ztype<mintype || (exact && zone.ztype>mintype))
     verror("Syntax error in txt data: illegal zone token '%s',\n\tnear '%s'",
            (const char*)ToNative(token), pbs.get_error_context());           
-  // Get zone rect
-  GUTF8String str;
-  str = pbs.get_token(true);
-  if (!str || !str.is_int()) 
-    nerror: verror("Syntax error in txt data: number expected,\n\tnear '%s%s'",
-                   (const char*)ToNative(str), pbs.get_error_context());  
-  zone.rect.xmin = atoi(str);
-  str = pbs.get_token(true);
-  if (!str || !str.is_int()) 
-    goto nerror;
-  zone.rect.ymin = atoi(str);
-  str = pbs.get_token(true);
-  if (!str || !str.is_int()) 
-    goto nerror;
-  zone.rect.xmax = atoi(str);
-  str = pbs.get_token(true);
-  if (!str || !str.is_int()) 
-    goto nerror;
-  zone.rect.ymax = atoi(str);
-  if (zone.rect.xmin > zone.rect.xmax) 
-    {
-      int tmp = zone.rect.xmin; 
-      zone.rect.xmin=zone.rect.xmax; 
-      zone.rect.xmax=tmp; 
-    }
-  if (zone.rect.ymin > zone.rect.ymax)
-    {
-      int tmp = zone.rect.ymin; 
-      zone.rect.ymin=zone.rect.ymax; 
-      zone.rect.ymax=tmp; 
-    }
+  read_zone_rect(pbs, zone.rect);
   // Continue processing
   c = pbs.get_spaces(true);
   pbs.unget(c);
   if (c == '"') 
     {
       // This is a terminal
-      str = pbs.get_token(true);
+      const GUTF8String str = pbs.get_token(true);
       zone.text_start = txt->textUTF8.length();
       zone.text_length = str.length();
       txt->textUTF8 += str;

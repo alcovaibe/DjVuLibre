@@ -81,4 +81,15 @@
        djvu_programname(argv[0]); } while (0)
 #endif
 
+// Each encoder keeps its own allowed range and usage diagnostic.
+static inline int
+parse_option_int(const char *arg, int minimum, int maximum, void (*usage)(void))
+{
+  char *end;
+  int value = strtol(arg, &end, 10);
+  if (*end || value < minimum || value > maximum)
+    usage();
+  return value;
+}
+
 #endif

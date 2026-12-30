@@ -354,25 +354,16 @@ struct cpaldjvuopts
 };
 
 
-// -- Compresses low color pixmap.
-void 
-cpaldjvu(ByteStream *ibs, GURL &urlout, const cpaldjvuopts &opts)
+// White backgrounds are excluded from the histogram and use index -1.
+static int
+quantize_palette(const GPixmap &input, DjVuPalette &pal, GPixel &bgcolor,
+                 const cpaldjvuopts &opts)
 {
-  GP<GPixmap> ginput=GPixmap::create(*ibs);
-  int w = ginput->columns();
-  int h = ginput->rows();
-  int dpi = MAX(200, MIN(900, opts.dpi));
-  int largesize = MIN(500, MAX(64, dpi));
-  int smallsize = MAX(2, dpi/150);
-
-  // Compute optimal palette and quantize input pixmap
-  GP<DjVuPalette> gpal=DjVuPalette::create();
-  DjVuPalette &pal=*gpal;
-  GPixel bgcolor;
+  const int w = input.columns(), h = input.rows();
   int bgindex = -1;
   if (! opts.bgwhite)
     {
-      bgindex = pal.compute_pixmap_palette(*ginput, opts.ncolors);
+      bgindex = pal.compute_pixmap_palette(input, opts.ncolors);
       pal.index_to_color(bgindex, bgcolor);
     }
   else
@@ -381,7 +372,7 @@ cpaldjvu(ByteStream *ibs, GURL &urlout, const cpaldjvuopts &opts)
       pal.histogram_clear();
       for (int j=0; j<h; j++)
         {
-          const GPixel *p = (*ginput)[j];
+          const GPixel *p = input[j];
           for (int i=0; i<w; i++)
             if (p[i] != GPixel::WHITE)
               pal.histogram_add(p[i], 1);
@@ -390,30 +381,29 @@ cpaldjvu(ByteStream *ibs, GURL &urlout, const cpaldjvuopts &opts)
     }
   if (opts.verbose)
     DjVuFormatErrorUTF8( "%s\t%d\t%d\t%d",
-                         ERR_MSG("cpaldjvu.quantizied"), 
+                         ERR_MSG("cpaldjvu.quantizied"),
                          w, h, pal.size());
   if (opts.verbose && !opts.bgwhite)
-    DjVuPrintErrorUTF8("cpaldjvu: background color is #%02x%02x%02x.\n", 
+    DjVuPrintErrorUTF8("cpaldjvu: background color is #%02x%02x%02x.\n",
                        bgcolor.r, bgcolor.g, bgcolor.b);
-  
-  // Fill CCImage with color runs
-  CCImage rimg(w, h);
+  return bgindex;
+}
+
+static void
+collect_color_runs(const GPixmap &input, CCImage &rimg, DjVuPalette &pal,
+                   int bgindex, bool bgwhite)
+{
+  const int w = input.columns(), h = input.rows();
   int *line;
-  GPBuffer<int> gline(line,w);
-  int *prevline;
-  GPBuffer<int> gprevline(prevline,w);
-  for (int x=0;x<w;x++)
-  {
-    prevline[x]=bgindex;
-  }
+  GPBuffer<int> gline(line, w);
   for (int y=0; y<h; y++)
     {
       int x;
-      const GPixel *row = (*ginput)[y];
+      const GPixel *row = input[y];
       for(x=0;x<w;x++)
         {
           line[x] = pal.color_to_index(row[x]);
-          if (opts.bgwhite && row[x]==GPixel::WHITE)
+          if (bgwhite && row[x]==GPixel::WHITE)
             line[x] = bgindex;
         }
       for(x=0;x<w;)
@@ -426,29 +416,12 @@ cpaldjvu(ByteStream *ibs, GURL &urlout, const cpaldjvuopts &opts)
               rimg.add_single_run(y, x1, x-1, index);
             }
         }
-      gprevline.swap(gline);
     }
-  ginput = 0; //save memory
-  if (opts.verbose)
-    DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("cpaldjvu.color_runs"), 
-                         rimg.runs.size());
+}
 
-  // Perform Color Connected Component Analysis
-  label_color_runs(rimg.runs);                    // Obtain ccids
-  rimg.make_ccs_from_ccids();                     // Compute cc descriptors
-  if (opts.verbose)
-    DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("cpaldjvu.ccs_before"), 
-                         rimg.ccs.size());
-  rimg.merge_and_split_ccs(smallsize,largesize);  // Eliminates gross ccs
-  if (opts.verbose)
-    DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("cpaldjvu.ccs_after"), 
-                         rimg.ccs.size());
-  rimg.sort_in_reading_order();                   // Sort cc descriptors
-  
-  // Create JB2Image and fill colordata
-  GP<JB2Image> gjimg=JB2Image::create();
-  JB2Image &jimg=*gjimg;
-  jimg.set_dimension(w, h);
+static void
+encode_foreground(CCImage &rimg, JB2Image &jimg, DjVuPalette &pal, bool verbose)
+{
   int nccs = rimg.ccs.size();
   for (int ccid=0; ccid<nccs; ccid++)
     {
@@ -468,22 +441,63 @@ cpaldjvu(ByteStream *ibs, GURL &urlout, const cpaldjvuopts &opts)
       pal.colordata.touch(blitno);
       pal.colordata[blitno] = cc.color;
     }
-  
+
   // Organize JB2Image
   tune_jb2image_lossless(&jimg);
-  if (opts.verbose)
+  if (verbose)
     {
       int nshape=0, nrefine=0;
       for (int i=0; i<jimg.get_shape_count(); i++) {
         if (!jimg.get_shape(i).bits) continue;
-        if (jimg.get_shape(i).parent >= 0) nrefine++; 
-        nshape++; 
+        if (jimg.get_shape(i).parent >= 0) nrefine++;
+        nshape++;
       }
       DjVuFormatErrorUTF8( "%s\t%d\t%d",
-                       ERR_MSG("cpaldjvu.cross_code"), 
+                       ERR_MSG("cpaldjvu.cross_code"),
                        nshape, nrefine);
     }
-  
+}
+
+// -- Compresses low color pixmap.
+void
+cpaldjvu(ByteStream *ibs, GURL &urlout, const cpaldjvuopts &opts)
+{
+  GP<GPixmap> ginput=GPixmap::create(*ibs);
+  int w = ginput->columns();
+  int h = ginput->rows();
+  int dpi = MAX(200, MIN(900, opts.dpi));
+  int largesize = MIN(500, MAX(64, dpi));
+  int smallsize = MAX(2, dpi/150);
+
+  GP<DjVuPalette> gpal = DjVuPalette::create();
+  DjVuPalette &pal = *gpal;
+  GPixel bgcolor;
+  const int bgindex = quantize_palette(*ginput, pal, bgcolor, opts);
+  CCImage rimg(w, h);
+  collect_color_runs(*ginput, rimg, pal, bgindex, opts.bgwhite);
+  ginput = 0; //save memory
+  if (opts.verbose)
+    DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("cpaldjvu.color_runs"),
+                         rimg.runs.size());
+
+  // Perform Color Connected Component Analysis
+  label_color_runs(rimg.runs);                    // Obtain ccids
+  rimg.make_ccs_from_ccids();                     // Compute cc descriptors
+  if (opts.verbose)
+    DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("cpaldjvu.ccs_before"),
+                         rimg.ccs.size());
+  rimg.merge_and_split_ccs(smallsize,largesize);  // Eliminates gross ccs
+  if (opts.verbose)
+    DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("cpaldjvu.ccs_after"),
+                         rimg.ccs.size());
+  rimg.sort_in_reading_order();                   // Sort cc descriptors
+
+  // Create JB2Image and fill colordata
+  GP<JB2Image> gjimg=JB2Image::create();
+  JB2Image &jimg=*gjimg;
+  jimg.set_dimension(w, h);
+  encode_foreground(rimg, jimg, pal, opts.verbose);
+
   // Create background image
 #ifdef BACKGROUND_SUBSAMPLING_FACTOR
   // -- we may create the background by masking and subsampling
@@ -571,6 +585,34 @@ usage()
 }
 
 
+static void
+parse_arguments(const GArray<GUTF8String> &args, cpaldjvuopts &opts,
+                GURL &input, GURL &output)
+{
+  for (int i = 1; i <= args.hbound(); ++i)
+    {
+      const GUTF8String &arg = args[i];
+      if (arg == "-colors" && i < args.hbound())
+        opts.ncolors = parse_option_int(args[++i], 2, 4096, usage);
+      else if (arg == "-dpi" && i < args.hbound())
+        opts.dpi = parse_option_int(args[++i], 25, 6000, usage);
+      else if (arg == "-verbose" || arg == "-v")
+        opts.verbose = true;
+      else if (arg == "-bgwhite")
+        opts.bgwhite = true;
+      else if (arg[0] == '-' && arg[1])
+        usage();
+      else if (input.is_empty())
+        input = GURL::Filename::UTF8(arg);
+      else if (output.is_empty())
+        output = GURL::Filename::UTF8(arg);
+      else
+        usage();
+    }
+  if (input.is_empty() || output.is_empty())
+    usage();
+}
+
 int 
 main(int argc, const char **argv)
 {
@@ -588,39 +630,7 @@ main(int argc, const char **argv)
       opts.ncolors = 256;
       opts.verbose = false;
       opts.bgwhite = false;
-      // Parse options
-      for (int i=1; i<argc; i++)
-        {
-          GUTF8String arg = dargv[i];
-          if (arg == "-colors" && i+1<argc)
-            {
-              char *end;
-              opts.ncolors = strtol(dargv[++i], &end, 10);
-              if (*end || opts.ncolors<2 || opts.ncolors>4096)
-                usage();
-            }
-          else if (arg == "-dpi" && i+1<argc)
-            {
-              char *end;
-              opts.dpi = strtol(dargv[++i], &end, 10);
-              if (*end || opts.dpi<25 || opts.dpi>6000)
-                usage();
-            }
-          else if (arg == "-verbose" || arg == "-v")
-            opts.verbose = true;
-          else if (arg == "-bgwhite")
-            opts.bgwhite = true;
-          else if (arg[0] == '-' && arg[1])
-            usage();
-          else if (inputppmurl.is_empty())
-            inputppmurl = GURL::Filename::UTF8(arg);
-          else if (outputdjvuurl.is_empty())
-            outputdjvuurl = GURL::Filename::UTF8(arg);
-          else
-            usage();
-        }
-      if (inputppmurl.is_empty() || outputdjvuurl.is_empty())
-        usage();
+      parse_arguments(dargv, opts, inputppmurl, outputdjvuurl);
       // Load and run
       GP<ByteStream> ibs=ByteStream::create(inputppmurl,"rb");
       cpaldjvu(ibs, outputdjvuurl, opts);

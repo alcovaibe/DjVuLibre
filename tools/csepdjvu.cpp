@@ -159,6 +159,7 @@
 
 #include "miniexp.h"
 #include "jb2tune.h"
+#include "jb2-components.h"
 #include "reading-order.h"
 #include "common.h"
 
@@ -763,90 +764,12 @@ CRLEImage::make_ccids_by_analysis()
 void
 CRLEImage::make_ccs_from_ccids()
 {
-  int n;
-  Run *pruns = runs;
-  // Find maximal ccid
-  int maxccid = -1;
-  for (n=0; n<=runs.hbound(); n++)
-    if (pruns[n].ccid > maxccid)
-      maxccid = runs[n].ccid;
-  GTArray<int> armap(0,maxccid);
-  int *rmap = armap;
-  // Renumber ccs 
-  for (n=0; n<=maxccid; n++)
-    armap[n] = -1;
-  for (n=0; n<=runs.hbound(); n++)
-    if (pruns[n].ccid >= 0)
-      rmap[ pruns[n].ccid ] = 1;
-  int nid = 0;
-  for (n=0; n<=maxccid; n++)
-    if (rmap[n] > 0)
-      rmap[n] = nid++;
-  // Adjust nregularccs (since ccs are renumbered)
-  while (nregularccs>0 && rmap[nregularccs-1]<0)
-    nregularccs -= 1;
-  if (nregularccs>0)
-    nregularccs = 1 + rmap[nregularccs-1];
-  // Prepare cc descriptors
-  ccs.resize(0,nid-1);
-  for (n=0; n<nid; n++)
-    ccs[n].nrun = 0;
-  // Relabel runs
-  for (n=0; n<=runs.hbound(); n++)
-    {
-      Run &run = pruns[n];
-      if (run.ccid < 0) continue;  // runs with negative ccids are destroyed
-      int oldccid = run.ccid;
-      int newccid = rmap[oldccid];
-      CC &cc = ccs[newccid];
-      run.ccid = newccid;
-      cc.nrun += 1;
-    }
-  // Compute positions for runs of cc
-  int frun = 0;
-  for (n=0; n<nid; n++) 
-    {
-      ccs[n].frun = rmap[n] = frun;
-      frun += ccs[n].nrun;
-    }
-  // Copy runs
-  GTArray<Run> rtmp;
-  rtmp.steal(runs);
-  Run *ptmp = rtmp;
-  runs.resize(0,frun-1);
-  pruns = runs;
-  for (n=0; n<=rtmp.hbound(); n++)
-    {
-      int id = ptmp[n].ccid;
-      if (id < 0) continue;
-      int pos = rmap[id]++;
-      pruns[pos] = ptmp[n];
-    }
-  // Finalize ccs
-  for (n=0; n<nid; n++)
+  jb2::group_runs_by_ccid(runs, ccs, nregularccs);
+  for (int n=0; n<ccs.size(); ++n)
     {
       CC &cc = ccs[n];
-      int npix = 0;
-      runs.sort(cc.frun, cc.frun+cc.nrun-1);
-      Run *run = &runs[cc.frun];
-      int xmin = run->x1;
-      int xmax = run->x2;
-      int ymin = run->y;
-      int ymax = run->y;
-      cc.color = run->color;
-      for (int i=0; i<cc.nrun; i++, run++)
-        {
-          if (run->x1 < xmin)  xmin = run->x1;
-          if (run->x2 > xmax)  xmax = run->x2;
-          if (run->y  < ymin)  ymin = run->y;
-          if (run->y  > ymax)  ymax = run->y;
-          npix += run->x2 - run->x1 + 1;
-        }
-      cc.npix = npix;
-      cc.bb.xmin = xmin;
-      cc.bb.ymin = ymin;
-      cc.bb.xmax = xmax + 1;
-      cc.bb.ymax = ymax + 1;
+      jb2::measure_component(cc, runs);
+      cc.color = runs[cc.frun].color;
     }
 }
 
@@ -1436,46 +1359,27 @@ Comments::get_pagetitle()
 // --------------------------------------------------
 
 
-// -- Compresses one page:
-//    - bytestream bs contains the input separated file.
-//    - bytestream obs will receive the output djvu file.
-void 
-csepdjvu_page(BufferByteStream &bs, 
-              GP<ByteStream> obs, 
-              GP<DjVmNav> &nav,
-	      GUTF8String &pagetitle,
-              const csepdjvuopts &opts)
+static void
+encode_foreground(CRLEImage &rimg, JB2Image &jimg, const csepdjvuopts &opts)
 {
-  // Read rle data from separation file
-  CRLEImage rimg(bs);
-  int w = rimg.width;
-  int h = rimg.height;
-  if (opts.verbose > 1)
-    DjVuFormatErrorUTF8( "%s\t%d\t%d\t%d\t%d",
-                     ERR_MSG("csepdjvu.summary"), 
-                     w, h, rimg.pal->size(), rimg.runs.size());
-  
   // Perform Color Connected Component Analysis
   rimg.make_ccids_by_analysis();                  // Obtain ccids
   rimg.make_ccs_from_ccids();                     // Compute cc descriptors
   if (opts.verbose > 1)
-    DjVuFormatErrorUTF8("%s\t%d", ERR_MSG("csepdjvu.analyzed"), 
+    DjVuFormatErrorUTF8("%s\t%d", ERR_MSG("csepdjvu.analyzed"),
                         rimg.ccs.size());
-  
+
   // Post-process Color Connected Components
   int largesize = MIN(500, MAX(64, opts.dpi));
   int smallsize = MAX(2, opts.dpi/150);
   rimg.merge_and_split_ccs(smallsize,largesize);  // Eliminates gross ccs
   if (opts.verbose > 1)
     DjVuFormatErrorUTF8( "%s\t%d",
-                     ERR_MSG("csepdjvu.merge_split"), 
+                     ERR_MSG("csepdjvu.merge_split"),
                      rimg.ccs.size());
   rimg.sort_in_reading_order();                   // Sort cc descriptors
-  
-  // Create JB2Image and fill colordata
-  GP<JB2Image> gjimg=JB2Image::create(); 
-  JB2Image &jimg=*gjimg;
-  jimg.set_dimension(w, h);
+
+  jimg.set_dimension(rimg.width, rimg.height);
   int nccs = rimg.ccs.size();
   for (int ccid=0; ccid<nccs; ccid++)
     {
@@ -1495,23 +1399,71 @@ csepdjvu_page(BufferByteStream &bs,
       rimg.pal->colordata.touch(blitno);
       rimg.pal->colordata[blitno] = cc.color;
     }
-  
+
   // Organize JB2Image
   tune_jb2image_lossless(&jimg);
   if (opts.verbose> 1)
     {
       int nshape=0, nrefine=0;
-      for (int i=0; i<jimg.get_shape_count(); i++) 
+      for (int i=0; i<jimg.get_shape_count(); i++)
         {
           if (!jimg.get_shape(i).bits) continue;
-          if (jimg.get_shape(i).parent >= 0) nrefine++; 
-          nshape++; 
+          if (jimg.get_shape(i).parent >= 0) nrefine++;
+          nshape++;
         }
       DjVuFormatErrorUTF8( "%s\t%d\t%d",
-                       ERR_MSG("csepdjvu.cross_code"), 
+                       ERR_MSG("csepdjvu.cross_code"),
                        nshape, nrefine);
     }
-  
+}
+
+// Only a black foreground on white paper can omit both color chunks.
+static bool
+is_bitonal(CRLEImage &rimg, bool white_background)
+{
+  if (!white_background || rimg.pal->size() != 1)
+    return false;
+  GPixel fgcolor;
+  rimg.pal->index_to_color(0, fgcolor);
+  return fgcolor == GPixel::BLACK;
+}
+
+static void
+report_layers(bool bitonal, bool white_background, bool gray_background)
+{
+  if (bitonal)
+    DjVuWriteError( ERR_MSG("csepdjvu.bilevel") );
+  else if (white_background)
+    DjVuWriteError( ERR_MSG("csepdjvu.white_bg") );
+  else if (gray_background)
+    DjVuWriteError( ERR_MSG("csepdjvu.gray_bg") );
+  else
+    DjVuWriteError( ERR_MSG("csepdjvu.color") );
+}
+
+// -- Compresses one page:
+//    - bytestream bs contains the input separated file.
+//    - bytestream obs will receive the output djvu file.
+void
+csepdjvu_page(BufferByteStream &bs,
+              GP<ByteStream> obs,
+              GP<DjVmNav> &nav,
+	      GUTF8String &pagetitle,
+              const csepdjvuopts &opts)
+{
+  // Read rle data from separation file
+  CRLEImage rimg(bs);
+  int w = rimg.width;
+  int h = rimg.height;
+  if (opts.verbose > 1)
+    DjVuFormatErrorUTF8( "%s\t%d\t%d\t%d\t%d",
+                     ERR_MSG("csepdjvu.summary"),
+                     w, h, rimg.pal->size(), rimg.runs.size());
+
+  GP<JB2Image> gjimg = JB2Image::create();
+  JB2Image &jimg = *gjimg;
+  encode_foreground(rimg, jimg, opts);
+
   // Obtain background image
   int bgred;
   GP<GPixmap> bgpix = read_background(bs, w, h, bgred);
@@ -1522,31 +1474,12 @@ csepdjvu_page(BufferByteStream &bs,
   Comments coms(w, h, opts);
   coms.process_comments(bs, opts.verbose);
   
-  // Compute flags for simplifying output format
-  bool white_background = (bgpix ? false : true);
-  bool gray_background = white_background;
-  if (rimg.bg_flags == 'g' || rimg.bg_flags=='b')
-    gray_background = true;
-  bool bitonal = false;
-  if (white_background && rimg.pal->size() == 1) 
-    {
-      GPixel fgcolor;
-      rimg.pal->index_to_color(0, fgcolor);
-      if (fgcolor == GPixel::BLACK)
-        bitonal = true;
-    }
+  const bool white_background = !bgpix;
+  const bool gray_background = white_background || rimg.bg_flags == 'g' || rimg.bg_flags == 'b';
+  const bool bitonal = is_bitonal(rimg, white_background);
   if (opts.verbose > 1)
-    {
-      if (bitonal)
-        DjVuWriteError( ERR_MSG("csepdjvu.bilevel") );
-      else if (white_background) 
-        DjVuWriteError( ERR_MSG("csepdjvu.white_bg") );
-      else if (gray_background) 
-        DjVuWriteError( ERR_MSG("csepdjvu.gray_bg") );
-      else 
-        DjVuWriteError( ERR_MSG("csepdjvu.color") );
-    }
-  
+    report_layers(bitonal, white_background, gray_background);
+
   // Create background image
   GP<IW44Image> iw;
   if (! white_background)
@@ -1698,6 +1631,32 @@ parse_slice(const char *q, csepdjvuopts &opts)
 }
 
 
+// Options take effect immediately and apply to subsequent input files.
+static bool
+parse_option(const GArray<GUTF8String> &args, int argc, int &i, csepdjvuopts &opts)
+{
+  const GUTF8String &arg = args[i];
+  if (arg == "-v")
+    opts.verbose = 1;
+  else if (arg == "-vv")
+    opts.verbose = 2;
+  else if (arg == "-t")
+    opts.text = DjVuTXT::LINE;
+  else if (arg == "-d" && i+1 < argc)
+    opts.dpi = parse_option_int(args[++i], 25, 6000, usage);
+  else if (arg == "-q" && i+1 < argc)
+    parse_slice(args[++i], opts);
+  else
+    {
+      if ((arg == "-j" || arg == "-p") && i+1 < argc)
+        ++i;
+      else if (arg != "-l" && arg != "-h")
+        return false;
+      DjVuPrintErrorUTF8("csepdjvu: option %s not yet supported\n", (const char *)arg);
+    }
+  return true;
+}
+
 // -- Main routine
 int 
 main(int argc, const char **argv)
@@ -1722,71 +1681,40 @@ main(int argc, const char **argv)
       // Process arguments
       for (int i=1; i<argc; i++)
         {
-          GUTF8String arg = dargv[i];
-          if (arg == "-v")
-            opts.verbose = 1;
-          else if (arg == "-vv")
-            opts.verbose = 2;
-          else if (arg == "-t")
-            opts.text = DjVuTXT::LINE;
-          else if (arg == "-d" && i+1<argc)
-            {
-              // Specify resolution
-              char *end;
-              opts.dpi = strtol(dargv[++i], &end, 10);
-              if (*end || opts.dpi<25 || opts.dpi>6000)
-                usage();
-            }
-          else if (arg == "-q" && i+1 < argc)
-            {
-              // Specify background quality
-              parse_slice(dargv[++i], opts);
-            }
-          else if (arg == "-l" || arg == "-t" || arg == "-h")
-            {
-              DjVuPrintErrorUTF8("csepdjvu: option %s not yet supported\n",
-                                 (const char *)arg );
-            }
-          else if ((arg == "-j" || arg == "-p") && i+1 < argc)
-            {
-              i += 1;
-              DjVuPrintErrorUTF8("csepdjvu: option %s not yet supported\n",
-                                 (const char *)arg );
-            }
-          else 
-            {
-              // Process separation file
-              GP<ByteStream> fbs = 
-                ByteStream::create(GURL::Filename::UTF8(arg),"rb");
-              BufferByteStream ibs(*fbs);
-              do {
-                char pagename[20];
+          if (parse_option(dargv, argc, i, opts))
+            continue;
+          // Process separation file
+          const GUTF8String &arg = dargv[i];
+          GP<ByteStream> fbs =
+            ByteStream::create(GURL::Filename::UTF8(arg),"rb");
+          BufferByteStream ibs(*fbs);
+          do {
+            char pagename[20];
 #if HAVE_SNPRINTF
-                snprintf(pagename, sizeof(pagename), "p%04d.djvu", ++pageno);
+            snprintf(pagename, sizeof(pagename), "p%04d.djvu", ++pageno);
 #else
-                sprintf(pagename, "p%04d.djvu", ++pageno);
+            sprintf(pagename, "p%04d.djvu", ++pageno);
 #endif
-                if (opts.verbose > 1)
-                  DjVuPrintErrorUTF8("%s","--------------------\n");
-                // Compress page 
-                goutputpage=ByteStream::create();
-                ByteStream &outputpage=*goutputpage;
-                csepdjvu_page(ibs, goutputpage, gnav, pagetitle, opts);
-                if (opts.verbose) {
-                  DjVuPrintErrorUTF8("csepdjvu: %d bytes for page %d",
-                                     outputpage.size(), pageno);
-                  if (arg == "-")
-                    DjVuPrintErrorUTF8("%s"," (from stdin)\n");
-                  else
-                    DjVuPrintErrorUTF8(" (from file '%s')\n", 
-                                       (const char*)arg);
-                }
-                // Insert page into document
-                outputpage.seek(0);
-                doc.insert_file(outputpage, DjVmDir::File::PAGE, 
-                                pagename, pagename, pagetitle);
-              } while (check_for_another_page(ibs, opts));
+            if (opts.verbose > 1)
+              DjVuPrintErrorUTF8("%s","--------------------\n");
+            // Compress page
+            goutputpage=ByteStream::create();
+            ByteStream &outputpage=*goutputpage;
+            csepdjvu_page(ibs, goutputpage, gnav, pagetitle, opts);
+            if (opts.verbose) {
+              DjVuPrintErrorUTF8("csepdjvu: %d bytes for page %d",
+                                 outputpage.size(), pageno);
+              if (arg == "-")
+                DjVuPrintErrorUTF8("%s"," (from stdin)\n");
+              else
+                DjVuPrintErrorUTF8(" (from file '%s')\n",
+                                   (const char*)arg);
             }
+            // Insert page into document
+            outputpage.seek(0);
+            doc.insert_file(outputpage, DjVmDir::File::PAGE,
+                            pagename, pagename, pagetitle);
+          } while (check_for_another_page(ibs, opts));
         } 
       // Save file
       if (pageno == 1 && ! gnav && ! pagetitle) 

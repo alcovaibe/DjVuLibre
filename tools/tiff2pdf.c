@@ -1966,150 +1966,143 @@ fail:
 	t2p->t2p_error = T2P_ERR_ERROR;
 }
 
-/*
-	This function returns the necessary size of a data buffer to contain the raw or 
-	uncompressed image data from the input TIFF for a page.
-*/
+static void
+t2p_set_image_size(T2P *t2p, uint64_t size)
+{
+	t2p->image.data_size = (tsize_t)size;
+	if ((uint64_t)t2p->image.data_size != size) {
+		TIFFError(TIFF2PDF_MODULE, "Integer overflow");
+		t2p->t2p_error = T2P_ERR_ERROR;
+	}
+}
 
-static
-void t2p_read_tiff_size(T2P* t2p, TIFF* input){
-
-	uint64_t* sbc=NULL;
-#if defined(JPEG_SUPPORT) || defined (OJPEG_SUPPORT)
-	unsigned char* jpt=NULL;
-	tstrip_t i=0;
-	tstrip_t stripcount=0;
+#if defined(CCITT_SUPPORT) || defined(ZIP_SUPPORT)
+static void
+t2p_raw_strip_size(T2P *t2p, TIFF *input)
+{
+	uint64_t *counts = NULL;
+	TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &counts);
+	t2p_set_image_size(t2p, counts[0]);
+}
 #endif
-        uint64_t k = 0;
 
-	if(t2p->codec.transcode == T2P_TRANSCODE_RAW){
+#if defined(OJPEG_SUPPORT) || defined(JPEG_SUPPORT)
+static int
+t2p_add_strip_sizes(T2P *t2p, TIFF *input, tstrip_t count, uint64_t *size)
+{
+	uint64_t *counts = NULL;
+	tstrip_t i;
+
+	if (!TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &counts)) {
+		TIFFError(TIFF2PDF_MODULE,
+			"Input file %s missing field: TIFFTAG_STRIPBYTECOUNTS",
+			TIFFFileName(input));
+		t2p->t2p_error = T2P_ERR_ERROR;
+		return 0;
+	}
+	for (i = 0; i < count; ++i)
+		*size = checkAdd64(*size, counts[i], t2p);
+	return 1;
+}
+#endif
+
+#ifdef OJPEG_SUPPORT
+static void
+t2p_ojpeg_image_size(T2P *t2p, TIFF *input)
+{
+	uint64_t size = 0;
+	tstrip_t count = TIFFNumberOfStrips(input);
+	if (!t2p_add_strip_sizes(t2p, input, count, &size))
+		return;
+
+	if (TIFFGetField(input, TIFFTAG_JPEGIFOFFSET, &t2p->image.data_offset) &&
+	    t2p->image.data_offset != 0) {
+		if (!TIFFGetField(input, TIFFTAG_JPEGIFBYTECOUNT, &t2p->image.data_size)) {
+			TIFFError(TIFF2PDF_MODULE,
+				"Input file %s missing field: TIFFTAG_JPEGIFBYTECOUNT",
+				TIFFFileName(input));
+			t2p->t2p_error = T2P_ERR_ERROR;
+			return;
+		}
+		if ((uint64_t)t2p->image.data_size >= size)
+			return;
+		TIFFWarning(TIFF2PDF_MODULE,
+			"Input file %s has short JPEG interchange file byte count",
+			TIFFFileName(input));
+		t2p->codec.ojpeg_if_length = t2p->image.data_size;
+		size = checkAdd64(size, t2p->image.data_size, t2p);
+		size = checkAdd64(size, 6, t2p);
+		size = checkAdd64(size, count, t2p);
+		size = checkAdd64(size, count, t2p);
+	} else {
+		size = checkAdd64(size, count, t2p);
+		size = checkAdd64(size, count, t2p);
+		size = checkAdd64(size, 2048, t2p);
+	}
+	t2p_set_image_size(t2p, size);
+}
+#endif
+
+#ifdef JPEG_SUPPORT
+static void
+t2p_jpeg_image_size(T2P *t2p, TIFF *input)
+{
+	uint32_t length = 0;
+	unsigned char *tables = NULL;
+	uint64_t size = 0;
+
+	if (!TIFFGetField(input, TIFFTAG_JPEGTABLES, &length, &tables))
+		size = 2; /* SOI for first strip */
+	else if (length > 4)
+		size = length - 2; /* omit EOI of shared tables */
+
+	/* Each strip's EOI and its replacement restart marker have equal size. */
+	if (!t2p_add_strip_sizes(t2p, input, TIFFNumberOfStrips(input), &size))
+		return;
+	size = checkAdd64(size, 2, t2p); /* final EOI */
+	size = checkAdd64(size, 6, t2p); /* DRI marker */
+	t2p_set_image_size(t2p, size);
+}
+#endif
+
+/* A raw page keeps its compressed data. Decoded pages need space for all planes. */
+static void
+t2p_read_tiff_size(T2P *t2p, TIFF *input)
+{
+	uint64_t size;
+
+	if (t2p->codec.transcode == T2P_TRANSCODE_RAW) {
 #ifdef CCITT_SUPPORT
-		if(t2p->codec.compression == T2P_COMPRESS_G4 ){
-			TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sbc);
-            if (sbc[0] != (uint64_t)(tmsize_t)sbc[0]) {
-                TIFFError(TIFF2PDF_MODULE, "Integer overflow");
-                t2p->t2p_error = T2P_ERR_ERROR;
-            }
-			t2p->image.data_size=(tmsize_t)sbc[0];
+		if (t2p->codec.compression == T2P_COMPRESS_G4) {
+			t2p_raw_strip_size(t2p, input);
 			return;
 		}
 #endif
 #ifdef ZIP_SUPPORT
-		if(t2p->codec.compression == T2P_COMPRESS_ZIP){
-			TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sbc);
-            if (sbc[0] != (uint64_t)(tmsize_t)sbc[0]) {
-                TIFFError(TIFF2PDF_MODULE, "Integer overflow");
-                t2p->t2p_error = T2P_ERR_ERROR;
-            }
-			t2p->image.data_size=(tmsize_t)sbc[0];
+		if (t2p->codec.compression == T2P_COMPRESS_ZIP) {
+			t2p_raw_strip_size(t2p, input);
 			return;
 		}
 #endif
 #ifdef OJPEG_SUPPORT
-		if(t2p->image.compression == COMPRESSION_OJPEG){
-			if(!TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sbc)){
-				TIFFError(TIFF2PDF_MODULE, 
-					"Input file %s missing field: TIFFTAG_STRIPBYTECOUNTS",
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			}
-			stripcount=TIFFNumberOfStrips(input);
-			for(i=0;i<stripcount;i++){
-				k = checkAdd64(k, sbc[i], t2p);
-			}
-			if(TIFFGetField(input, TIFFTAG_JPEGIFOFFSET, &(t2p->image.data_offset))){
-				if(t2p->image.data_offset != 0){
-					if(TIFFGetField(input, TIFFTAG_JPEGIFBYTECOUNT, &(t2p->image.data_size))!=0){
-						if((uint64_t)t2p->image.data_size < k) {
-							TIFFWarning(TIFF2PDF_MODULE, 
-								"Input file %s has short JPEG interchange file byte count", 
-								TIFFFileName(input));
-							t2p->codec.ojpeg_if_length=t2p->image.data_size;
-							k = checkAdd64(k, t2p->image.data_size, t2p);
-							k = checkAdd64(k, 6, t2p);
-							k = checkAdd64(k, stripcount, t2p);
-							k = checkAdd64(k, stripcount, t2p);
-							t2p->image.data_size = (tsize_t) k;
-							if ((uint64_t) t2p->image.data_size != k) {
-								TIFFError(TIFF2PDF_MODULE, "Integer overflow");
-								t2p->t2p_error = T2P_ERR_ERROR;
-							}
-							return;
-						}
-						return;
-					}else {
-						TIFFError(TIFF2PDF_MODULE, 
-							"Input file %s missing field: TIFFTAG_JPEGIFBYTECOUNT",
-							TIFFFileName(input));
-							t2p->t2p_error = T2P_ERR_ERROR;
-							return;
-					}
-				}
-			}
-			k = checkAdd64(k, stripcount, t2p);
-			k = checkAdd64(k, stripcount, t2p);
-			k = checkAdd64(k, 2048, t2p);
-			t2p->image.data_size = (tsize_t) k;
-			if ((uint64_t) t2p->image.data_size != k) {
-				TIFFError(TIFF2PDF_MODULE, "Integer overflow");
-				t2p->t2p_error = T2P_ERR_ERROR;
-			}
+		if (t2p->image.compression == COMPRESSION_OJPEG) {
+			t2p_ojpeg_image_size(t2p, input);
 			return;
 		}
 #endif
 #ifdef JPEG_SUPPORT
-		if(t2p->image.compression == COMPRESSION_JPEG) {
-			uint32_t count = 0;
-			if(TIFFGetField(input, TIFFTAG_JPEGTABLES, &count, &jpt) != 0 ){
-				if(count > 4){
-					k += count;
-					k -= 2; /* don't use EOI of header */
-				}
-			} else {
-				k = 2; /* SOI for first strip */
-			}
-			stripcount=TIFFNumberOfStrips(input);
-			if(!TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sbc)){
-				TIFFError(TIFF2PDF_MODULE, 
-					"Input file %s missing field: TIFFTAG_STRIPBYTECOUNTS",
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return;
-			}
-			for(i=0;i<stripcount;i++){
-				k = checkAdd64(k, sbc[i], t2p);
-				k -=2; /* don't use EOI of strip */
-				k +=2; /* add space for restart marker */
-			}
-			k = checkAdd64(k, 2, t2p); /* use EOI of last strip */
-			k = checkAdd64(k, 6, t2p); /* for DRI marker of first strip */
-			t2p->image.data_size = (tsize_t) k;
-			if ((uint64_t) t2p->image.data_size != k) {
-				TIFFError(TIFF2PDF_MODULE, "Integer overflow");
-				t2p->t2p_error = T2P_ERR_ERROR;
-			}
+		if (t2p->image.compression == COMPRESSION_JPEG) {
+			t2p_jpeg_image_size(t2p, input);
 			return;
 		}
 #endif
-		(void) 0;
 	}
-	k = checkMultiply64(TIFFScanlineSize(input), t2p->image.length, t2p);
-	if(t2p->image.planar==PLANARCONFIG_SEPARATE){
-		k = checkMultiply64(k, t2p->image.samples_per_pixel, t2p);
-	}
-	if (k == 0) {
-		/* Assume we had overflow inside TIFFScanlineSize */
+	size = checkMultiply64(TIFFScanlineSize(input), t2p->image.length, t2p);
+	if (t2p->image.planar == PLANARCONFIG_SEPARATE)
+		size = checkMultiply64(size, t2p->image.samples_per_pixel, t2p);
+	if (size == 0) /* Assume overflow inside TIFFScanlineSize. */
 		t2p->t2p_error = T2P_ERR_ERROR;
-	}
-
-	t2p->image.data_size = (tsize_t) k;
-	if ((uint64_t) t2p->image.data_size != k) {
-		TIFFError(TIFF2PDF_MODULE, "Integer overflow");
-		t2p->t2p_error = T2P_ERR_ERROR;
-	}
-
-	return;
+	t2p_set_image_size(t2p, size);
 }
 
 /*
@@ -3140,93 +3133,106 @@ t2p_copy_jpeg_frame(const unsigned char *src, tsize_t length,
 	return 1;
 }
 
-static
-int t2p_process_jpeg_strip(
-	unsigned char* strip, 
-	tsize_t* striplength, 
-	unsigned char* buffer, 
-	tsize_t buffersize,
-	tsize_t* bufferoffset, 
-	tstrip_t no, 
-	uint32_t height){
+/* Skip fill bytes and leave the cursor on the marker code. The returned
+ * length includes the two length bytes, but excludes the marker itself. */
+static int
+t2p_jpeg_marker(const unsigned char *strip, tsize_t size, tsize_t *cursor,
+                 tsize_t *length)
+{
+	tsize_t i = *cursor;
+	if (strip[i] != 0xff)
+		return 0;
+	do {
+		++i;
+	} while (i < size && strip[i] == 0xff);
+	if (i >= size)
+		return 0;
+	*cursor = i;
+	if (strip[i] == 0xd8) { /* SOI has no length word. */
+		*length = 0;
+		return 1;
+	}
+	if (size - i <= 2)
+		return 0;
+	*length = (strip[i+1] << 8) | strip[i+2];
+	return *length >= 2 && *length < size - i;
+}
 
-	tsize_t i=0;
+/* Retain the first scan header and substitute a restart marker for each
+ * subsequent header. Everything after SOS is compressed scan data. */
+static int
+t2p_copy_jpeg_scan(const unsigned char *scan, tsize_t length, tsize_t header,
+                    unsigned char *buffer, tsize_t size, tsize_t *offset, tstrip_t no)
+{
+	if (no != 0) {
+		if (size - *offset < 2)
+			return 0;
+		buffer[(*offset)++] = 0xff;
+		buffer[(*offset)++] = (unsigned char)(0xd0 | ((no - 1) % 8));
+		scan += header;
+		length -= header;
+	}
+	if (length > size - *offset)
+		return 0;
+	_TIFFmemcpy(buffer + *offset, scan, length);
+	*offset += length;
+	return 1;
+}
+
+/* Shared tables may have supplied the SOI already. Retain all tables
+ * present in the strip but emit the SOI only at the start of the image. */
+static int
+t2p_copy_jpeg_marker(const unsigned char *marker, tsize_t length,
+                      unsigned char *buffer, tsize_t size, tsize_t *offset)
+{
+	if (length > size - *offset)
+		return 0;
+	if (marker[1] == 0xd8 && *offset != 0)
+		return 1;
+	_TIFFmemcpy(buffer + *offset, marker, length);
+	*offset += length;
+	return 1;
+}
+
+static int
+t2p_process_jpeg_strip(unsigned char *strip, tsize_t *striplength,
+                       unsigned char *buffer, tsize_t buffersize,
+                       tsize_t *bufferoffset, tstrip_t no, uint32_t height)
+{
+	tsize_t i = 0;
 
 	while (i < *striplength) {
 		tsize_t datalen;
-
-		/* marker header: one or more FFs */
-		if (strip[i] != 0xff)
-			return(0);
-		i++;
-		while (i < *striplength && strip[i] == 0xff)
-			i++;
-		if (i >= *striplength)
-			return(0);
-		/* SOI is the only pre-SOS marker without a length word */
-		if (strip[i] == 0xd8)
-			datalen = 0;
-		else {
-			if ((*striplength - i) <= 2)
-				return(0);
-			datalen = (strip[i+1] << 8) | strip[i+2];
-			if (datalen < 2 || datalen >= (*striplength - i))
-				return(0);
-		}
-		switch( strip[i] ){
-			case 0xd8:	/* SOI - start of image */
-                if( *bufferoffset + 2 > buffersize )
-                    return(0);
-                if ( *bufferoffset == 0) { /* LB: do not repeat SOI marker */
-                    _TIFFmemcpy(&(buffer[*bufferoffset]), &(strip[i-1]), 2);
-                    *bufferoffset+=2;
-                }
-				break;
-			case 0xc0:	/* SOF0 */
-			case 0xc1:	/* SOF1 */
-			case 0xc3:	/* SOF3 */
-			case 0xc9:	/* SOF9 */
-			case 0xca:	/* SOF10 */
-				if (no == 0 && !t2p_copy_jpeg_frame(strip + i - 1, datalen + 2,
-						buffer, buffersize, bufferoffset, height))
-					return 0;
-				break;
-			case 0xc4: /* DHT */
-			case 0xdb: /* DQT */
-                if( *bufferoffset + datalen + 2 > buffersize )
-                    return(0);
-				_TIFFmemcpy(&(buffer[*bufferoffset]), &(strip[i-1]), datalen+2);
-				*bufferoffset+=datalen+2;
-				break;
-			case 0xda: /* SOS */
-				if(no==0){
-                    if( *bufferoffset + datalen + 2 > buffersize )
-                        return(0);
-					_TIFFmemcpy(&(buffer[*bufferoffset]), &(strip[i-1]), datalen+2);
-					*bufferoffset+=datalen+2;
-				} else {
-                    if( *bufferoffset + 2 > buffersize )
-                        return(0);
-					buffer[(*bufferoffset)++]=0xff;
-					buffer[(*bufferoffset)++]=
-                                            (unsigned char)(0xd0 | ((no-1)%8));
-				}
-				i += datalen + 1;
-				/* copy remainder of strip */
-                if( *bufferoffset + *striplength - i > buffersize )
-                    return(0);
-				_TIFFmemcpy(&(buffer[*bufferoffset]), &(strip[i]), *striplength - i);
-				*bufferoffset+= *striplength - i;
-				return(1);
-			default:
-				/* ignore any other marker */
-				break;
+		const unsigned char *marker;
+		if (!t2p_jpeg_marker(strip, *striplength, &i, &datalen))
+			return 0;
+		marker = strip + i - 1;
+		switch (strip[i]) {
+		case 0xc0: /* SOF0 */
+		case 0xc1: /* SOF1 */
+		case 0xc3: /* SOF3 */
+		case 0xc9: /* SOF9 */
+		case 0xca: /* SOF10 */
+			if (no == 0 && !t2p_copy_jpeg_frame(marker, datalen + 2,
+					buffer, buffersize, bufferoffset, height))
+				return 0;
+			break;
+		case 0xd8: /* SOI */
+		case 0xc4: /* DHT */
+		case 0xdb: /* DQT */
+			if (!t2p_copy_jpeg_marker(marker, datalen + 2,
+					buffer, buffersize, bufferoffset))
+				return 0;
+			break;
+		case 0xda: /* SOS */
+			return t2p_copy_jpeg_scan(marker, *striplength - i + 1,
+				datalen + 2, buffer, buffersize, bufferoffset, no);
+		default:
+			break;
 		}
 		i += datalen + 1;
 	}
-
-	/* failed to find SOS marker */
-	return(0);
+	return 0; /* Missing SOS. */
 }
 #endif
 

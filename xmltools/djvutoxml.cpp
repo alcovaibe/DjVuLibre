@@ -71,6 +71,7 @@
 
 #include "common.h"
 #include <sys/stat.h>
+#include <string.h>
 #include <assert.h>
 #include <ctype.h>
 
@@ -86,6 +87,57 @@ usage(void)
 }
 
 //------------------------ implementation ------------------------
+static void
+add_filename(const GUTF8String &arg, GUTF8String &input, GUTF8String &output)
+{
+  if (!input.length())
+    {
+      if (arg == "-")
+        {
+          DjVuMessage::perror( ERR_MSG("DjVuToXML.std_read") );
+          usage();
+          exit(1);
+        }
+      input = arg;
+    }
+  else if (!output.length())
+    output = arg;
+  else
+    {
+      usage();
+      exit(1);
+    }
+}
+
+static int
+page_number(const GArray<GUTF8String> &args, int &i)
+{
+  if (i >= args.hbound())
+    {
+      DjVuMessage::perror( ERR_MSG("DjVuToXML.no_num") );
+      usage();
+      exit(1);
+    }
+  const int page = args[++i].toInt() - 1;
+  if (page < 0)
+    {
+      DjVuMessage::perror( ERR_MSG("DjVuToXML.negative_num") );
+      usage();
+      exit(1);
+    }
+  return page;
+}
+
+// The first layer option supplies the opposite default for the other
+// layer. An explicit setting for that other layer takes precedence.
+static void
+set_layer(int &layer, int &other, bool omit)
+{
+  layer = omit;
+  if (other < 0)
+    other = !omit;
+}
+
 int
 main(int argc, char * argv[], char *env[])
 {
@@ -100,95 +152,40 @@ main(int argc, char * argv[], char *env[])
       int notext = -1;
       int noanno = -1;
       int page_num = -1;
-      
-      for(int i=1;i<argc;i++)
-      {
-        GUTF8String arg(dargv[i]);
-        if (arg == "-" || arg[0] != '-' || arg[1] != '-')
+
+      for (int i=1; i<argc; ++i)
         {
-          if (!name_in.length())
-          {
-            if (arg == "-")
+          const GUTF8String &arg = dargv[i];
+          if (strncmp(arg, "--", 2) != 0)
+            add_filename(arg, name_in, name_out);
+          else if (arg == "--page")
+            page_num = page_number(dargv, i);
+          else if (arg == "--with-text")
+            set_layer(notext, noanno, false);
+          else if (arg == "--without-text")
+            set_layer(notext, noanno, true);
+          else if (arg == "--with-anno")
+            set_layer(noanno, notext, false);
+          else if (arg == "--without-anno")
+            set_layer(noanno, notext, true);
+          else if (arg == "--help")
             {
-              DjVuMessage::perror( ERR_MSG("DjVuToXML.std_read") );
               usage();
               exit(1);
             }
-            name_in=arg;
-          } 
-          else if (!name_out.length())
-          {
-            name_out=arg;
-          }
           else
-          {
-            usage();
-            exit(1);
-          }
+            DjVuMessage::perror( ERR_MSG("DjVuToXML.unrecog_opt") "\t"+arg);
         }
-        else if (arg == "--page")
+
+      if (!name_in.length())
         {
-          if (i+1>=argc)
-            {
-              DjVuMessage::perror( ERR_MSG("DjVuToXML.no_num") );
-              usage();
-              exit(1);
-            }
-          i++;
-          page_num=dargv[i].toInt() - 1;
-          if (page_num<0)
-            {
-              DjVuMessage::perror( ERR_MSG("DjVuToXML.negative_num") );
-              usage();
-              exit(1);
-            }
-        }
-        else if(arg == "--with-text")
-        {
-          notext=0;
-          if(noanno<0)
-            noanno=1;
-        }
-        else if(arg == "--without-text")
-        {
-          notext=1;
-          if(noanno<0)
-            noanno=0;
-        }
-        else if(arg == "--with-anno")
-        {
-          noanno=0;
-          if(notext<0)
-            notext=1;
-        }
-        else if(arg == "--without-anno")
-        {
-          noanno=1;
-          if(notext<0)
-            notext=0;
-        }
-        else if (arg == "--help")
-        {
+          DjVuMessage::perror( ERR_MSG("DjVuToXML.no_name") );
           usage();
           exit(1);
-        } 
-        else
-        {
-          DjVuMessage::perror( ERR_MSG("DjVuToXML.unrecog_opt") "\t"+arg);
         }
-      }
-      
-      if (!name_in.length())
-      {
-        DjVuMessage::perror( ERR_MSG("DjVuToXML.no_name") );
-        usage();
-        exit(1);
-      }
       if (!name_out.length())
-      {
         name_out="-";
-      }
-      
+
       GP<DjVuDocument> doc = 
         DjVuDocument::create_wait(GURL::Filename::UTF8(name_in));
 

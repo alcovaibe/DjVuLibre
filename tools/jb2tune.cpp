@@ -222,6 +222,117 @@ compute_matchdata_lossy(JB2Image *jimg, MatchData *lib,
 }
 
 
+// Compare centered shapes including the one-pixel border. Once a row
+// reaches the current best score, a later candidate cannot win a tie.
+static int
+shape_difference(GBitmap &bitmap, GBitmap &cross_bitmap, int best_score)
+{
+  const int rows = bitmap.rows(), cols = bitmap.columns();
+  const int cross_rows = cross_bitmap.rows(), cross_cols = cross_bitmap.columns();
+  // Compute alignment (these are always +1, 0 or -1)
+  int cross_col_adjust = (cross_cols-cross_cols/2)-(cols-cols/2);
+  int cross_row_adjust = (cross_rows-cross_rows/2)-(rows-rows/2);
+  // Ensure adequate borders
+  cross_bitmap.minborder (2-cross_col_adjust);
+  cross_bitmap.minborder (2+cols-cross_cols+cross_col_adjust);
+  // Count pixel differences (including borders)
+  int score = 0;
+  unsigned char *p_row;
+  unsigned char *p_cross_row;
+  for (int row = -1; row <= rows; row++)
+    {
+      p_row = bitmap[row];
+      p_cross_row = cross_bitmap[row+cross_row_adjust];
+      p_cross_row += cross_col_adjust;
+      for (int column = -1; column <= cols; column++)
+        if (p_row[column] != p_cross_row[column])
+          score ++;
+      if (score >= best_score)  // prune
+        break;
+    }
+  return score;
+}
+
+static int
+find_cross_coding_match(GBitmap &bitmap, MatchData *lib, int current, int &best_score)
+{
+  int rows = bitmap.rows();
+  int cols = bitmap.columns();
+  best_score = (REFINE_THRESHOLD * rows * cols + 50) / 100;
+  int black_pixels = lib[current].area;
+  int closest = -1;
+  // Search cross-coding buddy
+  bitmap.minborder(2);
+  if (best_score < 2)
+    best_score = 2;
+  for (int candidate = 0; candidate < current; candidate++)
+    {
+      // Access candidate bitmap
+      if (! lib[candidate].bits)
+        continue;
+      GBitmap &cross_bitmap = *lib[candidate].bits;
+      int cross_cols = cross_bitmap.columns();
+      int cross_rows = cross_bitmap.rows();
+      // Prune
+      if (abs (lib[candidate].area - black_pixels) > best_score)
+        continue;
+      if (abs (cross_rows - rows) > 2)
+        continue;
+      if (abs (cross_cols - cols) > 2)
+        continue;
+      int score = shape_difference(bitmap, cross_bitmap, best_score);
+      if (score < best_score)
+        {
+          best_score = score;
+          closest = candidate;
+        }
+    }
+  return closest;
+}
+
+static void
+substitute_blits(JB2Image *jimg, MatchData *lib, bool lossy)
+{
+  // Process shape substitutions
+  for (int blitno=0; blitno<jimg->get_blit_count(); blitno++)
+    {
+      JB2Blit *jblt = jimg->get_blit(blitno);
+      JB2Shape &jshp = jimg->get_shape(jblt->shapeno);
+      if (lib[jblt->shapeno].bits==0 && jshp.parent>=0)
+        {
+          // Locate parent
+          int parent = jshp.parent;
+          while (! lib[parent].bits)
+            parent = lib[parent].match;
+          // Compute coordinate adjustment.
+          int cols = jshp.bits->columns();
+          int rows = jshp.bits->rows();
+          int cross_cols = lib[parent].bits->columns();
+          int cross_rows = lib[parent].bits->rows();
+          int cross_col_adjust = (cross_cols-cross_cols/2)-(cols-cols/2);
+          int cross_row_adjust = (cross_rows-cross_rows/2)-(rows-rows/2);
+           // Refine vertical adjustment
+          if (lossy)
+            {
+              int adjust = compute_baseline(lib[parent].bits)
+                         - compute_baseline(jshp.bits);
+              if (adjust < 0)
+                adjust = - (2 - adjust) / 4;
+              else
+                adjust =   (2 + adjust) / 4;
+              if (abs(adjust - cross_row_adjust) <= 1 + cols/16 )
+                cross_row_adjust = adjust;
+            }
+          // Update blit record.
+          jblt->bottom -= cross_row_adjust;
+          jblt->left   -= cross_col_adjust;
+          jblt->shapeno = parent;
+          // Update shape record.
+          jshp.bits = 0;
+        }
+    }
+}
+
 // Reorganize jb2image on the basis of matchdata.
 // Also locate cross-coding buddys.
 // Flag lossy is not strictly necessary
@@ -248,60 +359,8 @@ tune_jb2image(JB2Image *jimg, MatchData *lib, bool lossy)
       // Leave special shapes alone.
       if (! jshp.bits) continue;
       if (jshp.userdata & JB2SHAPE_SPECIAL) continue;
-      // Compute matchdata info
-      GBitmap &bitmap = *(jshp.bits);
-      int rows = bitmap.rows();
-      int cols = bitmap.columns();
-      int best_score = (REFINE_THRESHOLD * rows * cols + 50) / 100;
-      int black_pixels = lib[current].area;
-      int closest = -1;
-      // Search cross-coding buddy
-      bitmap.minborder(2);
-      if (best_score < 2) 
-        best_score = 2;
-      for (int candidate = 0; candidate < current; candidate++) 
-        {
-          int row, column;
-          // Access candidate bitmap
-          if (! lib[candidate].bits) 
-            continue;
-          GBitmap &cross_bitmap = *lib[candidate].bits;
-          int cross_cols = cross_bitmap.columns();
-          int cross_rows = cross_bitmap.rows();
-          // Prune
-          if (abs (lib[candidate].area - black_pixels) > best_score) 
-            continue;
-          if (abs (cross_rows - rows) > 2) 
-            continue;
-          if (abs (cross_cols - cols) > 2)
-            continue;
-          // Compute alignment (these are always +1, 0 or -1)
-          int cross_col_adjust = (cross_cols-cross_cols/2)-(cols-cols/2);
-          int cross_row_adjust = (cross_rows-cross_rows/2)-(rows-rows/2);
-          // Ensure adequate borders
-          cross_bitmap.minborder (2-cross_col_adjust);
-          cross_bitmap.minborder (2+cols-cross_cols+cross_col_adjust);
-          // Count pixel differences (including borders)
-          int score = 0;
-          unsigned char *p_row;
-          unsigned char *p_cross_row;
-          for (row = -1; row <= rows; row++) 
-            {
-              p_row = bitmap[row];
-              p_cross_row = cross_bitmap[row+cross_row_adjust];
-              p_cross_row += cross_col_adjust;
-              for (column = -1; column <= cols; column++) 
-                if (p_row[column] != p_cross_row[column])
-                  score ++;
-              if (score >= best_score)  // prune
-                break;
-            }
-          if (score < best_score) 
-            {
-              best_score = score;
-              closest = candidate;
-            }
-        }
+      int best_score;
+      int closest = find_cross_coding_match(*jshp.bits, lib, current, best_score);
       // Decide what to do with the match.
       if (closest >= 0)
         {
@@ -320,45 +379,7 @@ tune_jb2image(JB2Image *jimg, MatchData *lib, bool lossy)
           // substitution...
         }
     }
-  
-  // Process shape substitutions
-  for (int blitno=0; blitno<jimg->get_blit_count(); blitno++)
-    {
-      JB2Blit *jblt = jimg->get_blit(blitno);
-      JB2Shape &jshp = jimg->get_shape(jblt->shapeno);
-      if (lib[jblt->shapeno].bits==0 && jshp.parent>=0)
-        {
-          // Locate parent
-          int parent = jshp.parent;
-          while (! lib[parent].bits)
-            parent = lib[parent].match;
-          // Compute coordinate adjustment.
-          int cols = jshp.bits->columns();
-          int rows = jshp.bits->rows();
-          int cross_cols = lib[parent].bits->columns();
-          int cross_rows = lib[parent].bits->rows();
-          int cross_col_adjust = (cross_cols-cross_cols/2)-(cols-cols/2);
-          int cross_row_adjust = (cross_rows-cross_rows/2)-(rows-rows/2);
-           // Refine vertical adjustment
-          if (lossy)
-            {
-              int adjust = compute_baseline(lib[parent].bits) 
-                         - compute_baseline(jshp.bits);
-              if (adjust < 0)
-                adjust = - (2 - adjust) / 4;
-              else
-                adjust =   (2 + adjust) / 4;
-              if (abs(adjust - cross_row_adjust) <= 1 + cols/16 )
-                cross_row_adjust = adjust;
-            }
-          // Update blit record.
-          jblt->bottom -= cross_row_adjust;
-          jblt->left   -= cross_col_adjust;
-          jblt->shapeno = parent;
-          // Update shape record.
-          jshp.bits = 0;
-        }
-    }
+  substitute_blits(jimg, lib, lossy);
 }
 
 

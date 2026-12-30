@@ -142,119 +142,47 @@ static int donut_two_neighbors(const byte *upper, const byte *lower,
     return !side[left ? -1 : 1];
 }
 
-static int donut_connectivity_test(byte *upper, byte *row, byte *lower)/*{{{*/
+/* With one or three occupied edges, exactly one pair of opposite
+ * edges differs. Use its occupied side and the two corners beside it.
+ * A complete side makes the center redundant. */
+static int donut_keep_center(const byte *upper, const byte *row, const byte *lower,
+                             bool transform)
 {
-    /*(on the pictures below 0 is white, 1 is black or gray)
-     *
-     * 01.
-     * 1 . -> 1
-     * ...
-     *
-     * .0.
-     * 1 1 ->  1
-     * .0.
-     *
-     * all others -> 0
-     */
-
-    int sum, l, u, d, r;
-
-    sum = (u = *upper ? 1 : 0) + (d = *lower ? 1 : 0) +
-          (l = row[-1] ? 1 : 0) + (r = row[1] ? 1 : 0);
-
-    switch(sum)
+    const bool left = row[-1] != 0, right = row[1] != 0;
+    const bool up = *upper != 0, down = *lower != 0;
+    switch (left + right + up + down)
     {
-        case 3:/*{{{*/
-        {
-            int x = 6 - (u + (l << 1) + d + (d << 1));
-            switch(x)
-            {
-                case 0: /* l */
-                    return upper[-1] && lower[-1] ? 0 : 1;
-                case 1: /* d */
-                    return lower[-1] && lower[1] ? 0 : 1;
-                case 2: /* r */
-                    return upper[1] && lower[1] ? 0 : 1;
-                case 3: /* u */
-                    return upper[-1] && upper[1] ? 0 : 1;
-                default: assert(0); return 0;
-            }
-        }
-        break;/*}}}*/
-        case 2:
-            return donut_two_neighbors(upper, lower, l, r, u);
-        case 0: case 4:
-            return 1;
         case 1:
-            return 0;
-        default: assert(0); return 0;
-    }
-    assert(0); return 0;
-}/*}}}*/
-static byte donut_transform_pixel(byte *upper, byte *row, byte *lower)/*{{{*/
-{
-    /* (center pixel should be gray in order for this to work)
-     * (on the pictures below 0 is white, 1 is black or gray)
-     *
-     * 01.
-     * 1 . -> center will become 1
-     * ...
-     *
-     * .0.
-     * 1 1 -> center will become 1
-     * .0.
-     *
-     * 00.
-     * 1 0 -> center will become 1
-     * .0.
-     *
-     * 1..
-     * 1 0 -> center will become 0
-     * 1..
-     *
-     * 11.
-     * 1 0 -> center will become 0
-     * .0.
-     *
-     * .A.
-     * A A -> center will become 1
-     * .A.
-     */
-
-    int sum, l, u, d, r;
-    if (!*row) return 0;
-
-    sum = (u = *upper ? 1 : 0) + (d = *lower ? 1 : 0) +
-          (l = row[-1] ? 1 : 0) + (r = row[1] ? 1 : 0);
-
-    switch(sum)
-    {
-        case 1: case 3:/*{{{*/
-        {
-            int x = u + (l << 1) + d + (d << 1);
-            if (sum == 3) x = (6 - x) ^ 2;
-            switch(x)
+            if (!transform)
+                return 0;
+            // Fall through to the same corner test as three neighbors.
+        case 3:
+            if (left != right)
             {
-                case 0: /* r */
-                    return upper[1] && lower[1] ? 0 : 1;
-                case 1: /* u */
-                    return upper[-1] && upper[1] ? 0 : 1;
-                case 2: /* l */
-                    return upper[-1] && lower[-1] ? 0 : 1;
-                case 3: /* d */
-                    return lower[-1] && lower[1] ? 0 : 1;
-                default: assert(0); return 0;
+                const int x = left ? -1 : 1;
+                return !(upper[x] && lower[x]);
             }
-        }
-        break;/*}}}*/
+            else
+            {
+                const byte *side = up ? upper : lower;
+                return !(side[-1] && side[1]);
+            }
         case 2:
-            return donut_two_neighbors(upper, lower, l, r, u);
-        case 0: case 4:
-            return 1; /* lone pixels are NOT omitted */
-        default: assert(0); return 0;
+            return donut_two_neighbors(upper, lower, left, right, up);
+        default: // Zero or four neighbors. Lone pixels are retained.
+            return 1;
     }
-    assert(0); return 0;
-}/*}}}*/
+}
+
+static int donut_connectivity_test(byte *upper, byte *row, byte *lower)
+{
+    return donut_keep_center(upper, row, lower, false);
+}
+
+static byte donut_transform_pixel(byte *upper, byte *row, byte *lower)
+{
+    return *row && donut_keep_center(upper, row, lower, true);
+}
 
 /* `pixels' should have a margin of 1 pixel at each side
  * returns true if the image was changed

@@ -23,7 +23,7 @@ cjb2_LDADD = $(DJLIB) $(TIFF_LIBS) $(PTHREAD_LIBS)
 cpaldjvu_SOURCES = cpaldjvu.cpp jb2-components.h reading-order.h jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
 cpaldjvu_LDADD = $(DJLIB) $(PTHREAD_LIBS)
 
-csepdjvu_SOURCES = csepdjvu.cpp reading-order.h jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
+csepdjvu_SOURCES = csepdjvu.cpp jb2-components.h reading-order.h jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
 csepdjvu_LDADD = $(DJLIB) $(PTHREAD_LIBS)
 
 ddjvu_SOURCES = ddjvu.cpp tiff2pdf.c tiff2pdf.h
