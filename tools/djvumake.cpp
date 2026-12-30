@@ -156,19 +156,14 @@
 int flag_contains_fg      = 0;
 int flag_contains_bg      = 0;
 int flag_contains_stencil = 0;
-int flag_contains_incl    = 0;
-int flag_fg_needs_palette = 0;
 
-struct DJVUMAKEGlobal 
+// Mask data may already be available when the INFO dimensions are inferred.
+struct DJVUMAKEGlobal
 {
-  // Globals that need static initialization
-  // are grouped here to work around broken compilers.
   GP<ByteStream> jb2stencil;
   GP<ByteStream> mmrstencil;
   GP<JB2Image> stencil;
   GP<JB2Dict> dictionary;
-  GTArray<GRect> colorzones;
-  GP<ByteStream> colorpalette;
 };
 
 static DJVUMAKEGlobal& g(void)
@@ -526,14 +521,23 @@ create_mmr_chunk(IFFByteStream &iff, const char *chkid, const GURL &url)
 
 // -- Create FGbz palette chunk
 
-void 
-create_fgbz_chunk(IFFByteStream &iff)
+// A foreground specified before its JB2 mask must wait for the blit count.
+// Keep the rectangles, RGB entries and deferred write together for one page.
+struct ForegroundPalette
 {
-  int nzones = g().colorzones.size();
-  int npalette = g().colorpalette->size() / 3;
+  GTArray<GRect> zones;
+  GP<ByteStream> colors;
+  bool pending = false;
+};
+
+static void
+create_fgbz_chunk(IFFByteStream &iff, const ForegroundPalette &palette)
+{
+  int nzones = palette.zones.size();
+  int npalette = palette.colors->size() / 3;
   GP<DjVuPalette> pal = DjVuPalette::create();
-  g().colorpalette->seek(0);
-  pal->decode_rgb_entries(*g().colorpalette, npalette);
+  palette.colors->seek(0);
+  pal->decode_rgb_entries(*palette.colors, npalette);
   pal->colordata.resize(0,blit_count-1);
   for (int d=0; d<blit_count; d++)
     {
@@ -543,7 +547,7 @@ create_fgbz_chunk(IFFByteStream &iff)
       int index = nzones;
       for (int i=0; i<nzones; i++)
         {
-          GRect zrect = g().colorzones[i];
+          GRect zrect = palette.zones[i];
           if (zrect.isempty() || zrect.intersect(brect, zrect))
             index = i;
         }
@@ -1029,13 +1033,13 @@ parse_color_name(const char *s, char *rgb)
 }
 
 
-void
-parse_color_zones(const char *s)
+static void
+parse_color_zones(const char *s, ForegroundPalette &palette)
 {
   bool fullpage = false;
   int zones = 0;
-  g().colorzones.empty();
-  g().colorpalette = ByteStream::create();
+  palette.zones.empty();
+  palette.colors = ByteStream::create();
   // zones
   while (s[0] == '#')
     {
@@ -1057,9 +1061,9 @@ parse_color_zones(const char *s)
         }
       if (rect.isempty())
         fullpage = true;
-      g().colorpalette->writall(rgb, 3);
-      g().colorzones.touch(zones);
-      g().colorzones[zones] = rect;
+      palette.colors->writall(rgb, 3);
+      palette.zones.touch(zones);
+      palette.zones[zones] = rect;
       zones++;
     }
   if (s[0])
@@ -1068,7 +1072,7 @@ parse_color_zones(const char *s)
   if (! fullpage)
     {
       char rgb[3] = {0,0,0};
-      g().colorpalette->writall(rgb, 3);
+      palette.colors->writall(rgb, 3);
     }
 }
 
@@ -1077,21 +1081,22 @@ parse_color_zones(const char *s)
 // -- Assemble the requested chunks in command line order.
 
 static void
-write_jb2(IFFByteStream &iff, const char *filename)
+write_jb2(IFFByteStream &iff, const char *filename, ForegroundPalette &palette)
 {
   if (flag_contains_stencil)
     DjVuPrintErrorUTF8("%s","djvumake: duplicate stencil chunk\n");
   create_jb2_chunk(iff, "Sjbz", GURL::Filename::UTF8(filename));
   flag_contains_stencil = 1;
   // Color zones specified before the stencil need the decoded blit count.
-  if (flag_fg_needs_palette && blit_count >= 0)
-    create_fgbz_chunk(iff);
-  flag_fg_needs_palette = 0;
+  if (palette.pending && blit_count >= 0)
+    create_fgbz_chunk(iff, palette);
+  palette.pending = false;
 }
 
 
 static void
-write_foreground(IFFByteStream &iff, const GUTF8String &id, const char *value)
+write_foreground(IFFByteStream &iff, const GUTF8String &id, const char *value,
+                 ForegroundPalette &palette)
 {
   if (flag_contains_fg)
     DjVuPrintErrorUTF8("%s","djvumake: duplicate 'FGxx' chunk\n");
@@ -1103,11 +1108,11 @@ write_foreground(IFFByteStream &iff, const GUTF8String &id, const char *value)
     }
   if (id == "FGbz" && value[0] == '#')
     {
-      parse_color_zones(value);
+      parse_color_zones(value, palette);
       if (flag_contains_stencil && blit_count >= 0)
-        create_fgbz_chunk(iff);
+        create_fgbz_chunk(iff, palette);
       else
-        flag_fg_needs_palette = 1;
+        palette.pending = true;
     }
   else
     create_raw_chunk(iff, id, GURL::Filename::UTF8(value));
@@ -1126,10 +1131,11 @@ write_raw(IFFByteStream &iff, const GNativeString &id, const char *filename)
 
 
 static void
-write_chunk(IFFByteStream &iff, const GUTF8String &id, const char *value)
+write_chunk(IFFByteStream &iff, const GUTF8String &id, const char *value,
+            ForegroundPalette &palette)
 {
   if (id == "Sjbz")
-    write_jb2(iff, value);
+    write_jb2(iff, value, palette);
   else if (id == "Smmr")
     {
       create_mmr_chunk(iff, "Smmr", GURL::Filename::UTF8(value));
@@ -1138,7 +1144,7 @@ write_chunk(IFFByteStream &iff, const GUTF8String &id, const char *value)
       flag_contains_stencil = 1;
     }
   else if (id == "FGbz" || id == "FG44" || id == "FGjp" || id == "FG2k")
-    write_foreground(iff, id, value);
+    write_foreground(iff, id, value, palette);
   else if (id == "BG44")
     create_bg44_chunk(iff, "BG44", value);
   else if (id == "BGjp" || id == "BG2k")
@@ -1149,17 +1155,15 @@ write_chunk(IFFByteStream &iff, const GUTF8String &id, const char *value)
       flag_contains_bg = 1;
     }
   else if (id == "INCL")
-    {
-      create_incl_chunk(iff, "INCL", value);
-      flag_contains_incl = 1;
-    }
+    create_incl_chunk(iff, "INCL", value);
   else
     write_raw(iff, id, value);
 }
 
 
 static void
-write_arguments(IFFByteStream &iff, const GArray<GUTF8String> &argv, GP<GPixmap> &page)
+write_arguments(IFFByteStream &iff, const GArray<GUTF8String> &argv,
+                GP<GPixmap> &page, ForegroundPalette &palette)
 {
   for (int i=2; i<=argv.hbound(); ++i)
     {
@@ -1179,7 +1183,7 @@ write_arguments(IFFByteStream &iff, const GArray<GUTF8String> &argv, GP<GPixmap>
           flag_contains_fg = 1;
         }
       else if (arg.length() > 4 && arg[4] == '=')
-        write_chunk(iff, arg.substr(0,4), 5+(const char *)arg);
+        write_chunk(iff, arg.substr(0,4), 5+(const char *)arg, palette);
       else
         DjVuPrintErrorUTF8("djvumake: illegal argument : ``%s'' (ignored)\n",
                            (const char *)arg);
@@ -1188,7 +1192,7 @@ write_arguments(IFFByteStream &iff, const GArray<GUTF8String> &argv, GP<GPixmap>
 
 
 static void
-complete_layers(IFFByteStream &iff)
+complete_layers(IFFByteStream &iff, ForegroundPalette &palette)
 {
   // Common cases for missing chunks
   if (flag_contains_stencil)
@@ -1196,11 +1200,9 @@ complete_layers(IFFByteStream &iff)
       if (flag_contains_bg && ! flag_contains_fg)
         {
           DjVuPrintErrorUTF8("%s","djvumake: generating black FGbz chunk\n");
-          g().colorzones.empty();
-          g().colorpalette = ByteStream::create();
-          char rgb[3] = {0,0,0};
-          g().colorpalette->writall(rgb, 3);
-          create_fgbz_chunk(iff);
+          // An empty zone list produces just the default black entry.
+          parse_color_zones("", palette);
+          create_fgbz_chunk(iff, palette);
           flag_contains_fg = 1;
         }
       if (flag_contains_fg && !flag_contains_bg)
@@ -1221,7 +1223,7 @@ complete_layers(IFFByteStream &iff)
 
 
 static void
-check_layers()
+check_layers(bool pending_palette)
 {
   if (flag_contains_stencil)
     {
@@ -1236,7 +1238,7 @@ check_layers()
       // Photo DjVu Image
       if (flag_contains_bg!=1)
         DjVuPrintErrorUTF8("%s","djvumake: photo djvu image has subsampled BGxx chunk\n");
-      if (flag_fg_needs_palette)
+      if (pending_palette)
         DjVuPrintErrorUTF8("%s","djvumake: could not generate FGbz chunk, as stencil is not available\n");
       else if (flag_contains_fg)
         DjVuPrintErrorUTF8("%s","djvumake: photo djvu file contains FGxx chunk\n");
@@ -1272,10 +1274,11 @@ main(int argc, char **argv)
       // Create information chunk
       GP<GPixmap> page = automatic_ppm(dargv);
       create_info_chunk(iff, dargv, page);
-      write_arguments(iff, dargv, page);
-      complete_layers(iff);
+      ForegroundPalette palette;
+      write_arguments(iff, dargv, page, palette);
+      complete_layers(iff, palette);
       iff.close_chunk();
-      check_layers();
+      check_layers(palette.pending);
     }
   G_CATCH(ex)
     {

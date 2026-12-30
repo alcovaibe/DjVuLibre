@@ -81,18 +81,14 @@
 
 static bool modified = false;
 static bool verbose = false;
-static bool save = false;
 static bool nosave = false;
 static bool utf8 = false;
 
 static unsigned char utf8bom[] = { 0xef, 0xbb, 0xbf };
 
-struct DJVUSEDGlobal 
+// Command handlers share the open document and its current selection.
+struct DJVUSEDGlobal
 {
-  // Globals that need static initialization
-  // are grouped here to work around broken compilers.
-  GUTF8String djvufile;
-  GP<ByteStream> cmdbs;
   GP<DjVuDocEditor> doc;
   GPList<DjVmDir::File> selected;
   GP<DjVuFile> file;
@@ -2297,12 +2293,12 @@ usage()
 // MAIN
 // --------------------------------------------------
 
-void 
-execute()
+static void
+execute(GP<ByteStream> commands)
 {
-  if (!g().cmdbs)
-    g().cmdbs = ByteStream::create("r");
-  const GP<ParsingByteStream> gcmd(ParsingByteStream::create(g().cmdbs));
+  if (!commands)
+    commands = ByteStream::create("r");
+  const GP<ParsingByteStream> gcmd(ParsingByteStream::create(commands));
   ParsingByteStream &cmd=*gcmd;
   GUTF8String token;
   vprint("type \"help\" to see available commands.");
@@ -2346,6 +2342,9 @@ main(int argc, char **argv)
   DJVU_LOCALE;
   G_TRY
      {
+      GUTF8String djvufile;
+      GP<ByteStream> commands;
+      bool save = false;
       { // extra nesting for windows
         for (int i=1; i<argc; i++)
           if (!strcmp(argv[i],"-v"))
@@ -2356,16 +2355,16 @@ main(int argc, char **argv)
             nosave = true;
           else if (!strcmp(argv[i],"-u"))
             utf8 = true;
-          else if (!strcmp(argv[i],"-f") && i+1<argc && !g().cmdbs) 
-            g().cmdbs = ByteStream::create(GURL::Filename::UTF8(GNativeString(argv[++i])), "r");
-          else if (!strcmp(argv[i],"-e") && !g().cmdbs && i+1<argc && ++i) 
-            g().cmdbs = ByteStream::create_static(argv[i],strlen(argv[i]));
-          else if (argv[i][0] != '-' && !g().djvufile)
-            g().djvufile = GNativeString(argv[i]);
+          else if (!strcmp(argv[i],"-f") && i+1<argc && !commands)
+            commands = ByteStream::create(GURL::Filename::UTF8(GNativeString(argv[++i])), "r");
+          else if (!strcmp(argv[i],"-e") && !commands && i+1<argc && ++i)
+            commands = ByteStream::create_static(argv[i],strlen(argv[i]));
+          else if (argv[i][0] != '-' && !djvufile)
+            djvufile = GNativeString(argv[i]);
           else
             usage();
       }
-      if (!g().djvufile)
+      if (!djvufile)
         usage();
       // BOM
 #ifdef _WIN32
@@ -2373,10 +2372,10 @@ main(int argc, char **argv)
         fwrite(utf8bom, sizeof(utf8bom), 1, stdout);
 #endif
       // Open file
-      g().doc = DjVuDocEditor::create_wait(GURL::Filename::UTF8(g().djvufile));
+      g().doc = DjVuDocEditor::create_wait(GURL::Filename::UTF8(djvufile));
       select_all();
       // Execute
-      execute();
+      execute(commands);
       if (modified)
 	{
 	  if (save)

@@ -116,3 +116,12 @@ echo "PASS: c44 slice lists, increments and chroma conflicts"
     "Sjbz=$work/cjb2.djvu" 2>"$work/first.log"
 cmp "$work/color-last.djvu" "$work/color-first.djvu"
 echo "PASS: djvumake foreground before and after the mask"
+
+# Missing foreground must create exactly the same black palette as an explicit one.
+"$tools/djvuextract$ext" "$work/add.djvu" "BG44=$work/bg.iw44" 2>"$work/extract.log"
+"$tools/djvumake$ext" "$work/implicit.djvu" "Sjbz=$work/cjb2.djvu" \
+    "BG44=$work/bg.iw44" 2>"$work/implicit.log"
+"$tools/djvumake$ext" "$work/explicit.djvu" "Sjbz=$work/cjb2.djvu" \
+    "BG44=$work/bg.iw44" 'FGbz=#black' 2>"$work/explicit.log"
+cmp "$work/implicit.djvu" "$work/explicit.djvu"
+echo "PASS: djvumake default black foreground"

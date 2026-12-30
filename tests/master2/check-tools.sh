@@ -34,6 +34,19 @@ grep -Fq '"Intro"' "$work/info"
 grep -Fq '(word 4 32 28 40 "Hello")' "$work/words"
 echo "PASS: separated text, link, bookmark and page title"
 
+# All command sources must keep the same page selection between commands.
+printf '%s\n' 'ls; select 1; print-ant; print-outline' >"$work/script"
+"$tools/djvused$ext" -f "$work/script" "$page" >"$work/file-info"
+"$tools/djvused$ext" "$page" <"$work/script" >"$work/stdin-info"
+cmp "$work/info" "$work/file-info"
+cmp "$work/info" "$work/stdin-info"
+if "$tools/djvused$ext" -f "$work/script" -e n "$page" 2>"$work/error"; then
+    exit 1
+else
+    test "$?" -eq 10
+fi
+echo "PASS: djvused inline, file and stdin commands with conflicting input rejected"
+
 # Read a nested annotation list, including an octal escape. Removing XMP
 # must leave the other annotations and the hidden text intact.
 "$tools/djvused$ext" -s "$page" <<'END'
