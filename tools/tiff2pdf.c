@@ -2340,504 +2340,357 @@ fail:
 	return 0;
 }
 
-/*
-	This function reads the raster image data from the input TIFF for an image and writes 
-	the data to the output PDF XObject image dictionary stream.  It returns the amount written 
-	or zero on error.
-*/
+static void
+t2p_image_allocation_error(T2P *t2p, TIFF *input)
+{
+	TIFFError(TIFF2PDF_MODULE,
+		"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s",
+		(unsigned long)t2p->image.data_size, TIFFFileName(input));
+	t2p->t2p_error = T2P_ERR_ERROR;
+}
 
-static
-tsize_t t2p_readwrite_pdf_image(T2P* t2p, TIFF* input, TIFF* output){
-
-	tsize_t written=0;
-	unsigned char* buffer=NULL;
-	unsigned char* samplebuffer=NULL;
-	tsize_t bufferoffset=0;
-	tsize_t samplebufferoffset=0;
-	tsize_t read=0;
-	tstrip_t i=0;
-	tstrip_t j=0;
-	tstrip_t stripcount=0;
-	tsize_t stripsize=0;
-	tsize_t sepstripcount=0;
-	tsize_t sepstripsize=0;
-#ifdef OJPEG_SUPPORT
-	toff_t inputoffset=0;
-	uint16_t h_samp=1;
-	uint16_t v_samp=1;
-	uint16_t ri=1;
-	uint32_t rows=0;
-#endif /* ifdef OJPEG_SUPPORT */
-#ifdef JPEG_SUPPORT
-	unsigned char* jpt;
-	uint64_t* sbc;
-	unsigned char* stripbuffer;
-	tsize_t striplength=0;
-	uint32_t max_striplength=0;
-#endif /* ifdef JPEG_SUPPORT */
-
-	/* Fail if prior error (in particular, can't trust image.data_size) */
-	if (t2p->t2p_error != T2P_ERR_OK)
-		return(0);
-
-	if(t2p->codec.transcode == T2P_TRANSCODE_RAW){
-#ifdef CCITT_SUPPORT
-		if(t2p->codec.compression == T2P_COMPRESS_G4){
-			buffer = (unsigned char*)
-				_TIFFmalloc(t2p->image.data_size);
-			if (buffer == NULL) {
-				TIFFError(TIFF2PDF_MODULE, 
-                                          "Can't allocate %lu bytes of memory for "
-                                          "t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->image.data_size,
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return(0);
-			}
-			TIFFReadRawStrip(input, 0, (tdata_t) buffer,
-					 t2p->image.data_size);
-			if (t2p->image.fill_order==FILLORDER_LSB2MSB){
-					/*
-					 * make sure is lsb-to-msb
-					 * bit-endianness fill order
-					 */
-					TIFFReverseBits(buffer,
-							t2p->image.data_size);
-			}
-			t2pWriteFile(output, (tdata_t) buffer,
-				      t2p->image.data_size);
-			_TIFFfree(buffer);
-			return(t2p->image.data_size);
-		}
-#endif /* ifdef CCITT_SUPPORT */
-#ifdef ZIP_SUPPORT
-		if (t2p->codec.compression == T2P_COMPRESS_ZIP) {
-			buffer = (unsigned char*)
-				_TIFFmalloc(t2p->image.data_size);
-			if(buffer == NULL){
-				TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->image.data_size,
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return(0);
-			}
-			memset(buffer, 0, t2p->image.data_size);
-			TIFFReadRawStrip(input, 0, (tdata_t) buffer,
-					 t2p->image.data_size);
-			if (t2p->image.fill_order==FILLORDER_LSB2MSB) {
-					TIFFReverseBits(buffer,
-							t2p->image.data_size);
-			}
-			t2pWriteFile(output, (tdata_t) buffer,
-				      t2p->image.data_size);
-			_TIFFfree(buffer);
-			return(t2p->image.data_size);
-		}
-#endif /* ifdef ZIP_SUPPORT */
-#ifdef OJPEG_SUPPORT
-		if(t2p->image.compression == COMPRESSION_OJPEG) {
-
-			if(t2p->image.data_offset != 0) {
-				buffer = (unsigned char*)
-					_TIFFmalloc(t2p->image.data_size);
-				if(buffer == NULL) {
-					TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-						(unsigned long) t2p->image.data_size,
-						TIFFFileName(input));
-					t2p->t2p_error = T2P_ERR_ERROR;
-					return(0);
-				}
-				memset(buffer, 0, t2p->image.data_size);
-				if(t2p->codec.ojpeg_if_length==0){
-					inputoffset=t2pSeekFile(input, 0,
-								 SEEK_CUR);
-					t2pSeekFile(input,
-						     t2p->image.data_offset,
-						     SEEK_SET);
-					t2pReadFile(input, (tdata_t) buffer,
-						     t2p->image.data_size);
-					t2pSeekFile(input, inputoffset,
-						     SEEK_SET);
-					t2pWriteFile(output, (tdata_t) buffer,
-						      t2p->image.data_size);
-					_TIFFfree(buffer);
-					return(t2p->image.data_size);
-				} else {
-					inputoffset=t2pSeekFile(input, 0,
-								 SEEK_CUR);
-					t2pSeekFile(input,
-						     t2p->image.data_offset,
-						     SEEK_SET);
-					bufferoffset = t2pReadFile(input,
-						(tdata_t) buffer,
-						t2p->codec.ojpeg_if_length);
-					t2p->codec.ojpeg_if_length = 0;
-					t2pSeekFile(input, inputoffset,
-						     SEEK_SET);
-					TIFFGetField(input,
-						     TIFFTAG_YCBCRSUBSAMPLING,
-						     &h_samp, &v_samp);
-					buffer[bufferoffset++]= 0xff;
-					buffer[bufferoffset++]= 0xdd;
-					buffer[bufferoffset++]= 0x00;
-					buffer[bufferoffset++]= 0x04;
-					h_samp*=8;
-					v_samp*=8;
-					ri=(t2p->image.width+h_samp-1) / h_samp;
-					TIFFGetField(input,
-						     TIFFTAG_ROWSPERSTRIP,
-						     &rows);
-					ri*=(rows+v_samp-1)/v_samp;
-					buffer[bufferoffset++]= (ri>>8) & 0xff;
-					buffer[bufferoffset++]= ri & 0xff;
-					stripcount=TIFFNumberOfStrips(input);
-					for(i=0;i<stripcount;i++){
-						if(i != 0 ){ 
-							buffer[bufferoffset++]=0xff;
-							buffer[bufferoffset++]=(0xd0 | ((i-1)%8));
-						}
-						bufferoffset+=TIFFReadRawStrip(input, 
-							i, 
-							(tdata_t) &(((unsigned char*)buffer)[bufferoffset]), 
-							-1);
-					}
-					t2pWriteFile(output, (tdata_t) buffer, bufferoffset);
-					_TIFFfree(buffer);
-					return(bufferoffset);
-				}
-			} else {
-				if(! t2p->codec.ojpeg_data){
-					TIFFError(TIFF2PDF_MODULE, 
-				"No support for OJPEG image %s with bad tables", 
-						TIFFFileName(input));
-					t2p->t2p_error = T2P_ERR_ERROR;
-					return(0);
-				}
-				buffer = (unsigned char*)
-					_TIFFmalloc(t2p->image.data_size);
-				if(buffer==NULL){
-					TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-						(unsigned long) t2p->image.data_size,
-						TIFFFileName(input));
-					t2p->t2p_error = T2P_ERR_ERROR;
-					return(0);
-				}
-				memset(buffer, 0, t2p->image.data_size);
-				_TIFFmemcpy(buffer, t2p->codec.ojpeg_data, t2p->codec.ojpeg_length);
-				bufferoffset=t2p->codec.ojpeg_length;
-				stripcount=TIFFNumberOfStrips(input);
-				for(i=0;i<stripcount;i++){
-					if(i != 0){
-						buffer[bufferoffset++]=0xff;
-						buffer[bufferoffset++]=(0xd0 | ((i-1)%8));
-					}
-					bufferoffset+=TIFFReadRawStrip(input, 
-						i, 
-						(tdata_t) &(((unsigned char*)buffer)[bufferoffset]), 
-						-1);
-				}
-				if( ! ( (buffer[bufferoffset-1]==0xd9) && (buffer[bufferoffset-2]==0xff) ) ){
-						buffer[bufferoffset++]=0xff;
-						buffer[bufferoffset++]=0xd9;
-				}
-				t2pWriteFile(output, (tdata_t) buffer, bufferoffset);
-				_TIFFfree(buffer);
-				return(bufferoffset);
-#if 0
-                                /*
-                                  This hunk of code removed code is clearly
-                                  mis-placed and we are not sure where it
-                                  should be (if anywhere)
-                                */
-				TIFFError(TIFF2PDF_MODULE, 
-	"No support for OJPEG image %s with no JPEG File Interchange offset", 
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return(0);
-#endif
-			}
-		}
-#endif /* ifdef OJPEG_SUPPORT */
-#ifdef JPEG_SUPPORT
-		if(t2p->image.compression == COMPRESSION_JPEG) {
-			uint32_t count = 0;
-			buffer = (unsigned char*)
-				_TIFFmalloc(t2p->image.data_size);
-			if(buffer==NULL){
-				TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->image.data_size,
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return(0);
-			}
-			memset(buffer, 0, t2p->image.data_size);
-			if (TIFFGetField(input, TIFFTAG_JPEGTABLES, &count, &jpt) != 0) {
-				if(count > 4) {
-					_TIFFmemcpy(buffer, jpt, count);
-					bufferoffset += count - 2;
-				}
-			}
-			stripcount=TIFFNumberOfStrips(input);
-			TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sbc);
-			for(i=0;i<stripcount;i++){
-				if(sbc[i]>max_striplength) max_striplength=sbc[i];
-			}
-			stripbuffer = (unsigned char*)
-				_TIFFmalloc(max_striplength);
-			if(stripbuffer==NULL){
-				TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %u bytes of memory for t2p_readwrite_pdf_image, %s", 
-					max_striplength, 
-					TIFFFileName(input));
-				_TIFFfree(buffer);
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return(0);
-			}
-			for(i=0;i<stripcount;i++){
-				striplength=TIFFReadRawStrip(input, i, (tdata_t) stripbuffer, -1);
-				/* In a joined scan the restart markers separate strips.
-				 * An EOI here would terminate the image at the first one.
-				 * The writer appends a final EOI below the loop. */
-				if (stripcount > 1 && striplength >= 2 &&
-				    stripbuffer[striplength - 2] == 0xff &&
-				    stripbuffer[striplength - 1] == 0xd9)
-					striplength -= 2;
-				if(!t2p_process_jpeg_strip(
-					stripbuffer, 
-					&striplength, 
-					buffer,
-					t2p->image.data_size,
-					&bufferoffset, 
-					i, 
-					t2p->image.length)){
-						TIFFError(TIFF2PDF_MODULE, 
-				"Can't process JPEG data in input file %s", 
-							TIFFFileName(input));
-						_TIFFfree(samplebuffer);
-						_TIFFfree(buffer);
-						t2p->t2p_error = T2P_ERR_ERROR;
-						return(0);
-				}
-			}
-			buffer[bufferoffset++]=0xff; 
-			buffer[bufferoffset++]=0xd9;
-			t2pWriteFile(output, (tdata_t) buffer, bufferoffset);
-			_TIFFfree(stripbuffer);
-			_TIFFfree(buffer);
-			return(bufferoffset);
-		}
-#endif /* ifdef JPEG_SUPPORT */
-		(void)0;
+static unsigned char *
+t2p_allocate_image(T2P *t2p, TIFF *input)
+{
+	unsigned char *buffer = (unsigned char *)_TIFFmalloc(t2p->image.data_size);
+	if (!buffer) {
+		t2p_image_allocation_error(t2p, input);
+		return NULL;
 	}
+#ifdef CCITT_SUPPORT
+	if (t2p->codec.transcode == T2P_TRANSCODE_RAW && t2p->codec.compression == T2P_COMPRESS_G4)
+		return buffer;
+#endif
+	memset(buffer, 0, t2p->image.data_size);
+	return buffer;
+}
 
-	if(t2p->codec.sample==T2P_SAMPLE_NOTHING){
-		buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
-		if(buffer==NULL){
-			TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-				(unsigned long) t2p->image.data_size,
-				TIFFFileName(input));
-			t2p->t2p_error = T2P_ERR_ERROR;
-			return(0);
+#if defined(CCITT_SUPPORT) || defined(ZIP_SUPPORT)
+static tsize_t
+t2p_write_raw_strip(T2P *t2p, TIFF *input, TIFF *output)
+{
+	tsize_t size = t2p->image.data_size;
+	unsigned char *buffer = t2p_allocate_image(t2p, input);
+	if (!buffer)
+		return 0;
+	TIFFReadRawStrip(input, 0, buffer, size);
+	if (t2p->image.fill_order == FILLORDER_LSB2MSB)
+		TIFFReverseBits(buffer, size);
+	t2pWriteFile(output, buffer, size);
+	_TIFFfree(buffer);
+	return size;
+}
+#endif
+
+#ifdef OJPEG_SUPPORT
+/* A partial interchange header needs a restart interval in MCU units. */
+static tsize_t
+t2p_append_ojpeg_interval(TIFF *input, uint32_t width, unsigned char *buffer)
+{
+	uint16_t h = 1, v = 1, interval;
+	uint32_t rows = 0;
+	TIFFGetField(input, TIFFTAG_YCBCRSUBSAMPLING, &h, &v);
+	h *= 8;
+	v *= 8;
+	interval = (width + h - 1) / h;
+	TIFFGetField(input, TIFFTAG_ROWSPERSTRIP, &rows);
+	interval *= (rows + v - 1) / v;
+	buffer[0] = 0xff;
+	buffer[1] = 0xdd;
+	buffer[2] = 0x00;
+	buffer[3] = 0x04;
+	buffer[4] = (interval >> 8) & 0xff;
+	buffer[5] = interval & 0xff;
+	return 6;
+}
+
+static tsize_t
+t2p_append_ojpeg_strips(TIFF *input, unsigned char *buffer, tsize_t offset)
+{
+	tstrip_t i, count = TIFFNumberOfStrips(input);
+	for (i = 0; i < count; ++i) {
+		if (i != 0) {
+			buffer[offset++] = 0xff;
+			buffer[offset++] = 0xd0 | ((i - 1) % 8);
 		}
-		memset(buffer, 0, t2p->image.data_size);
-		stripsize=TIFFStripSize(input);
-		stripcount=TIFFNumberOfStrips(input);
-		for(i=0;i<stripcount;i++){
-			read = 
-				TIFFReadEncodedStrip(input, 
-				i, 
-				(tdata_t) &buffer[bufferoffset], 
-				TIFFmin(stripsize, t2p->image.data_size - bufferoffset));
-			if(read==-1){
-				TIFFError(TIFF2PDF_MODULE, 
-					"Error on decoding strip %u of %s", 
-					i, 
-					TIFFFileName(input));
-				_TIFFfree(buffer);
-				t2p->t2p_error=T2P_ERR_ERROR;
-				return(0);
-			}
-			bufferoffset+=read;
+		offset += TIFFReadRawStrip(input, i, buffer + offset, -1);
+	}
+	return offset;
+}
+
+static tsize_t
+t2p_write_ojpeg_image(T2P *t2p, TIFF *input, TIFF *output)
+{
+	unsigned char *buffer;
+	tsize_t offset;
+
+	if (!t2p->image.data_offset && !t2p->codec.ojpeg_data) {
+		TIFFError(TIFF2PDF_MODULE, "No support for OJPEG image %s with bad tables",
+			TIFFFileName(input));
+		t2p->t2p_error = T2P_ERR_ERROR;
+		return 0;
+	}
+	buffer = t2p_allocate_image(t2p, input);
+	if (!buffer)
+		return 0;
+	if (t2p->image.data_offset) {
+		/* Read either a complete interchange stream or just its prefix. */
+		tsize_t prefix = t2p->codec.ojpeg_if_length;
+		toff_t saved = t2pSeekFile(input, 0, SEEK_CUR);
+		t2pSeekFile(input, t2p->image.data_offset, SEEK_SET);
+		offset = t2pReadFile(input, buffer, prefix ? prefix : t2p->image.data_size);
+		t2pSeekFile(input, saved, SEEK_SET);
+		if (prefix) {
+			t2p->codec.ojpeg_if_length = 0;
+			offset += t2p_append_ojpeg_interval(input, t2p->image.width, buffer + offset);
+			offset = t2p_append_ojpeg_strips(input, buffer, offset);
+		} else {
+			offset = t2p->image.data_size;
 		}
 	} else {
-		if(t2p->codec.sample & T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG){
-		
-			sepstripsize=TIFFStripSize(input);
-			sepstripcount=TIFFNumberOfStrips(input);
-		
-			stripsize=sepstripsize*t2p->image.samples_per_pixel;
-			stripcount=sepstripcount/t2p->image.samples_per_pixel;
-			
-			buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
-			if(buffer==NULL){
-				TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->image.data_size,
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return(0);
-			}
-			memset(buffer, 0, t2p->image.data_size);
-			samplebuffer = (unsigned char*) _TIFFmalloc(stripsize);
-			if(samplebuffer==NULL){
-				TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->image.data_size,
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-                                _TIFFfree(buffer);
-				return(0);
-			}
-			for(i=0;i<stripcount;i++){
-				samplebufferoffset=0;
-				for(j=0;j<t2p->image.samples_per_pixel;j++){
-					read = 
-						TIFFReadEncodedStrip(input, 
-							i + j*stripcount, 
-							(tdata_t) &(samplebuffer[samplebufferoffset]), 
-							TIFFmin(sepstripsize, stripsize - samplebufferoffset));
-					if(read==-1){
-						TIFFError(TIFF2PDF_MODULE, 
-					"Error on decoding strip %u of %s", 
-							i + j*stripcount, 
-							TIFFFileName(input));
-							_TIFFfree(buffer);
-						t2p->t2p_error=T2P_ERR_ERROR;
-						return(0);
-					}
-					samplebufferoffset+=read;
-				}
-				t2p_sample_planar_separate_to_contig(
-					t2p,
-					&(buffer[bufferoffset]),
-					samplebuffer, 
-					samplebufferoffset); 
-				bufferoffset+=samplebufferoffset;
-			}
-			_TIFFfree(samplebuffer);
-			goto dataready;
-		}
-
-		buffer = (unsigned char*) _TIFFmalloc(t2p->image.data_size);
-		if(buffer==NULL){
-			TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-				(unsigned long) t2p->image.data_size,
-				TIFFFileName(input));
-			t2p->t2p_error = T2P_ERR_ERROR;
-			return(0);
-		}
-		memset(buffer, 0, t2p->image.data_size);
-		stripsize=TIFFStripSize(input);
-		stripcount=TIFFNumberOfStrips(input);
-		for(i=0;i<stripcount;i++){
-			read = 
-				TIFFReadEncodedStrip(input, 
-				i, 
-				(tdata_t) &buffer[bufferoffset], 
-				TIFFmin(stripsize, t2p->image.data_size - bufferoffset));
-			if(read==-1){
-				TIFFError(TIFF2PDF_MODULE, 
-					"Error on decoding strip %u of %s", 
-					i, 
-					TIFFFileName(input));
-				_TIFFfree(samplebuffer);
-				_TIFFfree(buffer);
-				t2p->t2p_error=T2P_ERR_ERROR;
-				return(0);
-			}
-			bufferoffset+=read;
-		}
-
-		if(t2p->codec.sample & T2P_SAMPLE_REALIZE_PALETTE){
-			// FIXME: overflow?
-			samplebuffer=(unsigned char*)_TIFFrealloc( 
-				(tdata_t) buffer, 
-				t2p->image.data_size * t2p->image.samples_per_pixel);
-			if(samplebuffer==NULL){
-				TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->image.data_size,
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				_TIFFfree(buffer);
-				return(0);
-			} else {
-				buffer=samplebuffer;
-				t2p->image.data_size *= t2p->image.samples_per_pixel;
-			}
-			t2p_sample_realize_palette(t2p, buffer);
-		}
-
-		if(t2p->codec.sample & T2P_SAMPLE_RGBA_TO_RGB){
-			t2p->image.data_size=t2p_sample_rgba_to_rgb(
-				(tdata_t)buffer, 
-				t2p->image.width*t2p->image.length);
-		}
-
-		if(t2p->codec.sample & T2P_SAMPLE_RGBAA_TO_RGB){
-			t2p->image.data_size=t2p_sample_rgbaa_to_rgb(
-				(tdata_t)buffer, 
-				t2p->image.width*t2p->image.length);
-		}
-
-		if(t2p->codec.sample & T2P_SAMPLE_YCBCR_TO_RGB){
-			samplebuffer=(unsigned char*)_TIFFrealloc(
-				(tdata_t)buffer, 
-				t2p->image.width*t2p->image.length*4);
-			if(samplebuffer==NULL){
-				TIFFError(TIFF2PDF_MODULE, 
-	"Can't allocate %lu bytes of memory for t2p_readwrite_pdf_image, %s", 
-					(unsigned long) t2p->image.data_size,
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				_TIFFfree(buffer);
-				return(0);
-			} else {
-				buffer=samplebuffer;
-			}
-			if(!TIFFReadRGBAImageOriented(
-				input, 
-				t2p->image.width,
-				t2p->image.length,
-				(uint32_t*)buffer,
-				ORIENTATION_TOPLEFT,
-				0)){
-				TIFFError(TIFF2PDF_MODULE, 
-	"Can't use TIFFReadRGBAImageOriented to extract RGB image from %s", 
-					TIFFFileName(input));
-				t2p->t2p_error = T2P_ERR_ERROR;
-				return(0);
-			}
-			t2p->image.data_size=t2p_sample_abgr_to_rgb(
-				(tdata_t) buffer, 
-				t2p->image.width*t2p->image.length);
-
-		}
-
-		if(t2p->codec.sample & T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED){
-			t2p->image.data_size=t2p_sample_lab_signed_to_unsigned(
-				(tdata_t)buffer, 
-				t2p->image.width*t2p->image.length);
+		/* Assemble the stream from the tables and strips, including EOI. */
+		offset = t2p->codec.ojpeg_length;
+		_TIFFmemcpy(buffer, t2p->codec.ojpeg_data, offset);
+		offset = t2p_append_ojpeg_strips(input, buffer, offset);
+		if (buffer[offset - 1] != 0xd9 || buffer[offset - 2] != 0xff) {
+			buffer[offset++] = 0xff;
+			buffer[offset++] = 0xd9;
 		}
 	}
+	t2pWriteFile(output, buffer, offset);
+	_TIFFfree(buffer);
+	return offset;
+}
+#endif
 
-dataready:
-	bufferoffset = t2p->image.data_size;
 #ifdef JPEG_SUPPORT
+static int
+t2p_append_jpeg_strips(T2P *t2p, TIFF *input, unsigned char *buffer, tsize_t *offset)
+{
+	uint64_t *sizes;
+	uint32_t largest = 0;
+	unsigned char *strip;
+	tstrip_t i, count = TIFFNumberOfStrips(input);
+
+	TIFFGetField(input, TIFFTAG_STRIPBYTECOUNTS, &sizes);
+	for (i = 0; i < count; ++i)
+		if (sizes[i] > largest)
+			largest = sizes[i];
+	strip = (unsigned char *)_TIFFmalloc(largest);
+	if (!strip) {
+		TIFFError(TIFF2PDF_MODULE,
+			"Can't allocate %u bytes of memory for t2p_readwrite_pdf_image, %s",
+			largest, TIFFFileName(input));
+		return 0;
+	}
+	for (i = 0; i < count; ++i) {
+		tsize_t length = TIFFReadRawStrip(input, i, strip, -1);
+		/* Restart markers separate strips in a joined scan. An EOI
+		 * here would terminate the image at the first strip. */
+		if (count > 1 && length >= 2 && strip[length - 2] == 0xff && strip[length - 1] == 0xd9)
+			length -= 2;
+		if (!t2p_process_jpeg_strip(strip, &length, buffer, t2p->image.data_size,
+		                            offset, i, t2p->image.length)) {
+			TIFFError(TIFF2PDF_MODULE, "Can't process JPEG data in input file %s",
+				TIFFFileName(input));
+			_TIFFfree(strip);
+			return 0;
+		}
+	}
+	_TIFFfree(strip);
+	return 1;
+}
+
+static tsize_t
+t2p_write_jpeg_image(T2P *t2p, TIFF *input, TIFF *output)
+{
+	uint32_t count = 0;
+	unsigned char *tables;
+	tsize_t offset = 0;
+	unsigned char *buffer = t2p_allocate_image(t2p, input);
+	if (!buffer)
+		return 0;
+	if (TIFFGetField(input, TIFFTAG_JPEGTABLES, &count, &tables) && count > 4) {
+		_TIFFmemcpy(buffer, tables, count);
+		offset = count - 2; /* Replace the EOI of the shared tables. */
+	}
+	if (!t2p_append_jpeg_strips(t2p, input, buffer, &offset)) {
+		t2p->t2p_error = T2P_ERR_ERROR;
+		_TIFFfree(buffer);
+		return 0;
+	}
+	buffer[offset++] = 0xff;
+	buffer[offset++] = 0xd9;
+	t2pWriteFile(output, buffer, offset);
+	_TIFFfree(buffer);
+	return offset;
+}
+#endif
+
+/* Each TIFF plane contains a full set of strips. Interleave corresponding
+ * strips using the actual byte count, including a partial final strip. */
+static int
+t2p_decode_planar_strips(T2P *t2p, TIFF *input, unsigned char *buffer,
+                         tsize_t plane_size, tstrip_t count)
+{
+	tstrip_t i, channel;
+	tsize_t offset = 0;
+	tsize_t capacity = plane_size * t2p->image.samples_per_pixel;
+	unsigned char *planes = (unsigned char *)_TIFFmalloc(capacity);
+	if (!planes) {
+		t2p_image_allocation_error(t2p, input);
+		return 0;
+	}
+	for (i = 0; i < count; ++i) {
+		tsize_t used = 0;
+		for (channel = 0; channel < t2p->image.samples_per_pixel; ++channel) {
+			tstrip_t index = i + channel * count;
+			tsize_t bytes = TIFFReadEncodedStrip(input, index, planes + used,
+				TIFFmin(plane_size, capacity - used));
+			if (bytes == -1) {
+				TIFFError(TIFF2PDF_MODULE, "Error on decoding strip %u of %s",
+					index, TIFFFileName(input));
+				_TIFFfree(planes);
+				return 0;
+			}
+			used += bytes;
+		}
+		t2p_sample_planar_separate_to_contig(t2p, buffer + offset, planes, used);
+		offset += used;
+	}
+	_TIFFfree(planes);
+	return 1;
+}
+
+static int
+t2p_decode_strips(TIFF *input, unsigned char *buffer, tsize_t size,
+                  tsize_t strip_size, tstrip_t count)
+{
+	tsize_t offset = 0;
+	tstrip_t i;
+	for (i = 0; i < count; ++i) {
+		tsize_t bytes = TIFFReadEncodedStrip(input, i, buffer + offset,
+			TIFFmin(strip_size, size - offset));
+		if (bytes == -1) {
+			TIFFError(TIFF2PDF_MODULE, "Error on decoding strip %u of %s",
+				i, TIFFFileName(input));
+			return 0;
+		}
+		offset += bytes;
+	}
+	return 1;
+}
+
+/* The caller retains ownership even if the buffer moves or conversion fails. */
+static int
+t2p_convert_samples(T2P *t2p, TIFF *input, unsigned char **buffer)
+{
+	T2P_IMAGE *image = &t2p->image;
+	uint32_t pixels = image->width * image->length;
+	t2p_sample_t sample = t2p->codec.sample;
+	unsigned char *resized;
+
+	if (sample & T2P_SAMPLE_REALIZE_PALETTE) {
+		tsize_t size = image->data_size * image->samples_per_pixel;
+		resized = (unsigned char *)_TIFFrealloc(*buffer, size);
+		if (!resized)
+			goto fail;
+		*buffer = resized;
+		image->data_size = size;
+		t2p_sample_realize_palette(t2p, *buffer);
+	}
+	if (sample & T2P_SAMPLE_RGBA_TO_RGB)
+		image->data_size = t2p_sample_rgba_to_rgb(*buffer, pixels);
+	if (sample & T2P_SAMPLE_RGBAA_TO_RGB)
+		image->data_size = t2p_sample_rgbaa_to_rgb(*buffer, pixels);
+	if (sample & T2P_SAMPLE_YCBCR_TO_RGB) {
+		resized = (unsigned char *)_TIFFrealloc(*buffer, pixels * 4);
+		if (!resized)
+			goto fail;
+		*buffer = resized;
+		if (!TIFFReadRGBAImageOriented(input, image->width, image->length,
+		                               (uint32_t *)*buffer, ORIENTATION_TOPLEFT, 0)) {
+			TIFFError(TIFF2PDF_MODULE,
+				"Can't use TIFFReadRGBAImageOriented to extract RGB image from %s",
+				TIFFFileName(input));
+			return 0;
+		}
+		image->data_size = t2p_sample_abgr_to_rgb(*buffer, pixels);
+	}
+	if (sample & T2P_SAMPLE_LAB_SIGNED_TO_UNSIGNED)
+		image->data_size = t2p_sample_lab_signed_to_unsigned(*buffer, pixels);
+	return 1;
+
+fail:
+	t2p_image_allocation_error(t2p, input);
+	return 0;
+}
+
+static tsize_t
+t2p_encode_image(T2P *t2p, TIFF *input, TIFF *output)
+{
+	tsize_t size, strip_size, written;
+	tstrip_t count;
+	unsigned char *buffer = t2p_allocate_image(t2p, input);
+	if (!buffer)
+		return 0;
+	strip_size = TIFFStripSize(input);
+	count = TIFFNumberOfStrips(input);
+	if (t2p->codec.sample & T2P_SAMPLE_PLANAR_SEPARATE_TO_CONTIG) {
+		count /= t2p->image.samples_per_pixel;
+		if (!t2p_decode_planar_strips(t2p, input, buffer, strip_size, count))
+			goto fail;
+		strip_size *= t2p->image.samples_per_pixel;
+	} else {
+		if (!t2p_decode_strips(input, buffer, t2p->image.data_size, strip_size, count))
+			goto fail;
+		if (t2p->codec.sample != T2P_SAMPLE_NOTHING && !t2p_convert_samples(t2p, input, &buffer))
+			goto fail;
+	}
+	size = t2p->image.data_size;
+#ifdef JPEG_SUPPORT
+	/* The JPEG encoder expects complete subsampling groups including padding. */
 	if (t2p->codec.compression == T2P_COMPRESS_JPEG &&
 	    t2p->image.photometric == PHOTOMETRIC_YCBCR)
-		bufferoffset = stripsize * stripcount;
+		size = strip_size * count;
 #endif
-	written = t2p_encode_strip(t2p, input, output, buffer, bufferoffset,
+	written = t2p_encode_strip(t2p, input, output, buffer, size,
 		t2p->image.width, t2p->image.length);
 	_TIFFfree(buffer);
 	return written;
+
+fail:
+	t2p->t2p_error = T2P_ERR_ERROR;
+	_TIFFfree(buffer);
+	return 0;
+}
+
+/* Write a non-tiled PDF image stream and return the number of bytes written. */
+static tsize_t
+t2p_readwrite_pdf_image(T2P *t2p, TIFF *input, TIFF *output)
+{
+	/* A prior error may have left image.data_size invalid. */
+	if (t2p->t2p_error != T2P_ERR_OK)
+		return 0;
+	if (t2p->codec.transcode == T2P_TRANSCODE_RAW) {
+#ifdef CCITT_SUPPORT
+		if (t2p->codec.compression == T2P_COMPRESS_G4)
+			return t2p_write_raw_strip(t2p, input, output);
+#endif
+#ifdef ZIP_SUPPORT
+		if (t2p->codec.compression == T2P_COMPRESS_ZIP)
+			return t2p_write_raw_strip(t2p, input, output);
+#endif
+#ifdef OJPEG_SUPPORT
+		if (t2p->image.compression == COMPRESSION_OJPEG)
+			return t2p_write_ojpeg_image(t2p, input, output);
+#endif
+#ifdef JPEG_SUPPORT
+		if (t2p->image.compression == COMPRESSION_JPEG)
+			return t2p_write_jpeg_image(t2p, input, output);
+#endif
+	}
+	return t2p_encode_image(t2p, input, output);
 }
 
 /*
