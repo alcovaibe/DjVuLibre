@@ -80,6 +80,23 @@ def page_directories():
     print("PASS numbered TIFF directories, duplicate numbers and reduced images")
 
 
+def transfer_function():
+    # A missing byte count in /ExtGState used to shift startxref and all
+    # following object offsets by five bytes for each such page.
+    image = Image.new("L", (23, 17), 109)
+    tags = TiffImagePlugin.ImageFileDirectory_v2()
+    tags.tagtype[301] = 3  # TIFF SHORT
+    tags[301] = tuple(i * 257 for i in range(256))
+    image.save("transfer.tif", tiffinfo=tags)
+    page, = convert_pages("transfer.tif", "-d", unchanged=False)
+    resources = page["/Resources"]
+    curve = resources["/ExtGState"]["/GS1"]["/TR"]
+    assert curve["/FunctionType"] == 0 and curve["/Size"] == [256]
+    obj, = resources["/XObject"].values()
+    assert obj.get_object().get_data() == image.tobytes()
+    print("PASS TransferFunction xref, graphics state and grayscale pixels")
+
+
 def page_metadata():
     # Rotate 90 degrees with unequal X/Y density and different resolution units.
     for unit, bounds in ((2, (144, 182.88)), (3, (56.6929, 72))):
@@ -255,6 +272,7 @@ if __name__ == "__main__":
         multipage()
         page_directories()
         page_metadata()
+        transfer_function()
         colors()
         jpeg_strips()
         jpeg_tiles()
