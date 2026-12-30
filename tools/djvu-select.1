@@ -1,0 +1,29 @@
+.TH DJVU-SELECT 1 "December 2026" "DjVuLibre master2"
+.SH NAME
+djvu-select.py \- locate and mark DjVu text by page, line and word
+.SH SYNOPSIS
+.B djvu-select.py locate
+.I input
+.BI \-\-page " P " "\-\-line " L
+.RI [ "\-\-column C" "] [" "\-\-word W" ]
+.br
+.B djvu-select.py highlight
+.I input output
+.BI \-\-page " P " "\-\-line " L
+.RI [ "\-\-column C" "] [" "\-\-word W" "] [" "\-\-comment TEXT" ]
+.SH DESCRIPTION
+Select hidden text in stored OCR order, counting from one.
+A column number restricts the search to one explicit OCR column.
+Use an inclusive range such as 2\-4 for lines or for words on one line.
+The JSON result contains text and one or more x,y,width,height rectangles
+in original page pixels from the lower left.
+Highlight writes a new bundled or single-page document and refuses to replace
+an existing path. The destination filesystem must support hard links.
+.SH EXAMPLES
+.nf
+djvu-select.py locate book.djvu \-\-page 2 \-\-line 2 \-\-word 3
+djvu-select.py highlight book.djvu new.djvu \-\-page 2 \-\-line 2\-3
+.fi
+.SH SEE ALSO
+.BR djvused (1),
+.BR djvmcvt (1)

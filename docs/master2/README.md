@@ -42,6 +42,8 @@ and links to the regression checks for the four earlier changes.
 
 See the [P2 work log](p2.md) for reproduction steps and platform coverage.
 
+The [P3 work log](p3.md) covers the nine feature requests and their tests.
+
 ## Stage 1. Build and packaging checks
 
 Use a clean checkout of `master2` and an empty build path without spaces. Keep external codec sources and local outputs out of the checkout when creating an archive. Automake includes the entire `win32` directory. The [Windows instructions](windows-build.md) cover Visual Studio, MinGW and the limits of cross-compilation.

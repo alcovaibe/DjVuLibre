@@ -6,7 +6,7 @@ github,sourceforge,status_at_source,source_updated_utc,area,master2_state,priori
 6,feature-requests/29,open,2012-11-08,viewer,external,,
 7,bugs/131,open,2012-11-08,xml,verified,P1,1dbf84948c8edeec8e936dec6dc1fd003603b8c0
 8,feature-requests/33,open,2012-11-08,viewer,external,,
-9,feature-requests/34,open,2012-11-08,annotations,partial,P3,
+9,feature-requests/34,open,2012-11-08,annotations,tested,P3,
 10,bugs/142,open,2012-11-08,cli,verified,P2,1dbf84948c8edeec8e936dec6dc1fd003603b8c0
 11,feature-requests/41,open,2015-12-04,viewer,external,,
 12,bugs/151,open,2012-11-08,xml,tested,P2,
