@@ -247,40 +247,8 @@ static byte donut_transform_pixel(byte *upper, byte *row, byte *lower)/*{{{*/
             }
         }
         break;/*}}}*/
-        case 2:/*{{{*/
-        {
-            int s = l + r;
-            if (s & 1)
-            {
-                /*   A1.
-                 *   1 0 - should be !A (2x2 square extermination)
-                 *   .0.
-                 */
-                if (l)
-                {
-                    if (u)
-                        return upper[-1] ? 0 : 1;
-                    else
-                        return lower[-1] ? 0 : 1;
-                }
-                else /* r */
-                {
-                    if (u)
-                        return upper[1] ? 0 : 1;
-                    else
-                        return lower[1] ? 0 : 1;
-                }
-            }
-            else
-            {
-                /*   .0.
-                 *   1 1 - surely should be 1 to preserve connection
-                 *   .0.
-                 */
-                return 1;
-            }
-        }
-        break;/*}}}*/
+        case 2:
+            return donut_two_neighbors(upper, lower, l, r, u);
         case 0: case 4:
             return 1; /* lone pixels are NOT omitted */
         default: assert(0); return 0;

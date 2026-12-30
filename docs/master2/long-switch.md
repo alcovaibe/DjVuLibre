@@ -57,3 +57,13 @@ two direct neighbors and the in-place transformation of a 7×7 glyph.
 c++ -std=c++98 -Wall -Wextra -Werror tests/master2/switch-frames.cpp -o "$BUILD/check-frames"
 "$BUILD/check-frames"
 ```
+
+## Reuse the JB2 connectivity rule when transforming pixels
+
+[frames.cpp, line 249](https://github.com/alcovaibe/DjVuLibre/blob/46a91b3e5d3cf64fc13afba5ad8c448d504fa407/tools/jb2cmp/frames.cpp#L249)
+repeated the 33-line decision in `donut_transform_pixel`. The white-center
+guard stays ahead of the common rule. The other degrees, scan order and
+rank calculation are unchanged. Repeat the preceding test. During this
+review all 19,683 three-color neighborhoods and all 65,536 binary 4×4
+glyphs matched 46a91b3. The two steps also matched in 16 byte comparisons
+of cjb2 output across two build profiles and four compression settings.
