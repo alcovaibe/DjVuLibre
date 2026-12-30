@@ -110,6 +110,37 @@ with tempfile.TemporaryDirectory() as work:
     assert outline("first.djvu") == ["bookmarks", ['"Start"', '"#3"']]
     print("PASS embedded outline after rename, nested and empty outlines, titles and links")
 
+    def image(path):
+        kind, dimensions, maximum, data = Path(path).read_bytes().split(b"\n", 3)
+        w, h = map(int, dimensions.split())
+        assert kind == b"P6" and maximum == b"255" and len(data) == 3*w*h
+        return w, h, data
+
+    run(helper, "crop", book, "word.ppm", *word)
+    run(helper, "crop", book, "top.ppm", "--page", "2", "--rect", "456,371,689,84", "--top")
+    run(helper, "crop", book, "hint.ppm", "--page", "2", "--rect", "456,4223,689,84,ef2929")
+    assert image("word.ppm") == image("top.ppm") == image("hint.ppm")
+    expected = run("ddjvu", "-format=ppm", "-page=2", "-1",
+                   "-segment=689x84+456+4223", book, "-")
+    assert Path("word.ppm").read_bytes() == expected
+    run(helper, "crop", book, "word.ppm", *word, fail=True)
+    assert Path("word.ppm").read_bytes() == expected
+    run(helper, "crop", book, "bad.ppm", *word, "--top", fail=True)
+    run(helper, "crop", book, "bad.ppm", "--page", "2", "--rect", "0,4677,20,2", fail=True)
+    assert not Path("bad.ppm").exists()
+    shutil.copyfile(book, "angles.djvu")
+    w, h, data = image("word.ppm")
+    assert (w, h) == (689, 84) and min(data) != max(data)
+    for turn in (1, 2, 3):
+        run("djvused", "-s", "-e", f"select 2; set-rotation {turn}", "angles.djvu")
+        name = f"r{turn}.ppm"
+        run(helper, "crop", "angles.djvu", name, *word)
+        data = b"".join(data[i:i+3] for x in reversed(range(w)) for y in range(h)
+                        for i in [3*(y*w+x)])
+        w, h = h, w
+        assert image(name) == (w, h, data), turn
+    print("PASS crop from OCR, top-left and highlight, four rotations and no overwrite")
+
     if args.gui:
         import tkinter as tk
         from types import SimpleNamespace
@@ -152,6 +183,9 @@ with tempfile.TemporaryDirectory() as work:
             viewer.load()
             viewer.mode.set("Word")
             click_word()
+        viewer.export("from-window.ppm")
+        assert image("from-window.ppm") == image("r3.ppm")
+        print("PASS Tk native-pixel region export")
         assert viewer.title.get() == "программе"
         viewer.title.set(note)
         viewer.add_bookmark("bookmarked.djvu")

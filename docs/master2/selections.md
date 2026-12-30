@@ -68,3 +68,25 @@ An absent parent fails. The destination is the physical page (`#2`
 here), without a file path or a precise scroll position. Moving the
 book keeps the link. A later page reorder may need new page targets.
 The editor checks both the saved outline and the local annotations.
+
+## Export an image region
+
+```sh
+djvu-select.py crop book.djvu area.ppm --page 2 --rect 456,4223,689,84,ef2929
+djvu-select.py crop book.djvu word.ppm --page 2 --line 2 --word 3
+djvu-select.py crop book.djvu top.ppm --page 2 --rect 456,371,689,84 --top
+```
+
+All three commands extract the same 689×84 region from the Russian manual.
+For a DjView link, copy the numeric page and the value of the highlight
+parameter. The optional final RGB color is ignored. The tool does not
+fetch the URL. The default origin is the lower left. Use `--top` for
+a top-left origin. Coordinates are always measured on the original
+unrotated page, before any viewer zoom.
+
+In the window, select text or drag a box, then click **Export region as
+PPM**. The output covers the bounding rectangle of all selected zones,
+including spaces between them. The program maps it to display orientation
+and calls `ddjvu -1 -segment` to render only the required native pixels.
+A quarter turn swaps width and height. The output excludes highlights
+and annotations. For scaled crops see [ddjvu examples](document-tools.md#crop-a-page--28).

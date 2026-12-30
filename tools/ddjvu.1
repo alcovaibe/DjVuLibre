@@ -272,6 +272,17 @@ sub-image is much faster than rendering the complete image.
 The output file will always have size
 .IR w x h 
 when this option is specified.
+For example, the DjView highlight coordinates
+.B 3600,2992,192,126,ef2929
+on an unrotated page give the following native-resolution command.
+.PP
+.nf
+ddjvu \-format=ppm \-page=1147 \-1 \-segment=192x126+3600+2992 book.djvu area.ppm
+.fi
+.PP
+The optional last field is a highlight color and does not tint the crop.
+For selections in original page coordinates, see
+.BR djvu-select (1).
 .TP
 .B "-pdftext"
 Add a searchable text layer to full pages selected with

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""View DjVu OCR selections and store page-local highlights in a new copy."""
+"""Select DjVu text or regions, save highlights and bookmarks, or export pixels."""
 import argparse
 import json
 import os
@@ -248,6 +248,36 @@ def rectangle(value, dims):
     return checked(tuple(map(int, fields)), dims)
 
 
+def crop(path, output, selection):
+    dims = size(path, selection["page"])
+    boxes = [checked(r, dims) for r in selection["rects"]]
+    if not boxes:
+        raise ValueError("Select an area to export")
+    left, bottom = min(r[0] for r in boxes), min(r[1] for r in boxes)
+    right = max(x+w for x, y, w, h in boxes)
+    top = max(y+h for x, y, w, h in boxes)
+    x, y, w, h = rotated((left, bottom, right-left, top-bottom), dims)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        result = Path(tmp).resolve() / "region.ppm"
+        command("ddjvu", "-format=ppm", "-1", f"-page={selection['page']}",
+                f"-segment={w}x{h}+{x}+{y}", path.resolve(), result)
+        with result.open("rb") as stream:
+            if (stream.readline().strip() != b"P6" or
+                    stream.readline().split() != [str(w).encode(), str(h).encode()] or
+                    stream.readline().strip() != b"255" or
+                    result.stat().st_size != stream.tell() + 3*w*h):
+                raise ValueError("Unexpected image size from ddjvu")
+        os.link(result, output)
+
+
+def crop_box(value, dims, from_top):
+    fields = value.split(",")
+    if len(fields) == 5 and re.fullmatch(r"#?[a-fA-F0-9]{6}", fields[-1]):
+        fields.pop()
+    x, y, w, h = rectangle(",".join(fields), dims)
+    return (x, dims[1]-y-h if from_top else y, w, h)
+
+
 class Viewer:
     """A single page editor. All model coordinates stay in original page pixels."""
 
@@ -298,6 +328,8 @@ class Viewer:
         for action in ("Add", "Update", "Delete"):
             ttk.Button(side, text=action + " and save as…",
                        command=lambda a=action: self.attempt(lambda: self.write(a))).pack(fill="x")
+        ttk.Button(side, text="Export region as PPM…",
+                   command=lambda: self.attempt(self.export)).pack(fill="x")
         self.title = tk.StringVar()
         ttk.Label(side, text="Bookmark title").pack(anchor="w", pady=(12, 0))
         ttk.Entry(side, textvariable=self.title).pack(fill="x")
@@ -409,6 +441,14 @@ class Viewer:
         self.choose([checked(rect(z), self.dims) for z in chosen],
                     " ".join(map(content, chosen)), None)
 
+    def export(self, output=None):
+        from tkinter import filedialog
+        if not self.selection["rects"] or self.page.get() != self.number:
+            raise ValueError("Select an area on the current page first")
+        output = output or filedialog.asksaveasfilename(parent=self.root, defaultextension=".ppm")
+        if output:
+            crop(self.path, Path(output), self.selection)
+
     def add_bookmark(self, output=None):
         from tkinter import filedialog
         if self.page.get() != self.number:
@@ -452,11 +492,11 @@ def view(path, page):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("locate", "highlight", "view", "list", "edit", "remove", "bookmark"):
+    for name in ("locate", "highlight", "view", "list", "edit", "remove", "bookmark", "crop"):
         sub = commands.add_parser(name)
         sub.add_argument("input", type=Path)
         sub.add_argument("--page", type=int, required=name != "view", default=1)
-        if name in ("highlight", "edit", "remove", "bookmark"):
+        if name in ("highlight", "edit", "remove", "bookmark", "crop"):
             sub.add_argument("output", type=Path)
         if name in ("highlight", "edit"):
             sub.add_argument("--comment")
@@ -467,7 +507,9 @@ def main():
         if name == "bookmark":
             sub.add_argument("--title")
             sub.add_argument("--parent", help="one-based outline path, e.g. 1.2")
-        if name in ("locate", "highlight", "bookmark"):
+        if name == "crop":
+            sub.add_argument("--top", action="store_true", help="measure --rect y from the top")
+        if name in ("locate", "highlight", "bookmark", "crop"):
             sub.add_argument("--column")
             sub.add_argument("--line")
             sub.add_argument("--word")
@@ -488,6 +530,8 @@ def main():
             result = marks(forms(read(args.input if args.action == "list" else args.output,
                                       "print-ant", args.page)))
         else:
+            if args.action == "crop" and args.top and args.rect is None:
+                raise ValueError("--top requires --rect")
             if (args.action == "bookmark" and args.title is not None and
                     all(v is None for v in (args.line, args.column, args.word, args.rect))):
                 size(args.input, args.page)
@@ -497,9 +541,15 @@ def main():
             else:
                 if any(x is not None for x in (args.line, args.column, args.word)):
                     raise ValueError("Choose either --rect or OCR")
-                box = rectangle(args.rect, size(args.input, args.page))
+                dims = size(args.input, args.page)
+                if args.action == "crop":
+                    box = crop_box(args.rect, dims, args.top)
+                else:
+                    box = rectangle(args.rect, dims)
                 result = {"page": args.page, "rects": [box], "text": ""}
-            if args.action == "bookmark":
+            if args.action == "crop":
+                crop(args.input, args.output, result)
+            elif args.action == "bookmark":
                 bookmark(args.input, args.output, result, args.title, args.parent)
                 result["title"] = result["text"] if args.title is None else args.title
             elif args.action == "highlight":

@@ -57,6 +57,10 @@ The workflow uses the command line and adds no DjView interface controls.
 
 ## Crop a page · [#28](https://github.com/alcovaibe/DjVuLibre/issues/28)
 
+For a DjView highlight, OCR selection or mouse drag use the
+[region export](selections.md#export-an-image-region). The equivalent
+lower-level commands for native or scaled pixels are shown below.
+
 ```sh
 ddjvu -format=pgm -page=1 -1 -segment=192x126+361+2992 book.djvu native.pgm
 ddjvu -format=pgm -page=1 -scale=150 -segment=192x126+180+520 book.djvu scaled.pgm
