@@ -140,6 +140,8 @@ sandbox. Its limits apply independently of the [library checks](p0.md).
 
 ## Local static analysis
 
+See the [dependency review](dependencies.md) for the first seven classes and the remaining coupling.
+
 See the [field grouping review](field-groups.md) for the seven large types, tests and compatibility notes.
 
 See the [long switch review](long-switch.md) for the follow-up to the 11 CodeQL recommendations and the regression checks.
