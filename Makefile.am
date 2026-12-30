@@ -51,6 +51,8 @@ EXTRA_DIST += docs/master2/windows-releases.md
 
 EXTRA_DIST += tests/master2/reduction.py
 
+EXTRA_DIST += docs/master2/pdf-bookmarks.md tests/master2/pdf-bookmarks.py
+
 check_PROGRAMS = tests/master2/decoder-limits
 tests_master2_decoder_limits_SOURCES = tests/master2/decoder-limits.cpp
 tests_master2_decoder_limits_CPPFLAGS = -I$(top_srcdir)/libdjvu $(JPEG_CFLAGS)

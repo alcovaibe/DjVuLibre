@@ -190,6 +190,23 @@ PDF file contains a hidden text layer that
 is not recognized by Ghostscript and therefore
 not passed to the djvudigital backend.
 .TP
+.B "--recover-bookmarks"
+Rebuild the outline from local destinations in an uncompressed PDF input.
+A missing view coordinate, including a missing top parameter for /FitH,
+does not discard a known page. The program resolves page references,
+named destinations and local GoTo links. It ignores remote actions and
+unresolved targets, promoting their valid children in document order.
+Only page numbers are transferred. This option replaces the generated
+outline and requires a new output path and temporary space for the
+separated stream and DjVu copies. It is incompatible with
+.BR --sepfile .
+It requires Python 3, pypdf 6 and
+.BR djvused .
+To recover bookmarks from a PDF and an existing conversion with identical
+page order, run
+.BR "djvu-bookmarks.py input.pdf converted.djvu new.djvu" .
+The helper refuses unequal page counts or a PDF with no usable local bookmarks.
+.TP
 .BI "--sepfile"
 Produces a separated data file instead of a DjVu file. Program
 .BR csepdjvu 

@@ -247,6 +247,7 @@ run=
 sepfile=
 popplertext=0
 popplermeta=0
+recovermarks=
 
 for n
 do
@@ -331,6 +332,9 @@ do
             gsarg1="-f $djvutext"
           fi
           csepargs="$csepargs -t"
+          ;;
+      --recover-bookmarks)
+          recovermarks=yes
           ;;
       --poppler=*)
           for arg in `getargs $n` ; do
@@ -417,6 +421,29 @@ then
     fi
 fi
 
+# Keep intermediate output private until the recovered outline has been read back.
+if [ -n "$recovermarks" ]
+then
+    case "$infile" in
+      *.gz|*.GZ) usage ;;
+    esac
+    if [ -n "$sepfile" ] || [ -z "$djvused" ]; then
+        echo "djvudigital: --recover-bookmarks needs djvused and DjVu output" >&2
+        exit 10
+    fi
+    if [ -e "$outfile" ] || [ -L "$outfile" ]; then
+        echo "djvudigital: refusing to replace $outfile" >&2
+        exit 10
+    fi
+    bookmarks="$(dirname "$0")/djvu-bookmarks.py"
+    if [ ! -x "$bookmarks" ]; then
+        echo "djvudigital: missing djvu-bookmarks.py beside djvudigital" >&2
+        exit 10
+    fi
+    destination=$outfile
+    outfile="$tempdir/generated.djvu"
+fi
+
 # Step 5 -- execute command
 
 if [ "$csepverbosity" != "" -o "$gsverbosity" != "-q" ] 
@@ -427,6 +454,9 @@ fi
 if [ "$sepfile" = "yes" ] 
 then
   backend="$outfile"
+elif [ -n "$recovermarks" ]
+then
+  backend="$tempdir/generated.sep"
 else
   backend="| '$csepdjvu' -d $dpi"
   backend="$backend $csepverbosity $csepargs - '$outfile'"
@@ -458,6 +488,15 @@ case "$infile" in
         fi
         ;;
 esac
+gsstatus=$?
+if [ -n "$recovermarks" ]; then
+    [ "$gsstatus" -eq 0 ] || exit "$gsstatus"
+    # Split the requested csepdjvu switches, without expanding filename patterns.
+    set -f
+    # shellcheck disable=SC2086
+    $run "$csepdjvu" -d "$dpi" $csepverbosity $csepargs "$backend" "$outfile" || exit $?
+    set +f
+fi
 
 
 # Step 6 -- Postprocess djvu file with metadata/text found by poppler
@@ -700,5 +739,10 @@ EOF
     fi
     
     # execute dsed script
-    $run "$djvused" $dsedverbosity -f "$dsedscript" -s "$outfile"
+    $run "$djvused" $dsedverbosity -f "$dsedscript" -s "$outfile" || exit $?
+fi
+
+# Step 7 -- optional local PDF bookmarks, after any Poppler edits
+if [ -n "$recovermarks" ]; then
+    DJVUSED="$djvused" $run "$bookmarks" -- "$infile" "$outfile" "$destination"
 fi
