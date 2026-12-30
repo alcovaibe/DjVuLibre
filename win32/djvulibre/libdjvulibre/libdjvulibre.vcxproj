@@ -133,7 +133,6 @@
     <ClCompile Include="..\..\..\libdjvu\GSmartPointer.cpp" />
     <ClCompile Include="..\..\..\libdjvu\GString.cpp" />
     <ClCompile Include="..\..\..\libdjvu\GThreads.cpp" />
-    <ClCompile Include="..\..\..\libdjvu\GUnicode.cpp" />
     <ClCompile Include="..\..\..\libdjvu\GURL.cpp" />
     <ClCompile Include="..\..\..\libdjvu\IFFByteStream.cpp" />
     <ClCompile Include="..\..\..\libdjvu\IW44EncodeCodec.cpp" />

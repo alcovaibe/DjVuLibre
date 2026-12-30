@@ -141,9 +141,6 @@
     <ClCompile Include="..\..\..\libdjvu\GThreads.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="..\..\..\libdjvu\GUnicode.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="..\..\..\libdjvu\GURL.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

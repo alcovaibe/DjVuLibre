@@ -892,22 +892,6 @@ GStringRep::Native::is_valid(void) const
   return retval;
 }
 
-// These are dummy functions.
-void 
-GStringRep::set_remainder(void const * const, const unsigned int,
-  const EncodeType) {}
-void 
-GStringRep::set_remainder(void const * const, const unsigned int,
-  const GP<GStringRep> &encoding) {}
-void
-GStringRep::set_remainder( const GP<GStringRep::Unicode> &) {}
-
-GP<GStringRep::Unicode>
-GStringRep::get_remainder( void ) const
-{
-  return 0;
-}
-
 GNativeString::GNativeString(const char dat)
 {
   init(GStringRep::Native::create(&dat,0,1));

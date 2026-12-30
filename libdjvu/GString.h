@@ -162,15 +162,10 @@ class GNativeString;
 class DJVUAPI GStringRep : public GPEnabled
 {
 public:
-  enum EncodeType { XUCS4, XUCS4BE, XUCS4LE, XUCS4_2143, XUCS4_3412,
-    XUTF16, XUTF16BE, XUTF16LE, XUTF8, XEBCDIC, XOTHER } ;
-
   enum EscapeMode { UNKNOWN_ESCAPED=0,  IS_ESCAPED=1, NOT_ESCAPED=2 };
 
   class UTF8;
   friend class UTF8;
-  class Unicode;
-  friend class Unicode;
 
   class ChangeLocale;
 #if HAS_WCHAR
@@ -352,14 +347,6 @@ protected:
   static bool giswlower(const unsigned long w);
   static unsigned long gtowupper(const unsigned long w);
   static unsigned long gtowlower(const unsigned long w);
-
-  virtual void set_remainder( void const * const buf, const unsigned int size,
-    const EncodeType encodetype);
-  virtual void set_remainder( void const * const buf, const unsigned int size,
-    const GP<GStringRep> &encoding );
-  virtual void set_remainder ( const GP<Unicode> &remainder );
-
-  virtual GP<Unicode> get_remainder( void ) const;
 
 public:
   /* Returns a copy of this string with characters used in XML with
@@ -910,17 +897,6 @@ public:
       this function appends character #ch# to the end of the string. */
   void setat(const int n, const char ch);
 public:
-  typedef enum GStringRep::EncodeType EncodeType;
-  static GUTF8String create(void const * const buf,
-    const unsigned int size,
-    const EncodeType encodetype, const GUTF8String &encoding);
-  static GUTF8String create( void const * const buf,
-    unsigned int size, const EncodeType encodetype );
-  static GUTF8String create( void const * const buf,
-    const unsigned int size, const GUTF8String &encoding );
-  static GUTF8String create( void const * const buf,
-    const unsigned int size, const GP<GStringRep::Unicode> &remainder);
-  GP<GStringRep::Unicode> get_remainder(void) const;
   static GUTF8String create( const char *buf, const unsigned int bufsize );
   static GUTF8String create( const uint16_t *buf, const unsigned int bufsize );
   static GUTF8String create( const uint32_t *buf, const unsigned int bufsize );
@@ -1154,15 +1130,6 @@ GUTF8String::vformat(const GUTF8String &fmt, va_list &args)
 inline GUTF8String
 GUTF8String::toEscaped( const bool tosevenbit ) const
 { return ptr?GUTF8String((*this)->toEscaped(tosevenbit)):(*this); }
-
-inline GP<GStringRep::Unicode> 
-GUTF8String::get_remainder(void) const
-{
-  GP<GStringRep::Unicode> retval;
-  if(ptr)
-    retval=((*this)->get_remainder());
-  return retval;
-}
 
 inline
 GUTF8String::GUTF8String(const GNativeString &str)

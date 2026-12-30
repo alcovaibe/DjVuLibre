@@ -123,20 +123,18 @@ class UnicodeByteStream : public ByteStream
 {
 protected:
   UnicodeByteStream(const UnicodeByteStream &bs);
-  UnicodeByteStream(GP<ByteStream> bs,
-    const GStringRep::EncodeType encodetype=GStringRep::XUTF8);
+  UnicodeByteStream(GP<ByteStream> bs);
 public:
   /** Constructs an UnicodeByteStream object attached to ByteStream #bs#.
       Any ByteStream can be used when reading an XML file.  Writing
       an XML file however requires a seekable ByteStream. */
-  static GP<UnicodeByteStream> create(GP<ByteStream> bs,
-    const GStringRep::EncodeType encodetype=GStringRep::XUTF8)
-  { return new UnicodeByteStream(bs,encodetype); }
+  static GP<UnicodeByteStream> create(GP<ByteStream> bs)
+  { return new UnicodeByteStream(bs); }
 
   // --- BYTESTREAM INTERFACE
   ~UnicodeByteStream();
-  /// Sets the encoding type and seek's to position 0.
-  void set_encodetype(const GStringRep::EncodeType et=GStringRep::XUTF8);
+  /// Checks the declared encoding and seek's to position 0.
+  /// Only UTF-8 (and the ASCII subset) is accepted.
   void set_encoding(const GUTF8String &encoding);
   /// Simmular to fgets(), except read aheads effect the tell() position.
   virtual GUTF8String gets(size_t const t=0,unsigned long const stopat='\n',bool const inclusive=true); 
