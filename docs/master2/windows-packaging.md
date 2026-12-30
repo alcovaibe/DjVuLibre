@@ -1,5 +1,8 @@
 # Windows package acceptance and release notes
 
+See the [Windows release notes and download inventory](windows-releases.md)
+for historical versions, checksums and the 2020 PDF export question.
+
 [Issue 43](https://github.com/alcovaibe/DjVuLibre/issues/43) describes files
 left behind after uninstalling DjVuLibre 3.5.28 with DjView 4.12 on Windows 10.
 The historical installer depended on a particular NSIS log format. The

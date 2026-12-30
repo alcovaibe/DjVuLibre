@@ -32,7 +32,7 @@ github,sourceforge,status_at_source,source_updated_utc,area,master2_state,priori
 32,feature-requests/98,open,2020-08-25,conversion,tested,P2,
 33,feature-requests/99,open,2020-08-25,viewer,external,,
 34,feature-requests/100,open,2020-12-03,viewer,external,,
-35,feature-requests/101,open,2020-12-17,packaging,partial,P2,
+35,feature-requests/101,open,2020-12-17,packaging,documented,P2,
 36,feature-requests/102,open,2021-03-08,packaging,external,,
 37,patches/42,accepted,2021-07-11,viewer,external,,
 38,patches/43,open,2021-06-07,cli,tested,P2,
