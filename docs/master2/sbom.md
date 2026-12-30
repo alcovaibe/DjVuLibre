@@ -57,3 +57,6 @@ inventory is not a complete dependency declaration. For each actual build:
 The script has no automatic severity-based patch or issue publication.
 A match needs triage; zero matches do not establish security. The scanner
 does not replace CodeQL, runtime regression tests or human dependency review.
+
+The configuration was tested with mock Syft/Grype commands, including
+empty-inventory rejection. No real SBOM or advisory scan was run for this change.

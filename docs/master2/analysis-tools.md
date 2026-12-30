@@ -108,6 +108,20 @@ codeql database analyze "$work/db" "$work/source/tests/master2/quality.qls" \
   --format=sarifv2.1.0 --output="$work/quality.sarif" --threads=4
 ```
 
+### Security-extended profile
+
+The existing local driver builds one CodeQL database and runs the quality
+and official security-extended suites separately. Use the same reviewed
+CodeQL bundle and a new private output path:
+
+```sh
+python3 tests/master2/analyze.py "$work/security-ql" --only codeql -j 2
+```
+
+Keep security.sarif local, review any results independently, and record
+the actual revision and scope. No hosted scan, workflow or public report
+is required. A successful quality analysis is not a security scan result.
+
 ## Migration checks
 
 On [1a542b9](https://github.com/alcovaibe/DjVuLibre/commit/1a542b977c4169a5a0ce1b0fe50959eaff83f47a),

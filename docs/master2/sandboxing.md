@@ -48,3 +48,7 @@ trusted reader; check exit status and exact output. Test with a benign
 fixture and an intentionally small wall/CPU/memory budget. Confirm
 namespace setup failure terminates without an unisolated invocation.
 These checks are not a substitute for the full regression suite.
+
+The restricted development host had Bubblewrap 0.12.0, but opening the
+private network namespace failed with a permission error. The configuration
+unit tests passed; end-to-end isolated decoding still requires a capable host.

@@ -13,7 +13,7 @@ The [driver](../../tests/master2/sanitizers.py) supports GCC and Clang on
 Linux. It creates a separate source snapshot, instruments C and C++ and
 links with the selected compiler. Its default full build uses the configured
 local codecs. For the private codec prefix follow [codecs.md](codecs.md)
-and pass the matching CPPFLAGS, LDFLAGS and LD_LIBRARY_PATH. Codec libraries
+and pass `--codec-prefix "$codecs"` to require the pinned profile. Codec libraries
 are not instrumented just by instrumenting DjVuLibre; instrument those
 in a separate dependency build if coverage is required.
 
@@ -46,3 +46,10 @@ ship or replace release packages with instrumented builds. Native Windows,
 Android, all-page installed tests, optional dependency instrumentation and
 ABI/release verification remain separate gates. Passing the suite is not
 proof that all inputs are secure.
+
+## Configuration validation
+
+The mock configuration tests passed. On the restricted Linux development host,
+GCC 14.2 compiled the C toolchain probes, but LeakSanitizer could not run
+under the host restrictions (both profiles exited nonzero). No complete
+instrumented DjVuLibre build or regression run was verified there.

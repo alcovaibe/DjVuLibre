@@ -34,6 +34,7 @@ def main():
     parser.add_argument('output', type=Path, help='new private path outside source tree')
     parser.add_argument('--mode', choices=MODES, default='asan-ubsan')
     parser.add_argument('--profile', choices=('full', 'small'), default='full')
+    parser.add_argument('--codec-prefix', type=Path, help='trusted private pinned codec installation (full only)')
     parser.add_argument('-j', '--jobs', type=int, default=2)
     parser.add_argument('--probe', action='store_true', help='only check compiler/runtime on benign C and C++ programs')
     args = parser.parse_args()
@@ -45,7 +46,15 @@ def main():
     if not args.probe:
         if git('branch', '--show-current') != 'master2' or git('status', '--porcelain', '-uno'):
             parser.error('use a clean committed master2 checkout')
+    codecs = args.codec_prefix.resolve() if args.codec_prefix else None
+    if codecs and (args.profile != 'full' or args.probe or not codecs.is_dir() or ' ' in str(codecs)):
+        parser.error('codec prefix requires a full build and a trusted directory without spaces')
     env = os.environ.copy()
+    if codecs:
+        env['CPPFLAGS'] = env.get('CPPFLAGS', '') + f' -I{codecs}/include'
+        env['LDFLAGS'] = env.get('LDFLAGS', '') + f' -L{codecs}/lib'
+        env['LD_LIBRARY_PATH'] = os.pathsep.join(filter(None, (str(codecs / 'lib'),
+                                                               env.get('LD_LIBRARY_PATH'))))
     # Do not silently inherit sanitizer suppressions or preload tools.
     env.pop('LD_PRELOAD', None)
     cc, cxx = (env.get('CC', 'cc'), env.get('CXX', 'c++'))
@@ -66,6 +75,8 @@ def main():
                'compiler': cc, 'cxx': cxx, 'flags': flags,
                'scope': 'toolchain-only' if args.probe else 'make check',
                'status': 'failed'}
+    if codecs:
+        summary['codec_prefix'] = str(codecs)
     if not args.probe:
         summary['commit'] = git('rev-parse', 'HEAD')
     try:
@@ -84,6 +95,8 @@ def main():
             run(['git', 'archive', '-o', archive, 'HEAD'], ROOT, env, out / 'archive.log')
             run(['tar', '-xf', archive, '-C', src], out, env, out / 'extract.log')
             options = ['--prefix=' + str(out / 'install')]
+            if codecs:
+                options += ['--enable-pinned-codecs', f'--with-jpeg={codecs}', f'--with-tiff={codecs}']
             if args.profile == 'small':
                 options += ['--without-jpeg', '--without-tiff', '--disable-xmltools',
                             '--disable-desktopfiles', '--disable-shared', '--enable-static']

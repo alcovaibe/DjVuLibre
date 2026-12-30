@@ -158,6 +158,19 @@ sandbox. Its limits apply independently of the [library checks](p0.md).
 For optional namespace isolation, see [the Linux sandbox reader](sandboxing.md).
 It fails closed when the host does not support the required namespaces.
 
+## Security checks before release
+
+In addition to the CodeQL security-extended profile, use separate sanitizer
+builds, staged dependency inventory and advisory review, and isolated
+reader integration tests. These are local optional developer tools; they
+require no Daybreak account, CI workflow or hosted report upload. The
+configuration unit tests exercise the command construction and failure
+handling with mock tools, not real library security coverage:
+
+```sh
+python3 tests/master2/security-tools-test.py
+```
+
 ## Local sanitizer builds
 
 Use the [ASan, UBSan and LSan driver](sanitizers.md) in a separate Linux build.
