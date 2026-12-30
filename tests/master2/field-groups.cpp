@@ -9,6 +9,9 @@
 #include "GBitmap.h"
 #include "DjVuDocument.h"
 #include "GURL.h"
+#include "DjVuImage.h"
+#include "DjVuFile.h"
+#include "DjVuInfo.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -162,6 +165,26 @@ static void document(const char *path)
   puts("PASS document initialization and page addresses");
 }
 
+static void page_files(const char *path)
+{
+  GP<DjVuDocument> doc = DjVuDocument::create(GURL::Filename::UTF8(path));
+  doc->wait_for_complete_init();
+  for (int page = 1; page >= 0; --page)
+    {
+      GP<DjVuImage> image = doc->get_page(page);
+      check(!!image, "Synchronous page decode");
+      GP<DjVuFile> file = image->get_djvu_file();
+      check(file && file->is_decode_ok() && file->is_data_present() &&
+            file->get_url() == doc->page_to_url(page), "Page file state");
+      check(file->info && file->info->width == image->get_width() &&
+            file->info->height == image->get_height(), "Public page information");
+      file->set_modified(true);
+      check(file->is_modified(), "File modification flag");
+      file->set_modified(false);
+    }
+  puts("PASS page file state and public dimensions");
+}
+
 int main(int argc, char **argv)
 {
   G_TRY
@@ -172,7 +195,10 @@ int main(int argc, char **argv)
       zp_roundtrip();
       jb2_roundtrip();
       if (argc == 2)
-        document(argv[1]);
+        {
+          document(argv[1]);
+          page_files(argv[1]);
+        }
     }
   G_CATCH(ex)
     {

@@ -580,7 +580,7 @@ public:
       //@}
 
       // Internal. Used by DjVuDocument
-   GP<DataPool>		get_init_data_pool(void) const { return data_pool; };
+   GP<DataPool>		get_init_data_pool(void) const { return state.source.data_pool; };
 
       // Internal. Used by DjVuDocument. May block for data.
    void			move(const GURL & dir_url);
@@ -615,29 +615,47 @@ public:
    static void set_decode_codec(GP<GPixmap> (*codec)(ByteStream &bs));
 
 protected:
-   GURL			url;
-   GP<DataPool>		data_pool;
+   // The decoded components above stay directly accessible. Keep input,
+   // synchronization and decode lifetimes separate from those components.
+   struct {
+      struct {
+         GURL url;
+         GP<DataPool> data_pool;
+      } source;
 
-   GPList<DjVuFile>	inc_files_list;
-   GCriticalSection	inc_files_lock;
-   GCriticalSection	anno_lock;
-   GCriticalSection	text_lock;
-   GCriticalSection	meta_lock;
-   ErrorRecoveryAction	recover_errors;
-   bool			verbose_eof;
-   int			chunks_number;
+      struct {
+         GPList<DjVuFile> files;
+         GCriticalSection lock;
+      } includes;
+
+      GCriticalSection anno_lock;
+      GCriticalSection text_lock;
+      GCriticalSection meta_lock;
+      ErrorRecoveryAction recover_errors;
+      bool verbose_eof;
+      int chunks_number;
+
+   private:
+      friend class DjVuFile;
+      bool initialized;
+      GSafeFlags flags;
+
+      // The decoder works on its own stream and holds a reference until
+      // static_decode_func completes.
+      struct {
+         GThread *thread;
+         GP<DataPool> data_pool;
+         GP<DjVuFile> life_saver;
+      } decoder;
+
+      // Decode notifications and the waiters they wake.
+      struct {
+         GP<DjVuPort> simple_port;
+         GMonitor chunk_mon, finish_mon;
+      } events;
+   } state;
+
 private:
-   bool                 initialized;
-   GSafeFlags		flags;
-
-   GThread		* decode_thread;
-   GP<DataPool>		decode_data_pool;
-   GP<DjVuFile>		decode_life_saver;
-
-   GP<DjVuPort>		simple_port;
-
-   GMonitor		chunk_mon, finish_mon;
-
       // Functions called when the decoding thread starts
    static void	static_decode_func(void *);
    void	decode_func(void);
@@ -693,101 +711,101 @@ private: // dummy stuff
 inline long
 DjVuFile::get_flags(void) const
 {
-   return flags;
+   return state.flags;
 }
 
 inline GSafeFlags &
 DjVuFile::get_safe_flags(void)
 {
-   return flags;
+   return state.flags;
 }
 
 inline bool
 DjVuFile::is_decoding(void) const
 {
-   return (flags & DECODING)!=0;
+   return (state.flags & DECODING)!=0;
 }
 
 inline bool
 DjVuFile::is_decode_ok(void) const
 {
-   return (flags & DECODE_OK)!=0;
+   return (state.flags & DECODE_OK)!=0;
 }
 
 inline bool
 DjVuFile::is_decode_failed(void) const
 {
-   return (flags & DECODE_FAILED)!=0;
+   return (state.flags & DECODE_FAILED)!=0;
 }
 
 inline bool
 DjVuFile::is_decode_stopped(void) const
 {
-   return (flags & DECODE_STOPPED)!=0;
+   return (state.flags & DECODE_STOPPED)!=0;
 }
 
 inline bool
 DjVuFile::is_data_present(void) const
 {
-   return (flags & DATA_PRESENT)!=0;
+   return (state.flags & DATA_PRESENT)!=0;
 }
 
 inline bool
 DjVuFile::is_all_data_present(void) const
 {
-   return (flags & ALL_DATA_PRESENT)!=0;
+   return (state.flags & ALL_DATA_PRESENT)!=0;
 }
 
 inline bool
 DjVuFile::are_incl_files_created(void) const
 {
-   return (flags & INCL_FILES_CREATED)!=0;
+   return (state.flags & INCL_FILES_CREATED)!=0;
 }
 
 inline bool
 DjVuFile::is_modified(void) const
 {
-   return (flags & MODIFIED)!=0;
+   return (state.flags & MODIFIED)!=0;
 }
 
 inline void
 DjVuFile::set_modified(bool m)
 {
-  flags=m ? (flags | MODIFIED) : (flags & ~MODIFIED);
+  state.flags=m ? (state.flags | MODIFIED) : (state.flags & ~MODIFIED);
 }
 
 inline bool
 DjVuFile::needs_compression(void) const
 {
-   return (flags & NEEDS_COMPRESSION)!=0;
+   return (state.flags & NEEDS_COMPRESSION)!=0;
 }
 
 inline void
 DjVuFile::set_needs_compression(bool m)
 {
-   if (m) flags=flags | NEEDS_COMPRESSION;
-   else flags=flags & ~NEEDS_COMPRESSION;
+   if (m) state.flags=state.flags | NEEDS_COMPRESSION;
+   else state.flags=state.flags & ~NEEDS_COMPRESSION;
 }
 
 inline bool
 DjVuFile::can_compress(void) const
 {
-   return (flags & CAN_COMPRESS)!=0;
+   return (state.flags & CAN_COMPRESS)!=0;
 }
 
 inline void
 DjVuFile::set_can_compress(bool m)
 {
    if (m)
-     flags=flags | CAN_COMPRESS;
+     state.flags=state.flags | CAN_COMPRESS;
    else
-     flags=flags & ~CAN_COMPRESS;
+     state.flags=state.flags & ~CAN_COMPRESS;
 }
 
 inline void
 DjVuFile::disable_standard_port(void)
 {
-   simple_port=0;
+   state.events.simple_port=0;
 }
 
 inline bool
@@ -810,21 +828,21 @@ DjVuFile::wait_for_finish(void)
 inline GURL
 DjVuFile::get_url(void) const
 {
-   return url;
+   return state.source.url;
 }
 
 inline void
 DjVuFile::set_verbose_eof
 (const bool verbose)
 {
-  verbose_eof=verbose;
+  state.verbose_eof=verbose;
 }
 
 inline void
 DjVuFile::set_recover_errors
 (const ErrorRecoveryAction action)
 {
-  recover_errors=action;
+  state.recover_errors=action;
 }
 
 //@}

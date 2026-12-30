@@ -75,7 +75,7 @@ EXTRA_DIST += tests/master2/switch-ddjvu.py
 
 EXTRA_DIST += tests/master2/switch-tiff.py tests/master2/switch-tiff.c
 
-EXTRA_DIST += docs/master2/field-groups.md
+EXTRA_DIST += docs/master2/field-groups.md tests/master2/field-layout.py
 
 check_PROGRAMS = tests/master2/decoder-limits tests/master2/field-groups
 tests_master2_field_groups_SOURCES = tests/master2/field-groups.cpp

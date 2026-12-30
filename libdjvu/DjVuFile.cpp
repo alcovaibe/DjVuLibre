@@ -154,15 +154,19 @@ private:
 
 
 DjVuFile::DjVuFile()
-: file_size(0), recover_errors(ABORT), verbose_eof(false), chunks_number(-1),
-  initialized(false), decode_thread(0)
+  : file_size(0)
 {
+  state.recover_errors = ABORT;
+  state.verbose_eof = false;
+  state.chunks_number = -1;
+  state.initialized = false;
+  state.decoder.thread = 0;
 }
 
 void
 DjVuFile::check() const
 {
-  if (!initialized)
+  if (!state.initialized)
     G_THROW( ERR_MSG("DjVuFile.not_init") );
 }
 
@@ -185,28 +189,28 @@ DjVuFile::init(const GP<ByteStream> & str)
   DEBUG_MSG("DjVuFile::DjVuFile(): ByteStream constructor\n");
   DEBUG_MAKE_INDENT(3);
   
-  if (initialized)
+  if (state.initialized)
     G_THROW( ERR_MSG("DjVuFile.2nd_init") );
   if (!get_count())
     G_THROW( ERR_MSG("DjVuFile.not_secured") );
   
   file_size=0;
-  decode_thread=0;
+  state.decoder.thread=0;
   
   // Read the data from the stream
-  data_pool=DataPool::create(str);
+  state.source.data_pool=DataPool::create(str);
   
   // Construct some dummy URL
   GUTF8String buffer;
   buffer.format("djvufile:/%p.djvu", this);
   DEBUG_MSG("DjVuFile::DjVuFile(): url is "<<(const char *)buffer<<"\n");
-  url=GURL::UTF8(buffer);
+  state.source.url=GURL::UTF8(buffer);
   
   // Set it here because trigger will call other DjVuFile's functions
-  initialized=true;
+  state.initialized=true;
   
   // Add (basically - call) the trigger
-  data_pool->add_trigger(-1, static_trigger_cb, this);
+  state.source.data_pool->add_trigger(-1, static_trigger_cb, this);
 }
 
 GP<DjVuFile>
@@ -228,32 +232,32 @@ DjVuFile::init(const GURL & xurl, GP<DjVuPort> port)
   DEBUG_MSG("DjVuFile::init(): url='" << xurl << "'\n");
   DEBUG_MAKE_INDENT(3);
   
-  if (initialized)
+  if (state.initialized)
     G_THROW( ERR_MSG("DjVuFile.2nd_init") );
   if (!get_count())
     G_THROW( ERR_MSG("DjVuFile.not_secured") );
   if (xurl.is_empty())
     G_THROW( ERR_MSG("DjVuFile.empty_URL") );
   
-  url = xurl;
-  DEBUG_MSG("DjVuFile::DjVuFile(): url is "<<(const char *)url<<"\n");
+  state.source.url = xurl;
+  DEBUG_MSG("DjVuFile::DjVuFile(): url is "<<(const char *)state.source.url<<"\n");
   file_size=0;
-  decode_thread=0;
+  state.decoder.thread=0;
   
   DjVuPortcaster * pcaster=get_portcaster();
   
   // We need it 'cause we're waiting for our own termination in stop_decode()
   pcaster->add_route(this, this);
   if (!port)
-    port = simple_port = new DjVuSimplePort();
+    port = state.events.simple_port = new DjVuSimplePort();
   pcaster->add_route(this, port);
   
   // Set it here because trigger will call other DjVuFile's functions
-  initialized=true;
+  state.initialized=true;
   
-  if (!(data_pool=DataPool::create(pcaster->request_data(this, url))))
-    G_THROW( ERR_MSG("DjVuFile.no_data") "\t"+url.get_string());
-  data_pool->add_trigger(-1, static_trigger_cb, this);
+  if (!(state.source.data_pool=DataPool::create(pcaster->request_data(this, state.source.url))))
+    G_THROW( ERR_MSG("DjVuFile.no_data") "\t"+state.source.url.get_string());
+  state.source.data_pool->add_trigger(-1, static_trigger_cb, this);
 }
 
 DjVuFile::~DjVuFile(void)
@@ -267,19 +271,19 @@ DjVuFile::~DjVuFile(void)
   
   // Unregister the trigger (we don't want it to be called and attempt
   // to access the destroyed object)
-  if (data_pool)
-    data_pool->del_trigger(static_trigger_cb, this);
+  if (state.source.data_pool)
+    state.source.data_pool->del_trigger(static_trigger_cb, this);
   
   // We don't have to wait for decoding to finish here. It's already
   // finished (we know it because there is a "life saver" in the
   // thread function)  -- but we need to delete it
-  delete decode_thread; decode_thread=0;
+  delete state.decoder.thread; state.decoder.thread=0;
 }
 
 void
 DjVuFile::reset(void)
 {
-   flags.enter();
+   state.flags.enter();
    info = 0; 
    anno = 0; 
    text = 0; 
@@ -292,8 +296,8 @@ DjVuFile::reset(void)
    dir  = 0; 
    description = ""; 
    mimetype = "";
-   flags=(flags&(ALL_DATA_PRESENT|DECODE_STOPPED|DECODE_FAILED));
-   flags.leave();
+   state.flags=(state.flags&(ALL_DATA_PRESENT|DECODE_STOPPED|DECODE_FAILED));
+   state.flags.leave();
 }
 
 unsigned int
@@ -318,8 +322,8 @@ DjVuFile::get_included_files(bool only_created)
   if (!only_created && !are_incl_files_created())
     process_incl_chunks();
   
-  GCriticalSectionLock lock(&inc_files_lock);
-  GPList<DjVuFile> list=inc_files_list;	// Get a copy when locked
+  GCriticalSectionLock lock(&state.includes.lock);
+  GPList<DjVuFile> list=state.includes.files;	// Get a copy when locked
   return list;
 }
 
@@ -330,9 +334,9 @@ DjVuFile::wait_for_chunk(void)
   check();
   DEBUG_MSG("DjVuFile::wait_for_chunk() called\n");
   DEBUG_MAKE_INDENT(3);
-  chunk_mon.enter();
-  chunk_mon.wait();
-  chunk_mon.leave();
+  state.events.chunk_mon.enter();
+  state.events.chunk_mon.wait();
+  state.events.chunk_mon.leave();
 }
 
 bool
@@ -349,13 +353,13 @@ DjVuFile::wait_for_finish(bool self)
   
   if (self)
   {
-    // It's best to check for self termination using flags. The reason
-    // is that finish_mon is updated in a DjVuPort function, which
+    // It's best to check for self termination using state.flags. The reason
+    // is that state.events.finish_mon is updated in a DjVuPort function, which
     // will not be called if the object is being destroyed
-    GMonitorLock lock(&flags);
+    GMonitorLock lock(&state.flags);
     if (is_decoding())
     {
-      while(is_decoding()) flags.wait();
+      while(is_decoding()) state.flags.wait();
       DEBUG_MSG("got it\n");
       return 1;
     }
@@ -367,13 +371,13 @@ DjVuFile::wait_for_finish(bool self)
     // may terminate in between, and we'll wait forever.
     //
     // Locking is required by GMonitor interface too, btw.
-    GMonitorLock lock(&finish_mon);
+    GMonitorLock lock(&state.events.finish_mon);
     GP<DjVuFile> file;
     {
-      GCriticalSectionLock lock(&inc_files_lock);
-      for(GPosition pos=inc_files_list;pos;++pos)
+      GCriticalSectionLock lock(&state.includes.lock);
+      for(GPosition pos=state.includes.files;pos;++pos)
       {
-        GP<DjVuFile> & f=inc_files_list[pos];
+        GP<DjVuFile> & f=state.includes.files[pos];
         if (f->is_decoding())
         {
           file=f; break;
@@ -382,7 +386,7 @@ DjVuFile::wait_for_finish(bool self)
     }
     if (file)
     {
-      finish_mon.wait();
+      state.events.finish_mon.wait();
       DEBUG_MSG("got it\n");
       return 1;
     }
@@ -395,9 +399,9 @@ void
 DjVuFile::notify_chunk_done(const DjVuPort *, const GUTF8String &)
 {
   check();
-  chunk_mon.enter();
-  chunk_mon.broadcast();
-  chunk_mon.leave();
+  state.events.chunk_mon.enter();
+  state.events.chunk_mon.broadcast();
+  state.events.chunk_mon.leave();
 }
 
 void
@@ -408,14 +412,14 @@ DjVuFile::notify_file_flags_changed(const DjVuFile * src,
   if (set_mask & (DECODE_OK | DECODE_FAILED | DECODE_STOPPED))
   {
     // Signal threads waiting for file termination
-    finish_mon.enter();
-    finish_mon.broadcast();
-    finish_mon.leave();
+    state.events.finish_mon.enter();
+    state.events.finish_mon.broadcast();
+    state.events.finish_mon.leave();
     
     // In case a thread is still waiting for a chunk
-    chunk_mon.enter();
-    chunk_mon.broadcast();
-    chunk_mon.leave();
+    state.events.chunk_mon.enter();
+    state.events.chunk_mon.broadcast();
+    state.events.chunk_mon.leave();
   }
   
   if ((set_mask & ALL_DATA_PRESENT) && src!=this &&
@@ -426,9 +430,9 @@ DjVuFile::notify_file_flags_changed(const DjVuFile * src,
       // Check if all children have data
       bool all=true;
       {
-        GCriticalSectionLock lock(&inc_files_lock);
-        for(GPosition pos=inc_files_list;pos;++pos)
-          if (!inc_files_list[pos]->is_all_data_present())
+        GCriticalSectionLock lock(&state.includes.lock);
+        for(GPosition pos=state.includes.files;pos;++pos)
+          if (!state.includes.files[pos]->is_all_data_present())
           {
             all=false;
             break;
@@ -436,8 +440,8 @@ DjVuFile::notify_file_flags_changed(const DjVuFile * src,
       }
       if (all)
       {
-        DEBUG_MSG("Just got ALL data for '" << url << "'\n");
-        flags|=ALL_DATA_PRESENT;
+        DEBUG_MSG("Just got ALL data for '" << state.source.url << "'\n");
+        state.flags|=ALL_DATA_PRESENT;
         get_portcaster()->notify_file_flags_changed(this, ALL_DATA_PRESENT, 0);
       }
     }
@@ -464,7 +468,7 @@ DjVuFile::static_decode_func(void * cl_data)
   for the termination of the decoding from the ~DjVuFile() called
   from the decoding thread) or coredump. */
   GP<DjVuFile> life_saver=th;
-  th->decode_life_saver=0;
+  th->state.decoder.life_saver=0;
   G_TRY {
     th->decode_func();
   } G_CATCH_ALL {
@@ -475,13 +479,13 @@ void
 DjVuFile::decode_func(void)
 {
   check();
-  DEBUG_MSG("DjVuFile::decode_func() called, url='" << url << "'\n");
+  DEBUG_MSG("DjVuFile::decode_func() called, url='" << state.source.url << "'\n");
   DEBUG_MAKE_INDENT(3);
   
   DjVuPortcaster * pcaster=get_portcaster();
   
   G_TRY {
-    const GP<ByteStream> decode_stream(decode_data_pool->get_stream());
+    const GP<ByteStream> decode_stream(state.decoder.data_pool->get_stream());
     ProgressByteStream *pstr=new ProgressByteStream(decode_stream);
     const GP<ByteStream> gpstr(pstr);
     pstr->set_progress_cb(progress_cb, this);
@@ -494,17 +498,17 @@ DjVuFile::decode_func(void)
     
     DEBUG_MSG("waiting for children termination\n");
     // Check for termination status
-    GCriticalSectionLock lock(&inc_files_lock);
-    for(GPosition pos=inc_files_list;pos;++pos)
+    GCriticalSectionLock lock(&state.includes.lock);
+    for(GPosition pos=state.includes.files;pos;++pos)
     {
-      GP<DjVuFile> & f=inc_files_list[pos];
+      GP<DjVuFile> & f=state.includes.files[pos];
       if (f->is_decode_failed())
 	G_THROW( ERR_MSG("DjVuFile.decode_fail") );
       if (f->is_decode_stopped())
 	G_THROW( DataPool::Stop );
       if (!f->is_decode_ok())
 	{
-	  DEBUG_MSG("this_url='" << url << "'\n");
+	  DEBUG_MSG("this_url='" << state.source.url << "'\n");
 	  DEBUG_MSG("incl_url='" << f->get_url() << "'\n");
 	  DEBUG_MSG("decoding=" << f->is_decoding() << "\n");
 	  DEBUG_MSG("status='" << f->get_flags() << "\n");
@@ -515,19 +519,19 @@ DjVuFile::decode_func(void)
     G_TRY {
       if (!exc.cmp_cause(DataPool::Stop))
 	{
-	  flags.enter();
-	  flags = (flags & ~DECODING) | DECODE_STOPPED;
-	  flags.leave();
+	  state.flags.enter();
+	  state.flags = (state.flags & ~DECODING) | DECODE_STOPPED;
+	  state.flags.leave();
 	  pcaster->notify_status(this, GUTF8String(ERR_MSG("DjVuFile.stopped"))
-				 + GUTF8String("\t") + GUTF8String(url));
+				 + GUTF8String("\t") + GUTF8String(state.source.url));
 	  pcaster->notify_file_flags_changed(this, DECODE_STOPPED, DECODING);
 	} else
 	{
-	  flags.enter();
-	  flags = (flags & ~DECODING) | DECODE_FAILED;
-	  flags.leave();
+	  state.flags.enter();
+	  state.flags = (state.flags & ~DECODING) | DECODE_FAILED;
+	  state.flags.leave();
 	  pcaster->notify_status(this, GUTF8String(ERR_MSG("DjVuFile.failed"))
-				 + GUTF8String("\t") + GUTF8String(url));
+				 + GUTF8String("\t") + GUTF8String(state.source.url));
 	  pcaster->notify_error(this, exc.get_cause());
 	  pcaster->notify_file_flags_changed(this, DECODE_FAILED, DECODING);
 	}
@@ -537,13 +541,13 @@ DjVuFile::decode_func(void)
 	} G_ENDCATCH;
   } G_ENDCATCH;
 
-  decode_data_pool->clear_stream();
+  state.decoder.data_pool->clear_stream();
   G_TRY {
-    if (flags.test_and_modify(DECODING, 0, DECODE_OK | INCL_FILES_CREATED, DECODING))
+    if (state.flags.test_and_modify(DECODING, 0, DECODE_OK | INCL_FILES_CREATED, DECODING))
       pcaster->notify_file_flags_changed(this, DECODE_OK | INCL_FILES_CREATED, 
                                          DECODING);
   } G_CATCH_ALL {} G_ENDCATCH;
-  DEBUG_MSG("decoding thread for url='" << url << "' ended\n");
+  DEBUG_MSG("decoding thread for url='" << state.source.url << "' ended\n");
 }
 
 GP<DjVuFile>
@@ -580,21 +584,21 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
     
     GURL incl_url=pcaster->id_to_url(this, incl_str);
     if (incl_url.is_empty())	// Fallback. Should never be used.
-      incl_url=GURL::UTF8(incl_str,url.base());
-    if (incl_url == url)        // Infinite loop avoidance
+      incl_url=GURL::UTF8(incl_str,state.source.url.base());
+    if (incl_url == state.source.url)        // Infinite loop avoidance
       G_THROW( ERR_MSG("DjVuFile.malformed") );
     
     // Now see if there is already a file with this *name* created
     {
-      GCriticalSectionLock lock(&inc_files_lock);
+      GCriticalSectionLock lock(&state.includes.lock);
       GPosition pos;
-      for(pos=inc_files_list;pos;++pos)
+      for(pos=state.includes.files;pos;++pos)
       {
-        if (inc_files_list[pos]->url.fname()==incl_url.fname())
+        if (state.includes.files[pos]->state.source.url.fname()==incl_url.fname())
            break;
       }
       if (pos)
-        return inc_files_list[pos];
+        return state.includes.files[pos];
     }
     
     // No. We have to request a new file
@@ -641,37 +645,37 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
     {
       G_THROW( ERR_MSG("DjVuFile.no_create") "\t"+incl_str);
     }
-    if (recover_errors!=ABORT)
-      file->set_recover_errors(recover_errors);
-    if (verbose_eof)
-      file->set_verbose_eof(verbose_eof);
+    if (state.recover_errors!=ABORT)
+      file->set_recover_errors(state.recover_errors);
+    if (state.verbose_eof)
+      file->set_verbose_eof(state.verbose_eof);
     pcaster->add_route(file, this);
     
     // We may have been stopped. Make sure the child will be stopped too.
-    if (flags & STOPPED)
+    if (state.flags & STOPPED)
       file->stop(false);
-    if (flags & BLOCKED_STOPPED)
+    if (state.flags & BLOCKED_STOPPED)
       file->stop(true);
     
     // Lock the list again and check if the file has already been
     // added by someone else
     {
-      GCriticalSectionLock lock(&inc_files_lock);
+      GCriticalSectionLock lock(&state.includes.lock);
       GPosition pos;
-      for(pos=inc_files_list;pos;++pos)
+      for(pos=state.includes.files;pos;++pos)
       {
-        if (inc_files_list[pos]->url.fname()==incl_url.fname())
+        if (state.includes.files[pos]->state.source.url.fname()==incl_url.fname())
           break;
       }
       if (pos)
       {
-        file=inc_files_list[pos];
-      } else if (file_num<0 || !(pos=inc_files_list.nth(file_num)))
+        file=state.includes.files[pos];
+      } else if (file_num<0 || !(pos=state.includes.files.nth(file_num)))
       {
-        inc_files_list.append(file);
+        state.includes.files.append(file);
       } else 
       {
-        inc_files_list.insert_before(pos, file);
+        state.includes.files.insert_before(pos, file);
       }
     }
     return file;
@@ -683,8 +687,8 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
 void
 DjVuFile::report_error(const GException &ex,bool throw_errors)
 {
-  data_pool->clear_stream();
-  if((!verbose_eof)|| (ex.cmp_cause(ByteStream::EndOfFile)))
+  state.source.data_pool->clear_stream();
+  if((!state.verbose_eof)|| (ex.cmp_cause(ByteStream::EndOfFile)))
     {
       if(throw_errors)
         G_RETHROW(ex);
@@ -716,7 +720,7 @@ DjVuFile::process_incl_chunks(void)
   
   int incl_cnt=0;
   
-  const GP<ByteStream> str(data_pool->get_stream());
+  const GP<ByteStream> str(state.source.data_pool->get_stream());
   GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
   IFFByteStream &iff=*giff;
@@ -726,7 +730,7 @@ DjVuFile::process_incl_chunks(void)
     int last_chunk=0;
     G_TRY
     {
-      int chunks_left=(recover_errors>SKIP_PAGES)?chunks_number:(-1);
+      int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
       int chksize;
       for(;(chunks_left--)&&(chksize=iff.get_chunk(chkid));last_chunk=chunks)
       {
@@ -739,7 +743,7 @@ DjVuFile::process_incl_chunks(void)
           }
           G_CATCH(ex);
           {
-            report_error(ex,(recover_errors <= SKIP_PAGES));
+            report_error(ex,(state.recover_errors <= SKIP_PAGES));
           }
           G_ENDCATCH;
         }else if(chkid=="FAKE")
@@ -755,18 +759,18 @@ DjVuFile::process_incl_chunks(void)
         }
         iff.seek_close_chunk();
       }
-      if (chunks_number < 0) chunks_number=last_chunk;
+      if (state.chunks_number < 0) state.chunks_number=last_chunk;
     }
     G_CATCH(ex)
     {	
-      if (chunks_number < 0)
-        chunks_number=(recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-      report_error(ex,(recover_errors <= SKIP_PAGES));
+      if (state.chunks_number < 0)
+        state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
+      report_error(ex,(state.recover_errors <= SKIP_PAGES));
     }
     G_ENDCATCH;
   }
-  flags|=INCL_FILES_CREATED;
-  data_pool->clear_stream();
+  state.flags|=INCL_FILES_CREATED;
+  state.source.data_pool->clear_stream();
 }
 
 GP<JB2Dict>
@@ -785,7 +789,7 @@ DjVuFile::get_fgjd(int block)
   if (fgjd)
     return fgjd;
   // Check wether included files
-  chunk_mon.enter();
+  state.events.chunk_mon.enter();
   G_TRY {
     for(;;)
     {
@@ -799,7 +803,7 @@ DjVuFile::get_fgjd(int block)
         GP<JB2Dict> fgjd = file->get_fgjd();
         if (fgjd)
         {
-          chunk_mon.leave();
+          state.events.chunk_mon.leave();
           return fgjd;
         }
       }
@@ -813,10 +817,10 @@ DjVuFile::get_fgjd(int block)
       wait_for_chunk();
     }
   } G_CATCH_ALL {
-    chunk_mon.leave();
+    state.events.chunk_mon.leave();
     G_RETHROW;
   } G_ENDCATCH;
-  chunk_mon.leave();
+  state.events.chunk_mon.leave();
   if (is_decode_stopped()) G_THROW( DataPool::Stop );
   return 0;
 }
@@ -912,7 +916,7 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
     {
       int decode_was_already_started = 1;
       {
-        GMonitorLock lock(&file->flags);
+        GMonitorLock lock(&file->state.flags);
           // Start decoding
         if(file->resume_decode())
         {
@@ -1126,7 +1130,7 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
   // NDIR (obsolete navigation chunk)
   else if (chkid == "NDIR")
   {
-    GP<DjVuNavDir> dir=DjVuNavDir::create(url);
+    GP<DjVuNavDir> dir=DjVuNavDir::create(state.source.url);
     dir->decode(bs);
     this->dir=dir;
     desc.format( ERR_MSG("DjVuFile.nav_dir") );
@@ -1139,7 +1143,7 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
       ByteStream &achunk=*gachunk;
       achunk.copy(bs);
       achunk.seek(0);
-      GCriticalSectionLock lock(&anno_lock);
+      GCriticalSectionLock lock(&state.anno_lock);
       if (! anno)
       {
         anno=ByteStream::create();
@@ -1161,7 +1165,7 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
       ByteStream &achunk=*gachunk;
       achunk.copy(bs);
       achunk.seek(0);
-      GCriticalSectionLock lock(&anno_lock);
+      GCriticalSectionLock lock(&state.anno_lock);
       if (! anno)
       {
         anno = ByteStream::create();
@@ -1185,7 +1189,7 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
       ByteStream &achunk=*gachunk;
       achunk.copy(bs);
       achunk.seek(0);
-      GCriticalSectionLock lock(&text_lock);
+      GCriticalSectionLock lock(&state.text_lock);
       if (! text)
       {
         text = ByteStream::create();
@@ -1209,7 +1213,7 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
       ByteStream &achunk=*gachunk;
       achunk.copy(bs);
       achunk.seek(0);
-      GCriticalSectionLock lock(&meta_lock);
+      GCriticalSectionLock lock(&state.meta_lock);
       if (! meta)
       {
         meta = ByteStream::create();
@@ -1245,7 +1249,7 @@ void
 DjVuFile::decode(const GP<ByteStream> &gbs)
 {
   check();
-  DEBUG_MSG("DjVuFile::decode(), url='" << url << "'\n");
+  DEBUG_MSG("DjVuFile::decode(), url='" << state.source.url << "'\n");
   DEBUG_MAKE_INDENT(3);
   DjVuPortcaster * pcaster=get_portcaster();
   
@@ -1273,7 +1277,7 @@ DjVuFile::decode(const GP<ByteStream> &gbs)
   int last_chunk=0;
   G_TRY
   {
-    int chunks_left=(recover_errors>SKIP_PAGES)?chunks_number:(-1);
+    int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
     int chksize;
     for(;(chunks_left--)&&(chksize = iff.get_chunk(chkid));last_chunk=chunks)
     {
@@ -1293,15 +1297,15 @@ DjVuFile::decode(const GP<ByteStream> &gbs)
       // Record file size
       size_so_far=iff.tell();
     }
-    if (chunks_number < 0) chunks_number=last_chunk;
+    if (state.chunks_number < 0) state.chunks_number=last_chunk;
   }
   G_CATCH(ex)
   {
     if(!ex.cmp_cause(ByteStream::EndOfFile))
     {
-      if (chunks_number < 0)
-        chunks_number=(recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-      report_error(ex,(recover_errors <= SKIP_PAGES));
+      if (state.chunks_number < 0)
+        state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
+      report_error(ex,(state.recover_errors <= SKIP_PAGES));
     }else
     {
       report_error(ex,true);
@@ -1344,30 +1348,30 @@ void
 DjVuFile::start_decode(void)
 {
   check();
-  DEBUG_MSG("DjVuFile::start_decode(), url='" << url << "'\n");
+  DEBUG_MSG("DjVuFile::start_decode(), url='" << state.source.url << "'\n");
   DEBUG_MAKE_INDENT(3);
   
   GThread * thread_to_delete=0;
-  flags.enter();
+  state.flags.enter();
   G_TRY {
-    if (!(flags & DONT_START_DECODE) && !is_decoding())
+    if (!(state.flags & DONT_START_DECODE) && !is_decoding())
     {
-      if (flags & DECODE_STOPPED) reset();
-      flags&=~(DECODE_OK | DECODE_STOPPED | DECODE_FAILED);
-      flags|=DECODING;
+      if (state.flags & DECODE_STOPPED) reset();
+      state.flags&=~(DECODE_OK | DECODE_STOPPED | DECODE_FAILED);
+      state.flags|=DECODING;
       
-      // Don't delete the thread while you're owning the flags lock
+      // Don't delete the thread while you're owning the state.flags lock
       // Beware of deadlock!
-      thread_to_delete=decode_thread; decode_thread=0;
+      thread_to_delete=state.decoder.thread; state.decoder.thread=0;
       
       // We want to create it right here to be able to stop the
       // decoding thread even before its function is called (it starts)
-      decode_data_pool=DataPool::create(data_pool);
-      decode_life_saver=this;
+      state.decoder.data_pool=DataPool::create(state.source.data_pool);
+      state.decoder.life_saver=this;
       
-      decode_thread=new GThread();
+      state.decoder.thread=new GThread();
       // Otherwise DECODING stays set forever and waiters hang
-      if (decode_thread->create(static_decode_func, this) != 0)
+      if (state.decoder.thread->create(static_decode_func, this) != 0)
         G_THROW("DjVuFile: cannot create decoding thread");
     }
   }
@@ -1375,16 +1379,16 @@ DjVuFile::start_decode(void)
   {
     // No decoding thread will release the life saver
     GP<DjVuFile> life_saver=this;
-    decode_life_saver=0;
-    flags&=~DECODING;
-    flags|=DECODE_FAILED;
-    flags.leave();
+    state.decoder.life_saver=0;
+    state.flags&=~DECODING;
+    state.flags|=DECODE_FAILED;
+    state.flags.leave();
     get_portcaster()->notify_file_flags_changed(this, DECODE_FAILED, DECODING);
     delete thread_to_delete;
     G_RETHROW;
   }
   G_ENDCATCH;
-  flags.leave();
+  state.flags.leave();
   delete thread_to_delete;
 }
 
@@ -1393,7 +1397,7 @@ DjVuFile::resume_decode(const bool sync)
 {
   bool retval=false;
   {
-    GMonitorLock lock(&flags);
+    GMonitorLock lock(&state.flags);
     if( !is_decoding() && !is_decode_ok() && !is_decode_failed() )
     {
       start_decode();
@@ -1412,22 +1416,22 @@ DjVuFile::stop_decode(bool sync)
 {
   check();
   
-  DEBUG_MSG("DjVuFile::stop_decode(), url='" << url <<
+  DEBUG_MSG("DjVuFile::stop_decode(), url='" << state.source.url <<
     "', sync=" << (int) sync << "\n");
   DEBUG_MAKE_INDENT(3);
   
   G_TRY
   {
-    flags|=DONT_START_DECODE;
+    state.flags|=DONT_START_DECODE;
     
     // Don't stop SYNCHRONOUSLY from the thread where the decoding is going!!!
     {
       // First - ask every included child to stop in async mode
-      GCriticalSectionLock lock(&inc_files_lock);
-      for(GPosition pos=inc_files_list;pos;++pos)
-        inc_files_list[pos]->stop_decode(0);
+      GCriticalSectionLock lock(&state.includes.lock);
+      for(GPosition pos=state.includes.files;pos;++pos)
+        state.includes.files[pos]->stop_decode(0);
       
-//      if (decode_data_pool) decode_data_pool->stop();
+//      if (state.decoder.data_pool) state.decoder.data_pool->stop();
     }
     
     if (sync)
@@ -1436,10 +1440,10 @@ DjVuFile::stop_decode(bool sync)
       {
         GP<DjVuFile> file;
         {
-          GCriticalSectionLock lock(&inc_files_lock);
-          for(GPosition pos=inc_files_list;pos;++pos)
+          GCriticalSectionLock lock(&state.includes.lock);
+          for(GPosition pos=state.includes.files;pos;++pos)
           {
-            GP<DjVuFile> & f=inc_files_list[pos];
+            GP<DjVuFile> & f=state.includes.files[pos];
             if (f->is_decoding())
             {
               file=f; break;
@@ -1455,11 +1459,11 @@ DjVuFile::stop_decode(bool sync)
       
       // Don't delete the thread here. Until GPBase::preserve() is
       // reimplemented somehow at the GThread level.
-      // delete decode_thread; decode_thread=0;
+      // delete state.decoder.thread; state.decoder.thread=0;
     }
-    flags&=~(DONT_START_DECODE);
+    state.flags&=~(DONT_START_DECODE);
   } G_CATCH_ALL {
-    flags&=~(DONT_START_DECODE);
+    state.flags&=~(DONT_START_DECODE);
     G_RETHROW;
   } G_ENDCATCH;
 }
@@ -1472,11 +1476,11 @@ DjVuFile::stop(bool only_blocked)
   DEBUG_MSG("DjVuFile::stop(): Stopping everything\n");
   DEBUG_MAKE_INDENT(3);
   
-  flags|=only_blocked ? BLOCKED_STOPPED : STOPPED;
-  if (data_pool) data_pool->stop(only_blocked);
-  GCriticalSectionLock lock(&inc_files_lock);
-  for(GPosition pos=inc_files_list;pos;++pos)
-    inc_files_list[pos]->stop(only_blocked);
+  state.flags|=only_blocked ? BLOCKED_STOPPED : STOPPED;
+  if (state.source.data_pool) state.source.data_pool->stop(only_blocked);
+  GCriticalSectionLock lock(&state.includes.lock);
+  for(GPosition pos=state.includes.files;pos;++pos)
+    state.includes.files[pos]->stop(only_blocked);
 }
 
 GP<DjVuNavDir>
@@ -1484,14 +1488,14 @@ DjVuFile::find_ndir(GMap<GURL, void *> & map)
 {
   check();
   
-  DEBUG_MSG("DjVuFile::find_ndir(): looking for NDIR in '" << url << "'\n");
+  DEBUG_MSG("DjVuFile::find_ndir(): looking for NDIR in '" << state.source.url << "'\n");
   DEBUG_MAKE_INDENT(3);
   
   if (dir) return dir;
   
-  if (!map.contains(url))
+  if (!map.contains(state.source.url))
   {
-    map[url]=0;
+    map[state.source.url]=0;
     
     GPList<DjVuFile> list=get_included_files(false);
     for(GPosition pos=list;pos;++pos)
@@ -1515,16 +1519,16 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
 {
   check();
   
-  DEBUG_MSG("DjVuFile::decode_ndir(): decoding for NDIR in '" << url << "'\n");
+  DEBUG_MSG("DjVuFile::decode_ndir(): decoding for NDIR in '" << state.source.url << "'\n");
   DEBUG_MAKE_INDENT(3);
   
   if (dir) return dir;
   
-  if (!map.contains(url))
+  if (!map.contains(state.source.url))
   {
-    map[url]=0;
+    map[state.source.url]=0;
     
-    const GP<ByteStream> str(data_pool->get_stream());
+    const GP<ByteStream> str(state.source.data_pool->get_stream());
     
     GUTF8String chkid;
     const GP<IFFByteStream> giff(IFFByteStream::create(str));
@@ -1539,14 +1543,14 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
 #endif
     G_TRY
     {
-      int chunks_left=(recover_errors>SKIP_PAGES)?chunks_number:(-1);
+      int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
       int chksize;
       for(;(chunks_left--)&&(chksize=iff.get_chunk(chkid));last_chunk=chunks)
       {
         chunks++;
         if (chkid=="NDIR")
         {
-          GP<DjVuNavDir> d=DjVuNavDir::create(url);
+          GP<DjVuNavDir> d=DjVuNavDir::create(state.source.url);
           d->decode(*iff.get_bytestream());
           dir=d;
           break;
@@ -1554,20 +1558,20 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
 #ifndef SLOW_BUT_EXACT_DETECTION_OF_NDIR
         if (chkid=="INCL")
           found_incl = 1;
-        if (chunks>2 && !found_incl && !data_pool->is_eof())
+        if (chunks>2 && !found_incl && !state.source.data_pool->is_eof())
           return 0;
 #endif
         iff.seek_close_chunk();
       }
-      if ((!dir)&&(chunks_number < 0)) chunks_number=last_chunk;
+      if ((!dir)&&(state.chunks_number < 0)) state.chunks_number=last_chunk;
     }
     G_CATCH(ex)
     {
        if(!ex.cmp_cause(ByteStream::EndOfFile))
        {
-          if (chunks_number < 0)
-             chunks_number=(recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-          report_error(ex,(recover_errors<=SKIP_PAGES));
+          if (state.chunks_number < 0)
+             state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
+          report_error(ex,(state.recover_errors<=SKIP_PAGES));
        }else
        {
           report_error(ex,true);
@@ -1575,7 +1579,7 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
     }
     G_ENDCATCH;
     
-    data_pool->clear_stream();
+    state.source.data_pool->clear_stream();
     if (dir) return dir;
     
     GPList<DjVuFile> list=get_included_files(false);
@@ -1584,7 +1588,7 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
       GP<DjVuNavDir> d=list[pos]->decode_ndir(map);
       if (d) return d;
     }
-    data_pool->clear_stream();
+    state.source.data_pool->clear_stream();
   }
   return 0;
 }
@@ -1624,7 +1628,7 @@ DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
 	    (file->is_modified() && file->anno))
 	  {
 	    // Process the decoded (?) anno
-	    GCriticalSectionLock lock(&file->anno_lock);
+	    GCriticalSectionLock lock(&file->state.anno_lock);
 	    if (file->anno && file->anno->size())
 	      {
 		if (str_out.tell())
@@ -1638,7 +1642,7 @@ DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
 	  {
 	    // Copy all annotations chunks, but do NOT modify
 	    // this->anno (to avoid correlation with DjVuFile::decode())
-	    const GP<ByteStream> str(file->data_pool->get_stream());
+	    const GP<ByteStream> str(file->state.source.data_pool->get_stream());
 	    const GP<IFFByteStream> giff(IFFByteStream::create(str));
 	    IFFByteStream &iff=*giff;
 	    GUTF8String chkid;
@@ -1671,7 +1675,7 @@ DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
 		    }
 		  iff.close_chunk();
 		}
-	    file->data_pool->clear_stream();
+	    file->state.source.data_pool->clear_stream();
 	  }
       }
   }
@@ -1733,7 +1737,7 @@ DjVuFile::get_anno(
       (file->is_modified() && file->anno))
     {
       // Process the decoded (?) anno
-      GCriticalSectionLock lock(&file->anno_lock);
+      GCriticalSectionLock lock(&file->state.anno_lock);
       if (file->anno && file->anno->size())
 	{
 	  if (str_out.tell())
@@ -1747,7 +1751,7 @@ DjVuFile::get_anno(
     {
       // Copy all anno chunks, but do NOT modify
       // DjVuFile::anno (to avoid correlation with DjVuFile::decode())
-      const GP<ByteStream> str=file->data_pool->get_stream();
+      const GP<ByteStream> str=file->state.source.data_pool->get_stream();
       const GP<IFFByteStream> giff=IFFByteStream::create(str);
       IFFByteStream &iff=*giff;
       GUTF8String chkid;
@@ -1770,7 +1774,7 @@ DjVuFile::get_anno(
 	      iff.close_chunk();
 	    }
 	}
-      file->data_pool->clear_stream();
+      file->state.source.data_pool->clear_stream();
     }
 }
 
@@ -1784,7 +1788,7 @@ DjVuFile::get_text(
       (file->is_modified() && file->text))
     {
       // Process the decoded (?) text
-      GCriticalSectionLock lock(&file->text_lock);
+      GCriticalSectionLock lock(&file->state.text_lock);
       if (file->text && file->text->size())
 	{
 	  if (str_out.tell())
@@ -1798,7 +1802,7 @@ DjVuFile::get_text(
     {
       // Copy all text chunks, but do NOT modify
       // DjVuFile::text (to avoid correlation with DjVuFile::decode())
-      const GP<ByteStream> str=file->data_pool->get_stream();
+      const GP<ByteStream> str=file->state.source.data_pool->get_stream();
       const GP<IFFByteStream> giff=IFFByteStream::create(str);
       IFFByteStream &iff=*giff;
       GUTF8String chkid;
@@ -1821,7 +1825,7 @@ DjVuFile::get_text(
 	      iff.close_chunk();
 	    }
 	}
-      file->data_pool->clear_stream();
+      file->state.source.data_pool->clear_stream();
     }
 }
 
@@ -1835,7 +1839,7 @@ DjVuFile::get_meta(
       (file->is_modified() && file->meta))
     {
       // Process the decoded (?) meta
-      GCriticalSectionLock lock(&file->meta_lock);
+      GCriticalSectionLock lock(&file->state.meta_lock);
       if (file->meta && file->meta->size())
 	{
 	  if (str_out.tell())
@@ -1849,7 +1853,7 @@ DjVuFile::get_meta(
     {
       // Copy all meta chunks, but do NOT modify
       // DjVuFile::meta (to avoid correlation with DjVuFile::decode())
-      const GP<ByteStream> str=file->data_pool->get_stream();
+      const GP<ByteStream> str=file->state.source.data_pool->get_stream();
       const GP<IFFByteStream> giff=IFFByteStream::create(str);
       IFFByteStream &iff=*giff;
       GUTF8String chkid;
@@ -1872,7 +1876,7 @@ DjVuFile::get_meta(
 	      iff.close_chunk();
 	    }
 	}
-      file->data_pool->clear_stream();
+      file->state.source.data_pool->clear_stream();
     }
 }
 
@@ -1947,26 +1951,26 @@ DjVuFile::trigger_cb(void)
 {
   GP<DjVuFile> life_saver=this;
   
-  DEBUG_MSG("DjVuFile::trigger_cb(): got data for '" << url << "'\n");
+  DEBUG_MSG("DjVuFile::trigger_cb(): got data for '" << state.source.url << "'\n");
   DEBUG_MAKE_INDENT(3);
   
-  file_size=data_pool->get_length();
-  flags|=DATA_PRESENT;
+  file_size=state.source.data_pool->get_length();
+  state.flags|=DATA_PRESENT;
   get_portcaster()->notify_file_flags_changed(this, DATA_PRESENT, 0);
   
   if (!are_incl_files_created())
     process_incl_chunks();
   
   bool all=true;
-  inc_files_lock.lock();
-  GPList<DjVuFile> files_list=inc_files_list;
-  inc_files_lock.unlock();
+  state.includes.lock.lock();
+  GPList<DjVuFile> files_list=state.includes.files;
+  state.includes.lock.unlock();
   for(GPosition pos=files_list;pos&&(all=files_list[pos]->is_all_data_present());++pos)
     EMPTY_LOOP;
   if (all)
   {
-    DEBUG_MSG("DjVuFile::trigger_cb(): We have ALL data for '" << url << "'\n");
-    flags|=ALL_DATA_PRESENT;
+    DEBUG_MSG("DjVuFile::trigger_cb(): We have ALL data for '" << state.source.url << "'\n");
+    state.flags|=ALL_DATA_PRESENT;
     get_portcaster()->notify_file_flags_changed(this, ALL_DATA_PRESENT, 0);
   }
 }
@@ -1979,7 +1983,7 @@ DjVuFile::progress_cb(int pos, void * cl_data)
   
   DjVuFile * th=(DjVuFile *) cl_data;
   
-  int length=th->decode_data_pool->get_length();
+  int length=th->state.decoder.data_pool->get_length();
   if (length>0)
   {
     float progress=(float) pos/length;
@@ -1999,17 +2003,17 @@ void
 DjVuFile::move(GMap<GURL, void *> & map, const GURL & dir_url)
 // This function may block for data.
 {
-  if (!map.contains(url))
+  if (!map.contains(state.source.url))
   {
-    map[url]=0;
+    map[state.source.url]=0;
     
-    url=GURL::UTF8(url.name(),dir_url);
+    state.source.url=GURL::UTF8(state.source.url.name(),dir_url);
     
     
     // Leave the lock here!
-    GCriticalSectionLock lock(&inc_files_lock);
-    for(GPosition pos=inc_files_list;pos;++pos)
-      inc_files_list[pos]->move(map, dir_url);
+    GCriticalSectionLock lock(&state.includes.lock);
+    for(GPosition pos=state.includes.files;pos;++pos)
+      state.includes.files[pos]->move(map, dir_url);
   }
 }
 
@@ -2030,7 +2034,7 @@ DjVuFile::set_name(const GUTF8String &name)
 {
   DEBUG_MSG("DjVuFile::set_name(): name='" << name << "'\n");
   DEBUG_MAKE_INDENT(3);
-  url=GURL::UTF8(name,url.base());
+  state.source.url=GURL::UTF8(name,state.source.url.base());
 }
 
 //*****************************************************************************
@@ -2040,9 +2044,9 @@ DjVuFile::set_name(const GUTF8String &name)
 int
 DjVuFile::get_chunks_number(void)
 {
-  if(chunks_number < 0)
+  if(state.chunks_number < 0)
   {
-    const GP<ByteStream> str(data_pool->get_stream());
+    const GP<ByteStream> str(state.source.data_pool->get_stream());
     GUTF8String chkid;
     const GP<IFFByteStream> giff(IFFByteStream::create(str));
     IFFByteStream &iff=*giff;
@@ -2059,17 +2063,17 @@ DjVuFile::get_chunks_number(void)
         chunks++;
         iff.seek_close_chunk();
       }
-      chunks_number=last_chunk;
+      state.chunks_number=last_chunk;
     }
     G_CATCH(ex)
     {
-      chunks_number=(recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-      report_error(ex,(recover_errors<=SKIP_PAGES));
+      state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
+      report_error(ex,(state.recover_errors<=SKIP_PAGES));
     }
     G_ENDCATCH;
-    data_pool->clear_stream();
+    state.source.data_pool->clear_stream();
   }
-  return chunks_number;
+  return state.chunks_number;
 }
 
 GUTF8String
@@ -2079,14 +2083,14 @@ DjVuFile::get_chunk_name(int chunk_num)
   {
     G_THROW( ERR_MSG("DjVuFile.illegal_chunk") );
   }
-  if((chunks_number >= 0)&&(chunk_num > chunks_number))
+  if((state.chunks_number >= 0)&&(chunk_num > state.chunks_number))
   {
     G_THROW( ERR_MSG("DjVuFile.missing_chunk") );
   }
   check();
   
   GUTF8String name;
-  const GP<ByteStream> str(data_pool->get_stream());
+  const GP<ByteStream> str(state.source.data_pool->get_stream());
   GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
   IFFByteStream &iff=*giff;
@@ -2097,7 +2101,7 @@ DjVuFile::get_chunk_name(int chunk_num)
   int last_chunk=0;
   G_TRY
   {
-    int chunks_left=(recover_errors>SKIP_PAGES)?chunks_number:(-1);
+    int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
     int chksize;
     for(;(chunks_left--)&&(chksize=iff.get_chunk(chkid));last_chunk=chunks)
     {
@@ -2107,14 +2111,14 @@ DjVuFile::get_chunk_name(int chunk_num)
   }
   G_CATCH(ex)
   {
-    if (chunks_number < 0)
-      chunks_number=(recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-    report_error(ex,(recover_errors <= SKIP_PAGES));
+    if (state.chunks_number < 0)
+      state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
+    report_error(ex,(state.recover_errors <= SKIP_PAGES));
   }
   G_ENDCATCH;
   if (!name.length())
   {
-    if (chunks_number < 0) chunks_number=chunks;
+    if (state.chunks_number < 0) state.chunks_number=chunks;
     G_THROW( ERR_MSG("DjVuFile.missing_chunk") );
   }
   return name;
@@ -2124,23 +2128,23 @@ bool
 DjVuFile::contains_chunk(const GUTF8String &chunk_name)
 {
   check();
-  DEBUG_MSG("DjVuFile::contains_chunk(): url='" << url << "', chunk_name='" <<
+  DEBUG_MSG("DjVuFile::contains_chunk(): url='" << state.source.url << "', chunk_name='" <<
     chunk_name << "'\n");
   DEBUG_MAKE_INDENT(3);
   
   bool contains=0;
-  const GP<ByteStream> str(data_pool->get_stream());
+  const GP<ByteStream> str(state.source.data_pool->get_stream());
   GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
   IFFByteStream &iff=*giff;
   if (!iff.get_chunk(chkid)) 
-    REPORT_EOF((recover_errors<=SKIP_PAGES))
+    REPORT_EOF((state.recover_errors<=SKIP_PAGES))
     
     int chunks=0;
   int last_chunk=0;
   G_TRY
   {
-    int chunks_left=(recover_errors>SKIP_PAGES)?chunks_number:(-1);
+    int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
     int chksize;
     for(;(chunks_left--)&&(chksize=iff.get_chunk(chkid));last_chunk=chunks)
     {
@@ -2148,23 +2152,23 @@ DjVuFile::contains_chunk(const GUTF8String &chunk_name)
       if (chkid==chunk_name) { contains=1; break; }
       iff.seek_close_chunk();
     }
-    if (!contains &&(chunks_number < 0)) chunks_number=last_chunk;
+    if (!contains &&(state.chunks_number < 0)) state.chunks_number=last_chunk;
   }
   G_CATCH(ex)
   {
-    if (chunks_number < 0)
-      chunks_number=(recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-    report_error(ex,(recover_errors <= SKIP_PAGES));
+    if (state.chunks_number < 0)
+      state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
+    report_error(ex,(state.recover_errors <= SKIP_PAGES));
   }
   G_ENDCATCH;
-  data_pool->clear_stream();
+  state.source.data_pool->clear_stream();
   return contains;
 }
 
 bool
 DjVuFile::contains_anno(void)
 {
-  const GP<ByteStream> str(data_pool->get_stream());
+  const GP<ByteStream> str(state.source.data_pool->get_stream());
   
   GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
@@ -2179,14 +2183,14 @@ DjVuFile::contains_anno(void)
     iff.close_chunk();
   }
   
-  data_pool->clear_stream();
+  state.source.data_pool->clear_stream();
   return false;
 }
 
 bool
 DjVuFile::contains_text(void)
 {
-  const GP<ByteStream> str(data_pool->get_stream());
+  const GP<ByteStream> str(state.source.data_pool->get_stream());
   
   GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
@@ -2201,14 +2205,14 @@ DjVuFile::contains_text(void)
     iff.close_chunk();
   }
   
-  data_pool->clear_stream();
+  state.source.data_pool->clear_stream();
   return false;
 }
 
 bool
 DjVuFile::contains_meta(void)
 {
-  const GP<ByteStream> str(data_pool->get_stream());
+  const GP<ByteStream> str(state.source.data_pool->get_stream());
   
   GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
@@ -2223,7 +2227,7 @@ DjVuFile::contains_meta(void)
     iff.close_chunk();
   }
   
-  data_pool->clear_stream();
+  state.source.data_pool->clear_stream();
   return false;
 }
 
@@ -2258,14 +2262,14 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
                         const bool included_too, const bool no_ndir)
 {
   check();
-  if (map.contains(url)) return;
+  if (map.contains(state.source.url)) return;
   bool top_level = !map.size();
-  map[url]=0;
+  map[state.source.url]=0;
   bool processed_annotation = false;
   bool processed_text = false;
   bool processed_meta = false;
   
-  const GP<ByteStream> str(data_pool->get_stream());
+  const GP<ByteStream> str(state.source.data_pool->get_stream());
   GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
   IFFByteStream &iff=*giff;
@@ -2280,7 +2284,7 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
     int last_chunk=0;
     G_TRY
     {
-      int chunks_left=(recover_errors>SKIP_PAGES)?chunks_number:(-1);
+      int chunks_left=(state.recover_errors>SKIP_PAGES)?state.chunks_number:(-1);
       int chksize;
       for(;(chunks_left--)&&(chksize = iff.get_chunk(chkid));last_chunk=chunks)
       {
@@ -2296,10 +2300,10 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
           GP<DjVuFile> file = process_incl_chunk(*iff.get_bytestream());
           if (file)
           {
-            if(recover_errors!=ABORT)
-              file->set_recover_errors(recover_errors);
-            if(verbose_eof)
-              file->set_verbose_eof(verbose_eof);
+            if(state.recover_errors!=ABORT)
+              file->set_recover_errors(state.recover_errors);
+            if(state.verbose_eof)
+              file->set_verbose_eof(state.verbose_eof);
             file->add_djvu_data(ostr, map, included_too, no_ndir);
           }
         } 
@@ -2308,7 +2312,7 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
           if (!processed_annotation)
           {
             processed_annotation = true;
-            GCriticalSectionLock lock(&anno_lock);
+            GCriticalSectionLock lock(&state.anno_lock);
             copy_chunks(anno, ostr);
           }
         }
@@ -2317,7 +2321,7 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
           if (!processed_text)
           {
             processed_text = true;
-            GCriticalSectionLock lock(&text_lock);
+            GCriticalSectionLock lock(&state.text_lock);
             copy_chunks(text, ostr);
           }
         }
@@ -2326,7 +2330,7 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
           if (!processed_meta)
           {
             processed_meta = true;
-            GCriticalSectionLock lock(&meta_lock);
+            GCriticalSectionLock lock(&state.meta_lock);
             copy_chunks(meta, ostr);
           }
         }
@@ -2338,15 +2342,15 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
         }
         iff.seek_close_chunk();
       }
-      if (chunks_number < 0) chunks_number=last_chunk;
+      if (state.chunks_number < 0) state.chunks_number=last_chunk;
     }
     G_CATCH(ex)
     {
       if(!ex.cmp_cause(ByteStream::EndOfFile))
       {
-        if (chunks_number < 0)
-          chunks_number=(recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
-        report_error(ex,(recover_errors<=SKIP_PAGES));
+        if (state.chunks_number < 0)
+          state.chunks_number=(state.recover_errors>SKIP_CHUNKS)?chunks:last_chunk;
+        report_error(ex,(state.recover_errors<=SKIP_PAGES));
       }else
       {
         report_error(ex,true);
@@ -2358,26 +2362,26 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
     if (!processed_annotation && anno && anno->size())
     {
       processed_annotation = true;
-      GCriticalSectionLock lock(&anno_lock);
+      GCriticalSectionLock lock(&state.anno_lock);
       copy_chunks(anno, ostr);
     }
     if (!processed_text && text && text->size())
     {
       processed_text = true;
-      GCriticalSectionLock lock(&text_lock);
+      GCriticalSectionLock lock(&state.text_lock);
       copy_chunks(text, ostr);
     }
     if (!processed_meta && meta && meta->size())
     {
       processed_meta = true;
-      GCriticalSectionLock lock(&meta_lock);
+      GCriticalSectionLock lock(&state.meta_lock);
       copy_chunks(meta, ostr);
     }
     // Close iff
     if (top_level) 
       ostr.close_chunk();
 
-  data_pool->clear_stream();
+  state.source.data_pool->clear_stream();
 }
 
 GP<ByteStream>  
@@ -2465,7 +2469,7 @@ void
 DjVuFile::remove_anno(void)
 {
   DEBUG_MSG("DjVuFile::remove_anno()\n");
-  const GP<ByteStream> str_in(data_pool->get_stream());
+  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
   const GP<ByteStream> gstr_out(ByteStream::create());
   
   GUTF8String chkid;
@@ -2492,20 +2496,20 @@ DjVuFile::remove_anno(void)
   iff_out.close_chunk();
   
   gstr_out->seek(0, SEEK_SET);
-  data_pool=DataPool::create(gstr_out);
-  chunks_number=-1;
+  state.source.data_pool=DataPool::create(gstr_out);
+  state.chunks_number=-1;
   
   anno=0;
   
-  flags|=MODIFIED;
-  data_pool->clear_stream();
+  state.flags|=MODIFIED;
+  state.source.data_pool->clear_stream();
 }
 
 void
 DjVuFile::remove_text(void)
 {
   DEBUG_MSG("DjVuFile::remove_text()\n");
-  const GP<ByteStream> str_in(data_pool->get_stream());
+  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
   const GP<ByteStream> gstr_out(ByteStream::create());
   
   GUTF8String chkid;
@@ -2532,20 +2536,20 @@ DjVuFile::remove_text(void)
   iff_out.close_chunk();
   
   gstr_out->seek(0, SEEK_SET);
-  data_pool=DataPool::create(gstr_out);
-  chunks_number=-1;
+  state.source.data_pool=DataPool::create(gstr_out);
+  state.chunks_number=-1;
   
   text=0;
   
-  flags|=MODIFIED;
-  data_pool->clear_stream();
+  state.flags|=MODIFIED;
+  state.source.data_pool->clear_stream();
 }
 
 void
 DjVuFile::remove_meta(void)
 {
   DEBUG_MSG("DjVuFile::remove_meta()\n");
-  const GP<ByteStream> str_in(data_pool->get_stream());
+  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
   const GP<ByteStream> gstr_out(ByteStream::create());
   
   GUTF8String chkid;
@@ -2572,21 +2576,21 @@ DjVuFile::remove_meta(void)
   iff_out.close_chunk();
   
   gstr_out->seek(0, SEEK_SET);
-  data_pool=DataPool::create(gstr_out);
-  chunks_number=-1;
+  state.source.data_pool=DataPool::create(gstr_out);
+  state.chunks_number=-1;
   
   meta=0;
   
-  flags|=MODIFIED;
-  data_pool->clear_stream();
+  state.flags|=MODIFIED;
+  state.source.data_pool->clear_stream();
 }
 
 void
 DjVuFile::rebuild_data_pool(void)
 {
-  data_pool=get_djvu_data(false,false);
-  chunks_number=1;
-  flags|=MODIFIED;
+  state.source.data_pool=get_djvu_data(false,false);
+  state.chunks_number=1;
+  state.flags|=MODIFIED;
 }
 
 // Do NOT comment this function out. It's used by DjVuDocEditor to convert
@@ -2667,7 +2671,7 @@ DjVuFile::insert_file(const GUTF8String &id, int chunk_num)
   DEBUG_MAKE_INDENT(3);
   
   // First: create new data
-  const GP<ByteStream> str_in(data_pool->get_stream());
+  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
   const GP<IFFByteStream> giff_in(IFFByteStream::create(str_in));
   IFFByteStream &iff_in=*giff_in;
   
@@ -2705,14 +2709,14 @@ DjVuFile::insert_file(const GUTF8String &id, int chunk_num)
     iff_out.close_chunk();
   }
   gstr_out->seek(0, SEEK_SET);
-  data_pool=DataPool::create(gstr_out);
-  chunks_number=-1;
+  state.source.data_pool=DataPool::create(gstr_out);
+  state.chunks_number=-1;
   
   // Second: create missing DjVuFiles
   process_incl_chunks();
   
-  flags|=MODIFIED;
-  data_pool->clear_stream();
+  state.flags|=MODIFIED;
+  state.source.data_pool->clear_stream();
 }
 #endif
 
@@ -2725,19 +2729,19 @@ DjVuFile::unlink_file(const GUTF8String &id)
   // Remove the file from the list of included files
   {
     GURL url=DjVuPort::get_portcaster()->id_to_url(this, id);
-    if (url.is_empty()) url=GURL::UTF8(id,this->url.base());
-    GCriticalSectionLock lock(&inc_files_lock);
-    for(GPosition pos=inc_files_list;pos;)
-      if (inc_files_list[pos]->get_url()==url)
+    if (url.is_empty()) url=GURL::UTF8(id,this->state.source.url.base());
+    GCriticalSectionLock lock(&state.includes.lock);
+    for(GPosition pos=state.includes.files;pos;)
+      if (state.includes.files[pos]->get_url()==url)
       {
         GPosition this_pos=pos;
         ++pos;
-        inc_files_list.del(this_pos);
+        state.includes.files.del(this_pos);
       } else ++pos;
   }
   
   // And update the data.
-  const GP<ByteStream> str_in(data_pool->get_stream());
+  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
   const GP<IFFByteStream> giff_in(IFFByteStream::create(str_in));
   IFFByteStream &iff_in=*giff_in;
   
@@ -2785,10 +2789,10 @@ DjVuFile::unlink_file(const GUTF8String &id)
   }
   
   gstr_out->seek(0, SEEK_SET);
-  data_pool=DataPool::create(gstr_out);
-  chunks_number=-1;
+  state.source.data_pool=DataPool::create(gstr_out);
+  state.chunks_number=-1;
   
-  flags|=MODIFIED;
+  state.flags|=MODIFIED;
 }
 
 void
@@ -2817,7 +2821,7 @@ DjVuFile::change_text(GP<DjVuTXT> txt,const bool do_reset)
       text_c.decode(file_text);
     }
   }
-  GCriticalSectionLock lock(&text_lock);
+  GCriticalSectionLock lock(&state.text_lock);
   // Mark this as modified
   set_modified(true);
   if(do_reset)
@@ -2839,7 +2843,7 @@ DjVuFile::change_meta(const GUTF8String &xmeta,const bool do_reset)
   }
   if(do_reset)
     reset();
-  GCriticalSectionLock lock(&meta_lock);
+  GCriticalSectionLock lock(&state.meta_lock);
   meta=ByteStream::create();
   if(xmeta.length())
   {

@@ -75,3 +75,31 @@ in-memory checks.
 ```sh
 "$BUILD/tests/master2/field-groups" "$PWD/doc/lizard2002.djvu"
 ```
+
+## DjVuFile · 32 to 15
+
+The fourteen public page components remain members of `DjVuFile`.
+`state.source` describes the input, `state.includes` owns the include
+list and its lock, and the private `state.decoder` holds the worker,
+its data pool and lifetime reference. `state.events` keeps the default
+port with the chunk and completion monitors. The optional
+two-page test also decodes in reverse order, checks file status and
+public dimensions, and toggles the modified flag.
+
+### Source and binary compatibility
+
+External subclasses that reach into the internal protected fields of
+`ZPCodec`, `JB2Codec`, `DjVuDocument` or `DjVuFile` must update those
+member paths when rebuilding. The [layout probe](../../tests/master2/field-layout.py)
+lists each old name and new path. Public method signatures, public
+fields and base classes are unchanged.
+
+Run the following on Linux with GCC for each configured build. The
+probe compiles two small executables with the same configuration. It
+compares 158 member offsets and sizes and checks size and alignment of
+all six types and the derived editor. Private access is enabled only
+for these throwaway probes.
+
+```sh
+python3 tests/master2/field-layout.py "$BASE" "$BUILD"
+```
