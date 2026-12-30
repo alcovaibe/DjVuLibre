@@ -226,6 +226,18 @@ DjVuFile::create(
   return retval;
 }
 
+// Set up the self-route before requesting data so termination notifications
+// reach the file even when the caller supplied no port.
+static void
+install_file_routes(DjVuPortcaster &caster, DjVuFile *file, GP<DjVuPort> &port,
+                    GP<DjVuPort> &fallback)
+{
+  caster.add_route(file, file);
+  if (!port)
+    port = fallback = new DjVuSimplePort();
+  caster.add_route(file, port);
+}
+
 void
 DjVuFile::init(const GURL & xurl, GP<DjVuPort> port) 
 {
@@ -246,12 +258,8 @@ DjVuFile::init(const GURL & xurl, GP<DjVuPort> port)
   
   DjVuPortcaster * pcaster=get_portcaster();
   
-  // We need it 'cause we're waiting for our own termination in stop_decode()
-  pcaster->add_route(this, this);
-  if (!port)
-    port = state.events.simple_port = new DjVuSimplePort();
-  pcaster->add_route(this, port);
-  
+  install_file_routes(*pcaster, this, port, state.events.simple_port);
+
   // Set it here because trigger will call other DjVuFile's functions
   state.initialized=true;
   
@@ -475,6 +483,15 @@ DjVuFile::static_decode_func(void * cl_data)
   } G_ENDCATCH;
 }
 
+static GP<ByteStream>
+progress_stream(const GP<ByteStream> &input, void (*notify)(int, void *), void *arg)
+{
+  ProgressByteStream *stream = new ProgressByteStream(input);
+  const GP<ByteStream> result(stream);
+  stream->set_progress_cb(notify, arg);
+  return result;
+}
+
 void
 DjVuFile::decode_func(void)
 {
@@ -486,10 +503,7 @@ DjVuFile::decode_func(void)
   
   G_TRY {
     const GP<ByteStream> decode_stream(state.decoder.data_pool->get_stream());
-    ProgressByteStream *pstr=new ProgressByteStream(decode_stream);
-    const GP<ByteStream> gpstr(pstr);
-    pstr->set_progress_cb(progress_cb, this);
-    
+    const GP<ByteStream> gpstr = progress_stream(decode_stream, progress_cb, this);
     decode(gpstr);
     
     // Wait for all child files to finish
@@ -825,8 +839,8 @@ DjVuFile::get_fgjd(int block)
   return 0;
 }
 
-int
-DjVuFile::get_dpi(int w, int h)
+static int
+layer_dpi(const GP<DjVuInfo> &info, int w, int h)
 {
   int dpi=0, red=1;
   if (info)
@@ -840,6 +854,12 @@ DjVuFile::get_dpi(int w, int h)
     dpi=info->dpi;
   }
   return (dpi ? dpi : 300)/red;
+}
+
+int
+DjVuFile::get_dpi(int w, int h)
+{
+  return layer_dpi(info, w, h);
 }
 
 static inline bool
@@ -868,6 +888,87 @@ is_meta(const GUTF8String &chkid)
   return (chkid=="METa" || chkid=="METz");
 }
 
+
+static void
+decode_mask(DjVuFile &page, const GP<ByteStream> &input, bool mmr,
+            JB2DecoderCallback *dictionary, GUTF8String &description)
+{
+  if (page.fgjb)
+    G_THROW( ERR_MSG("DjVuFile.dupl_Sxxx") );
+  GP<JB2Image> mask;
+  if (mmr)
+    {
+      page.set_can_compress(true);
+      mask = MMRDecoder::decode(input);
+    }
+  else
+    {
+      mask = JB2Image::create();
+      if (page.info && page.info->version <= 18)
+        mask->reproduce_old_bug = true;
+      mask->decode(input, dictionary, &page);
+    }
+  page.fgjb = mask;
+  const int width = mask->get_width(), height = mask->get_height();
+  description.format(mmr ? ERR_MSG("DjVuFile.G4_mask") "\t%d\t%d\t%d"
+                         : ERR_MSG("DjVuFile.fg_mask") "\t%d\t%d\t%d",
+                     width, height, layer_dpi(page.info, width, height));
+}
+
+static void
+decode_jpeg_layer(ByteStream &input, GP<GPixmap> &layer, bool background,
+                  const GP<DjVuInfo> &info, GUTF8String &description)
+{
+#ifdef NEED_JPEG_DECODER
+  layer = JPEGDecoder::decode(input);
+  const int width = layer->columns(), height = layer->rows();
+  description.format(background ? ERR_MSG("DjVuFile.JPEG_bg1") "\t%d\t%d\t%d"
+                                : ERR_MSG("DjVuFile.JPEG_fg1") "\t%d\t%d\t%d",
+                     width, height, layer_dpi(info, width, height));
+#else
+  description.format(background ? ERR_MSG("DjVuFile.JPEG_bg2")
+                                : ERR_MSG("DjVuFile.JPEG_fg2"));
+#endif
+}
+
+static void
+decode_palette(const GP<ByteStream> &input, GP<DjVuPalette> &layer, GUTF8String &description)
+{
+  GP<DjVuPalette> colors = DjVuPalette::create();
+  colors->decode(input);
+  layer = colors;
+  description.format(ERR_MSG("DjVuFile.JB2_fg") "\t%d\t%d",
+                     colors->size(), colors->colordata.size());
+}
+
+// Finish reading the input before taking the component lock. An obsolete
+// FORM:ANNO already contains its own chunks. Only ANTa/ANTz use even-byte
+// alignment here. Text, metadata and old forms keep the legacy separator.
+static void
+append_component(const GUTF8String &id, ByteStream &input,
+                 GP<ByteStream> &component, GCriticalSection &guard)
+{
+  const GP<ByteStream> part = ByteStream::create();
+  part->copy(input);
+  part->seek(0);
+  GCriticalSectionLock lock(&guard);
+  if (!component)
+    component = ByteStream::create();
+  component->seek(0, SEEK_END);
+  const long pos = component->tell();
+  const bool form = id == "FORM:ANNO";
+  if (form || !is_annotation(id) ? pos != 0 : (pos & 1) != 0)
+    component->write("", 1);
+  if (form)
+    component->copy(*part);
+  else
+    {
+      const GP<IFFByteStream> out = IFFByteStream::create(component);
+      out->put_chunk(id);
+      out->copy(*part);
+      out->close_chunk();
+    }
+}
 
 GUTF8String
 DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
@@ -951,35 +1052,10 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
     desc.format( ERR_MSG("DjVuFile.shape_dict") "\t%d", fgjd->get_shape_count() );
   } 
   
-  // Sjbz (JB2 encoded mask)
-  else if (chkid=="Sjbz" && (djvu || djvi))
-  {
-    if (this->fgjb)
-      G_THROW( ERR_MSG("DjVuFile.dupl_Sxxx") );
-    GP<JB2Image> fgjb=JB2Image::create();
-    // ---- begin hack
-    if (info && info->version <=18)
-      fgjb->reproduce_old_bug = true;
-    // ---- end hack
-    fgjb->decode(gbs, static_get_fgjd, (void*)this);
-    this->fgjb = fgjb;
-    desc.format( ERR_MSG("DjVuFile.fg_mask") "\t%d\t%d\t%d",
-      fgjb->get_width(), fgjb->get_height(),
-      get_dpi(fgjb->get_width(), fgjb->get_height()));
-  }
-  
-  // Smmr (MMR-G4 encoded mask)
-  else if (chkid=="Smmr" && (djvu || djvi))
-  {
-    if (this->fgjb)
-      G_THROW( ERR_MSG("DjVuFile.dupl_Sxxx") );
-    set_can_compress(true);
-    this->fgjb = MMRDecoder::decode(gbs);
-    desc.format( ERR_MSG("DjVuFile.G4_mask") "\t%d\t%d\t%d",
-      fgjb->get_width(), fgjb->get_height(),
-      get_dpi(fgjb->get_width(), fgjb->get_height()));
-  }
-  
+  // JB2 and MMR-G4 masks share placement and resolution checks.
+  else if ((chkid=="Sjbz" || chkid=="Smmr") && (djvu || djvi))
+    decode_mask(*this, gbs, chkid=="Smmr", static_get_fgjd, desc);
+
   // BG44 (background wavelets)
   else if (chkid == "BG44" && (djvu || djvi))
   {
@@ -1039,37 +1115,21 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
     }
   } 
   
-  // BGjp (background JPEG)
+  // JPEG layers support the same decoder, with different duplicate rules.
   else if (chkid == "BGjp" && (djvu || djvi))
   {
     if (bg44 || bgpm)
       G_THROW( ERR_MSG("DjVuFile.dupl_backgrnd") );
     set_can_compress(true);
-#ifdef NEED_JPEG_DECODER
-    this->bgpm = JPEGDecoder::decode(bs);
-    desc.format( ERR_MSG("DjVuFile.JPEG_bg1") "\t%d\t%d\t%d",
-      bgpm->columns(), bgpm->rows(),
-      get_dpi(bgpm->columns(), bgpm->rows()));
-#else
-    desc.format( ERR_MSG("DjVuFile.JPEG_bg2") );
-#endif
-  } 
-  
-  // FGjp (foreground JPEG)
+    decode_jpeg_layer(bs, bgpm, true, info, desc);
+  }
   else if (chkid == "FGjp" && (djvu || djvi))
   {
     if (fgpm || fgbc)
       G_THROW( ERR_MSG("DjVuFile.dupl_foregrnd") );
-#ifdef NEED_JPEG_DECODER
-    this->fgpm = JPEGDecoder::decode(bs);
-    desc.format( ERR_MSG("DjVuFile.JPEG_fg1") "\t%d\t%d\t%d",
-      fgpm->columns(), fgpm->rows(),
-      get_dpi(fgpm->columns(), fgpm->rows()));
-#else
-    desc.format( ERR_MSG("DjVuFile.JPEG_fg2") );
-#endif
-  } 
-  
+    decode_jpeg_layer(bs, fgpm, false, info, desc);
+  }
+
   // BG2k (background JPEG-2000) Note: JPEG2K bitstream not finalized.
   else if (chkid == "BG2k" && (djvu || djvi))
   {
@@ -1091,13 +1151,9 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
   {
     if (fgpm || fgbc)
       G_THROW( ERR_MSG("DjVuFile.dupl_foregrnd") );
-    GP<DjVuPalette> fgbc = DjVuPalette::create();
-    fgbc->decode(gbs);
-    this->fgbc = fgbc;
-    desc.format( ERR_MSG("DjVuFile.JB2_fg") "\t%d\t%d",
-      fgbc->size(), fgbc->colordata.size());
+    decode_palette(gbs, fgbc, desc);
   }
-  
+
   // BM44/PM44 (IW44 data)
   else if ((chkid == "PM44" || chkid=="BM44") && iw44)
   {
@@ -1136,100 +1192,19 @@ DjVuFile::decode_chunk( const GUTF8String &id, const GP<ByteStream> &gbs,
     desc.format( ERR_MSG("DjVuFile.nav_dir") );
   }
   
-  // FORM:ANNO (obsolete) (must be before other annotations)
-  else if (chkid == "FORM:ANNO") 
+  else if (is_annotation(chkid))
     {
-      const GP<ByteStream> gachunk(ByteStream::create());
-      ByteStream &achunk=*gachunk;
-      achunk.copy(bs);
-      achunk.seek(0);
-      GCriticalSectionLock lock(&state.anno_lock);
-      if (! anno)
-      {
-        anno=ByteStream::create();
-      }
-      anno->seek(0,SEEK_END);
-      if (anno->tell())
-      {
-        anno->write((void*)"", 1);
-      }
-      // Copy data
-      anno->copy(achunk);
-      desc.format( ERR_MSG("DjVuFile.anno1") );
-    }
-  
-  // ANTa/ANTx/TXTa/TXTz annotations
-  else if (is_annotation(chkid))  // but not FORM:ANNO
-    {
-      const GP<ByteStream> gachunk(ByteStream::create());
-      ByteStream &achunk=*gachunk;
-      achunk.copy(bs);
-      achunk.seek(0);
-      GCriticalSectionLock lock(&state.anno_lock);
-      if (! anno)
-      {
-        anno = ByteStream::create();
-      }
-      anno->seek(0,SEEK_END);
-      if (anno->tell() & 1)
-      {
-        anno->write((const void*)"", 1);
-      }
-      // Recreate chunk header
-      const GP<IFFByteStream> giffout(IFFByteStream::create(anno));
-      IFFByteStream &iffout=*giffout;
-      iffout.put_chunk(id);
-      iffout.copy(achunk);
-      iffout.close_chunk();
-      desc.format( ERR_MSG("DjVuFile.anno2") );
+      append_component(id, bs, anno, state.anno_lock);
+      desc.format(chkid == "FORM:ANNO" ? ERR_MSG("DjVuFile.anno1")
+                                       : ERR_MSG("DjVuFile.anno2"));
     }
   else if (is_text(chkid))
     {
-      const GP<ByteStream> gachunk(ByteStream::create());
-      ByteStream &achunk=*gachunk;
-      achunk.copy(bs);
-      achunk.seek(0);
-      GCriticalSectionLock lock(&state.text_lock);
-      if (! text)
-      {
-        text = ByteStream::create();
-      }
-      text->seek(0,SEEK_END);
-      if (text->tell())
-      {
-        text->write((const void*)"", 1);
-      }
-      // Recreate chunk header
-      const GP<IFFByteStream> giffout(IFFByteStream::create(text));
-      IFFByteStream &iffout=*giffout;
-      iffout.put_chunk(id);
-      iffout.copy(achunk);
-      iffout.close_chunk();
-      desc.format( ERR_MSG("DjVuFile.text") );
+      append_component(id, bs, text, state.text_lock);
+      desc.format(ERR_MSG("DjVuFile.text"));
     }
   else if (is_meta(chkid))
-    {
-      const GP<ByteStream> gachunk(ByteStream::create());
-      ByteStream &achunk=*gachunk;
-      achunk.copy(bs);
-      achunk.seek(0);
-      GCriticalSectionLock lock(&state.meta_lock);
-      if (! meta)
-      {
-        meta = ByteStream::create();
-      }
-      meta->seek(0,SEEK_END);
-      if (meta->tell())
-      {
-        meta->write((const void*)"", 1);
-      }
-      // Recreate chunk header
-      const GP<IFFByteStream> giffout(IFFByteStream::create(meta));
-      IFFByteStream &iffout=*giffout;
-      iffout.put_chunk(id);
-      iffout.copy(achunk);
-      iffout.close_chunk();
-    }
+    append_component(id, bs, meta, state.meta_lock);
   else if (chkid == "CELX" || chkid == "SINF")
     {
       G_THROW( ERR_MSG("DjVuFile.securedjvu") );
@@ -1483,6 +1458,17 @@ DjVuFile::stop(bool only_blocked)
     state.includes.files[pos]->stop(only_blocked);
 }
 
+// Navigation, relocation, annotation merging and serialization all follow
+// INCL edges. Record a URL before descending, once per traversal.
+static bool
+first_visit(GMap<GURL, void *> &visited, const GURL &url)
+{
+  if (visited.contains(url))
+    return false;
+  visited[url] = 0;
+  return true;
+}
+
 GP<DjVuNavDir>
 DjVuFile::find_ndir(GMap<GURL, void *> & map)
 {
@@ -1493,10 +1479,8 @@ DjVuFile::find_ndir(GMap<GURL, void *> & map)
   
   if (dir) return dir;
   
-  if (!map.contains(state.source.url))
+  if (first_visit(map, state.source.url))
   {
-    map[state.source.url]=0;
-    
     GPList<DjVuFile> list=get_included_files(false);
     for(GPosition pos=list;pos;++pos)
     {
@@ -1524,10 +1508,8 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
   
   if (dir) return dir;
   
-  if (!map.contains(state.source.url))
+  if (first_visit(map, state.source.url))
   {
-    map[state.source.url]=0;
-    
     const GP<ByteStream> str(state.source.data_pool->get_stream());
     
     GUTF8String chkid;
@@ -1600,6 +1582,53 @@ DjVuFile::decode_ndir(void)
   return decode_ndir(map);
 }
 
+static void
+copy_buffered_component(const GP<ByteStream> &out, const GP<ByteStream> &component,
+                        GCriticalSection &guard)
+{
+  GCriticalSectionLock lock(&guard);
+  if (component && component->size())
+    {
+      if (out->tell())
+        out->write("", 1);
+      component->seek(0);
+      out->copy(*component);
+    }
+}
+
+// Merging has different framing from get_anno(). Old FORM:ANNO already
+// wraps its own chunks. Compressed ANTz needs no separator before it.
+static void
+merge_annotation_chunks(const GP<DataPool> &pool, const GP<ByteStream> &out,
+                        int level, int &max_level)
+{
+  const GP<ByteStream> stream = pool->get_stream();
+  const GP<IFFByteStream> input = IFFByteStream::create(stream);
+  GUTF8String id;
+  if (input->get_chunk(id))
+    while (input->get_chunk(id))
+      {
+        if (is_annotation(id))
+          {
+            if (max_level < level)
+              max_level = level;
+            if (out->tell() && id != "ANTz")
+              out->write("", 1);
+            if (id == "FORM:ANNO")
+              out->copy(*input->get_bytestream());
+            else
+              {
+                const GP<IFFByteStream> chunk = IFFByteStream::create(out);
+                chunk->put_chunk(id);
+                chunk->copy(*input->get_bytestream());
+                chunk->close_chunk();
+              }
+          }
+        input->close_chunk();
+      }
+  pool->clear_stream();
+}
+
 void
 DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
   const GP<ByteStream> &gstr_out, const GList<GURL> & ignore_list,
@@ -1607,11 +1636,8 @@ DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
 {
   DEBUG_MSG("DjVuFile::get_merged_anno()\n");
   GURL url=file->get_url();
-  if (!map.contains(url))
+  if (first_visit(map, url))
   {
-    ByteStream &str_out=*gstr_out;
-    map[url]=0;
-
     // Do the included files first (To make sure that they have
     // less precedence)
     // Depending on if we have all data present, we will
@@ -1621,62 +1647,12 @@ DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
     for(GPosition pos=list;pos;++pos)
       get_merged_anno(list[pos], gstr_out, ignore_list, level+1, max_level, map);
 
-    // Now process the DjVuFile's own annotations
     if (!ignore_list.contains(file->get_url()))
       {
-	if (!file->is_data_present() ||
-	    (file->is_modified() && file->anno))
-	  {
-	    // Process the decoded (?) anno
-	    GCriticalSectionLock lock(&file->state.anno_lock);
-	    if (file->anno && file->anno->size())
-	      {
-		if (str_out.tell())
-		  {
-		    str_out.write((void *) "", 1);
-		  }
-		file->anno->seek(0);
-		str_out.copy(*file->anno);
-	      }
-	  } else if (file->is_data_present())
-	  {
-	    // Copy all annotations chunks, but do NOT modify
-	    // this->anno (to avoid correlation with DjVuFile::decode())
-	    const GP<ByteStream> str(file->state.source.data_pool->get_stream());
-	    const GP<IFFByteStream> giff(IFFByteStream::create(str));
-	    IFFByteStream &iff=*giff;
-	    GUTF8String chkid;
-	    if (iff.get_chunk(chkid))
-	      while(iff.get_chunk(chkid))
-		{
-		  if (chkid=="FORM:ANNO")
-		    {
-		      if (max_level<level)
-			max_level=level;
-		      if (str_out.tell())
-			{
-			  str_out.write((void *) "", 1);
-			}
-		      str_out.copy(*iff.get_bytestream());
-		    }
-		  else if (is_annotation(chkid)) // but not FORM:ANNO
-		    {
-		      if (max_level<level)
-			max_level=level;
-		      if (str_out.tell()&&chkid != "ANTz")
-			{
-			  str_out.write((void *) "", 1);
-			}
-		      const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-		      IFFByteStream &iff_out=*giff_out;
-		      iff_out.put_chunk(chkid);
-		      iff_out.copy(*iff.get_bytestream());
-		      iff_out.close_chunk();
-		    }
-		  iff.close_chunk();
-		}
-	    file->state.source.data_pool->clear_stream();
-	  }
+        if (!file->is_data_present() || (file->is_modified() && file->anno))
+          copy_buffered_component(gstr_out, file->anno, file->state.anno_lock);
+        else if (file->is_data_present())
+          merge_annotation_chunks(file->state.source.data_pool, gstr_out, level, max_level);
       }
   }
 }
@@ -1724,211 +1700,98 @@ DjVuFile::get_merged_anno(int * max_level_ptr)
 }
 
 
-// [LB->BCR] The following six functions get_anno, get_text, get_meta 
-// contain the same code in triplicate!!!
+typedef bool (*ChunkFilter)(const GUTF8String &);
+
+// Prefer the in-memory component if the file is incomplete or modified.
+// Otherwise read directly from the source without disturbing the decoder.
+static void
+copy_component(const GP<DjVuFile> &file, const GP<ByteStream> &out,
+               const GP<ByteStream> &component, GCriticalSection &guard,
+               const GP<DataPool> &pool, ChunkFilter matches)
+{
+  if (!file->is_data_present() || (file->is_modified() && component))
+    copy_buffered_component(out, component, guard);
+  else if (file->is_data_present())
+    {
+      const GP<ByteStream> stream = pool->get_stream();
+      const GP<IFFByteStream> input = IFFByteStream::create(stream);
+      GUTF8String id;
+      if (input->get_chunk(id))
+        while (input->get_chunk(id))
+          {
+            if (matches(id))
+              {
+                if (out->tell())
+                  out->write("", 1);
+                const GP<IFFByteStream> chunk = IFFByteStream::create(out);
+                chunk->put_chunk(id);
+                chunk->copy(*input->get_bytestream());
+                chunk->close_chunk();
+              }
+            input->close_chunk();
+          }
+      pool->clear_stream();
+    }
+}
 
 void
-DjVuFile::get_anno(
-  const GP<DjVuFile> & file, const GP<ByteStream> &gstr_out)
+DjVuFile::get_anno(const GP<DjVuFile> &file, const GP<ByteStream> &out)
 {
   DEBUG_MSG("DjVuFile::get_anno()\n");
-  ByteStream &str_out=*gstr_out;
-  if (!file->is_data_present() ||
-      (file->is_modified() && file->anno))
-    {
-      // Process the decoded (?) anno
-      GCriticalSectionLock lock(&file->state.anno_lock);
-      if (file->anno && file->anno->size())
-	{
-	  if (str_out.tell())
-	    {
-	      str_out.write((void *) "", 1);
-	    }
-	  file->anno->seek(0);
-	  str_out.copy(*file->anno);
-	}
-    } else if (file->is_data_present())
-    {
-      // Copy all anno chunks, but do NOT modify
-      // DjVuFile::anno (to avoid correlation with DjVuFile::decode())
-      const GP<ByteStream> str=file->state.source.data_pool->get_stream();
-      const GP<IFFByteStream> giff=IFFByteStream::create(str);
-      IFFByteStream &iff=*giff;
-      GUTF8String chkid;
-      if (iff.get_chunk(chkid))
-	{
-	  while(iff.get_chunk(chkid))
-	    {
-	      if (is_annotation(chkid))
-		{
-		  if (str_out.tell())
-		    {
-		      str_out.write((void *) "", 1);
-		    }
-		  const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-		  IFFByteStream &iff_out=*giff_out;
-		  iff_out.put_chunk(chkid);
-		  iff_out.copy(*iff.get_bytestream());
-		  iff_out.close_chunk();
-		}
-	      iff.close_chunk();
-	    }
-	}
-      file->state.source.data_pool->clear_stream();
-    }
+  copy_component(file, out, file->anno, file->state.anno_lock,
+                 file->state.source.data_pool, is_annotation);
 }
 
 void
-DjVuFile::get_text(
-  const GP<DjVuFile> & file, const GP<ByteStream> &gstr_out)
+DjVuFile::get_text(const GP<DjVuFile> &file, const GP<ByteStream> &out)
 {
   DEBUG_MSG("DjVuFile::get_text()\n");
-  ByteStream &str_out=*gstr_out;
-  if (!file->is_data_present() ||
-      (file->is_modified() && file->text))
-    {
-      // Process the decoded (?) text
-      GCriticalSectionLock lock(&file->state.text_lock);
-      if (file->text && file->text->size())
-	{
-	  if (str_out.tell())
-	    {
-	      str_out.write((void *) "", 1);
-	    }
-	  file->text->seek(0);
-	  str_out.copy(*file->text);
-	}
-    } else if (file->is_data_present())
-    {
-      // Copy all text chunks, but do NOT modify
-      // DjVuFile::text (to avoid correlation with DjVuFile::decode())
-      const GP<ByteStream> str=file->state.source.data_pool->get_stream();
-      const GP<IFFByteStream> giff=IFFByteStream::create(str);
-      IFFByteStream &iff=*giff;
-      GUTF8String chkid;
-      if (iff.get_chunk(chkid))
-	{
-	  while(iff.get_chunk(chkid))
-	    {
-	      if (is_text(chkid))
-		{
-		  if (str_out.tell())
-		    {
-		      str_out.write((void *) "", 1);
-		    }
-		  const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-		  IFFByteStream &iff_out=*giff_out;
-		  iff_out.put_chunk(chkid);
-		  iff_out.copy(*iff.get_bytestream());
-		  iff_out.close_chunk();
-		}
-	      iff.close_chunk();
-	    }
-	}
-      file->state.source.data_pool->clear_stream();
-    }
+  copy_component(file, out, file->text, file->state.text_lock,
+                 file->state.source.data_pool, is_text);
 }
 
 void
-DjVuFile::get_meta(
-  const GP<DjVuFile> & file, const GP<ByteStream> &gstr_out)
+DjVuFile::get_meta(const GP<DjVuFile> &file, const GP<ByteStream> &out)
 {
   DEBUG_MSG("DjVuFile::get_meta()\n");
-  ByteStream &str_out=*gstr_out;
-  if (!file->is_data_present() ||
-      (file->is_modified() && file->meta))
-    {
-      // Process the decoded (?) meta
-      GCriticalSectionLock lock(&file->state.meta_lock);
-      if (file->meta && file->meta->size())
-	{
-	  if (str_out.tell())
-	    {
-	      str_out.write((void *) "", 1);
-	    }
-	  file->meta->seek(0);
-	  str_out.copy(*file->meta);
-	}
-    } else if (file->is_data_present())
-    {
-      // Copy all meta chunks, but do NOT modify
-      // DjVuFile::meta (to avoid correlation with DjVuFile::decode())
-      const GP<ByteStream> str=file->state.source.data_pool->get_stream();
-      const GP<IFFByteStream> giff=IFFByteStream::create(str);
-      IFFByteStream &iff=*giff;
-      GUTF8String chkid;
-      if (iff.get_chunk(chkid))
-	{
-	  while(iff.get_chunk(chkid))
-	    {
-	      if (is_meta(chkid))
-		{
-		  if (str_out.tell())
-		    {
-		      str_out.write((void *) "", 1);
-		    }
-		  const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-		  IFFByteStream &iff_out=*giff_out;
-		  iff_out.put_chunk(chkid);
-		  iff_out.copy(*iff.get_bytestream());
-		  iff_out.close_chunk();
-		}
-	      iff.close_chunk();
-	    }
-	}
-      file->state.source.data_pool->clear_stream();
-    }
+  copy_component(file, out, file->meta, file->state.meta_lock,
+                 file->state.source.data_pool, is_meta);
+}
+
+static GP<ByteStream>
+rewind_component(const GP<ByteStream> &stream)
+{
+  if (!stream->tell())
+    return 0;
+  stream->seek(0);
+  return stream;
 }
 
 GP<ByteStream>
 DjVuFile::get_anno(void)
 {
-  DEBUG_MSG("DjVuFile::get_text(void)\n");
-  GP<ByteStream> gstr(ByteStream::create());
-  get_anno(this, gstr);
-  ByteStream &str=*gstr;
-  if (!str.tell())
-  { 
-    gstr=0;
-  }else
-  {
-    str.seek(0);
-  }
-  return gstr;
+  DEBUG_MSG("DjVuFile::get_anno(void)\n");
+  GP<ByteStream> out = ByteStream::create();
+  get_anno(this, out);
+  return rewind_component(out);
 }
 
 GP<ByteStream>
 DjVuFile::get_text(void)
 {
   DEBUG_MSG("DjVuFile::get_text(void)\n");
-  GP<ByteStream> gstr(ByteStream::create());
-  get_text(this, gstr);
-  ByteStream &str=*gstr;
-  if (!str.tell())
-  { 
-    gstr=0;
-  }else
-  {
-    str.seek(0);
-  }
-  return gstr;
+  GP<ByteStream> out = ByteStream::create();
+  get_text(this, out);
+  return rewind_component(out);
 }
 
 GP<ByteStream>
 DjVuFile::get_meta(void)
 {
   DEBUG_MSG("DjVuFile::get_meta(void)\n");
-  GP<ByteStream> gstr(ByteStream::create());
-  get_meta(this, gstr);
-  ByteStream &str=*gstr;
-  if (!str.tell())
-  { 
-    gstr=0;
-  }else
-  {
-    str.seek(0);
-  }
-  return gstr;
+  GP<ByteStream> out = ByteStream::create();
+  get_meta(this, out);
+  return rewind_component(out);
 }
 
 void
@@ -1962,9 +1825,11 @@ DjVuFile::trigger_cb(void)
     process_incl_chunks();
   
   bool all=true;
-  state.includes.lock.lock();
-  GPList<DjVuFile> files_list=state.includes.files;
-  state.includes.lock.unlock();
+  GPList<DjVuFile> files_list;
+  {
+    GCriticalSectionLock lock(&state.includes.lock);
+    files_list = state.includes.files;
+  }
   for(GPosition pos=files_list;pos&&(all=files_list[pos]->is_all_data_present());++pos)
     EMPTY_LOOP;
   if (all)
@@ -2003,10 +1868,8 @@ void
 DjVuFile::move(GMap<GURL, void *> & map, const GURL & dir_url)
 // This function may block for data.
 {
-  if (!map.contains(state.source.url))
+  if (first_visit(map, state.source.url))
   {
-    map[state.source.url]=0;
-    
     state.source.url=GURL::UTF8(state.source.url.name(),dir_url);
     
     
@@ -2165,70 +2028,44 @@ DjVuFile::contains_chunk(const GUTF8String &chunk_name)
   return contains;
 }
 
-bool
-DjVuFile::contains_anno(void)
+static bool
+contains_component(const GP<DataPool> &pool, ChunkFilter matches)
 {
-  const GP<ByteStream> str(state.source.data_pool->get_stream());
-  
+  const GP<ByteStream> str(pool->get_stream());
+
   GUTF8String chkid;
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
   IFFByteStream &iff=*giff;
   if (!iff.get_chunk(chkid))
     G_THROW( ByteStream::EndOfFile );
-  
+
   while(iff.get_chunk(chkid))
   {
-    if (is_annotation(chkid))
+    if (matches(chkid))
       return true;
     iff.close_chunk();
   }
-  
-  state.source.data_pool->clear_stream();
+
+  pool->clear_stream();
   return false;
+}
+
+bool
+DjVuFile::contains_anno(void)
+{
+  return contains_component(state.source.data_pool, is_annotation);
 }
 
 bool
 DjVuFile::contains_text(void)
 {
-  const GP<ByteStream> str(state.source.data_pool->get_stream());
-  
-  GUTF8String chkid;
-  const GP<IFFByteStream> giff(IFFByteStream::create(str));
-  IFFByteStream &iff=*giff;
-  if (!iff.get_chunk(chkid))
-    G_THROW( ByteStream::EndOfFile );
-  
-  while(iff.get_chunk(chkid))
-  {
-    if (is_text(chkid))
-      return true;
-    iff.close_chunk();
-  }
-  
-  state.source.data_pool->clear_stream();
-  return false;
+  return contains_component(state.source.data_pool, is_text);
 }
 
 bool
 DjVuFile::contains_meta(void)
 {
-  const GP<ByteStream> str(state.source.data_pool->get_stream());
-  
-  GUTF8String chkid;
-  const GP<IFFByteStream> giff(IFFByteStream::create(str));
-  IFFByteStream &iff=*giff;
-  if (!iff.get_chunk(chkid))
-    G_THROW( ByteStream::EndOfFile );
-  
-  while(iff.get_chunk(chkid))
-  {
-    if (is_meta(chkid))
-      return true;
-    iff.close_chunk();
-  }
-  
-  state.source.data_pool->clear_stream();
-  return false;
+  return contains_component(state.source.data_pool, is_meta);
 }
 
 //*****************************************************************************
@@ -2262,9 +2099,8 @@ DjVuFile::add_djvu_data(IFFByteStream & ostr, GMap<GURL, void *> & map,
                         const bool included_too, const bool no_ndir)
 {
   check();
-  if (map.contains(state.source.url)) return;
-  bool top_level = !map.size();
-  map[state.source.url]=0;
+  const bool top_level = !map.size();
+  if (!first_visit(map, state.source.url)) return;
   bool processed_annotation = false;
   bool processed_text = false;
   bool processed_meta = false;
@@ -2465,26 +2301,25 @@ DjVuFile::get_meta(ByteStream &out)
 //******************************* Modifying **********************************
 //****************************************************************************
 
-void
-DjVuFile::remove_anno(void)
+static GP<DataPool>
+without_component(const GP<DataPool> &pool, ChunkFilter matches)
 {
-  DEBUG_MSG("DjVuFile::remove_anno()\n");
-  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
+  const GP<ByteStream> str_in(pool->get_stream());
   const GP<ByteStream> gstr_out(ByteStream::create());
-  
+
   GUTF8String chkid;
   const GP<IFFByteStream> giff_in(IFFByteStream::create(str_in));
   IFFByteStream &iff_in=*giff_in;
   if (!iff_in.get_chunk(chkid))
     G_THROW( ByteStream::EndOfFile );
-  
+
   const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
   IFFByteStream &iff_out=*giff_out;
   iff_out.put_chunk(chkid);
-  
+
   while(iff_in.get_chunk(chkid))
   {
-    if (!is_annotation(chkid))
+    if (!matches(chkid))
     {
       iff_out.put_chunk(chkid);
       iff_out.copy(*iff_in.get_bytestream());
@@ -2492,16 +2327,21 @@ DjVuFile::remove_anno(void)
     }
     iff_in.close_chunk();
   }
-  
+
   iff_out.close_chunk();
-  
+
   gstr_out->seek(0, SEEK_SET);
-  state.source.data_pool=DataPool::create(gstr_out);
-  state.chunks_number=-1;
-  
-  anno=0;
-  
-  state.flags|=MODIFIED;
+  return DataPool::create(gstr_out);
+}
+
+void
+DjVuFile::remove_anno(void)
+{
+  DEBUG_MSG("DjVuFile::remove_anno()\n");
+  state.source.data_pool = without_component(state.source.data_pool, is_annotation);
+  state.chunks_number = -1;
+  anno = 0;
+  state.flags |= MODIFIED;
   state.source.data_pool->clear_stream();
 }
 
@@ -2509,39 +2349,10 @@ void
 DjVuFile::remove_text(void)
 {
   DEBUG_MSG("DjVuFile::remove_text()\n");
-  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
-  const GP<ByteStream> gstr_out(ByteStream::create());
-  
-  GUTF8String chkid;
-  const GP<IFFByteStream> giff_in(IFFByteStream::create(str_in));
-  IFFByteStream &iff_in=*giff_in;
-  if (!iff_in.get_chunk(chkid))
-    G_THROW( ByteStream::EndOfFile );
-  
-  const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-  IFFByteStream &iff_out=*giff_out;
-  iff_out.put_chunk(chkid);
-  
-  while(iff_in.get_chunk(chkid))
-  {
-    if (!is_text(chkid))
-    {
-      iff_out.put_chunk(chkid);
-      iff_out.copy(*iff_in.get_bytestream());
-      iff_out.close_chunk();
-    }
-    iff_in.close_chunk();
-  }
-  
-  iff_out.close_chunk();
-  
-  gstr_out->seek(0, SEEK_SET);
-  state.source.data_pool=DataPool::create(gstr_out);
-  state.chunks_number=-1;
-  
-  text=0;
-  
-  state.flags|=MODIFIED;
+  state.source.data_pool = without_component(state.source.data_pool, is_text);
+  state.chunks_number = -1;
+  text = 0;
+  state.flags |= MODIFIED;
   state.source.data_pool->clear_stream();
 }
 
@@ -2549,39 +2360,10 @@ void
 DjVuFile::remove_meta(void)
 {
   DEBUG_MSG("DjVuFile::remove_meta()\n");
-  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
-  const GP<ByteStream> gstr_out(ByteStream::create());
-  
-  GUTF8String chkid;
-  const GP<IFFByteStream> giff_in(IFFByteStream::create(str_in));
-  IFFByteStream &iff_in=*giff_in;
-  if (!iff_in.get_chunk(chkid))
-    G_THROW( ByteStream::EndOfFile );
-  
-  const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-  IFFByteStream &iff_out=*giff_out;
-  iff_out.put_chunk(chkid);
-  
-  while(iff_in.get_chunk(chkid))
-  {
-    if (!is_meta(chkid))
-    {
-      iff_out.put_chunk(chkid);
-      iff_out.copy(*iff_in.get_bytestream());
-      iff_out.close_chunk();
-    }
-    iff_in.close_chunk();
-  }
-  
-  iff_out.close_chunk();
-  
-  gstr_out->seek(0, SEEK_SET);
-  state.source.data_pool=DataPool::create(gstr_out);
-  state.chunks_number=-1;
-  
-  meta=0;
-  
-  state.flags|=MODIFIED;
+  state.source.data_pool = without_component(state.source.data_pool, is_meta);
+  state.chunks_number = -1;
+  meta = 0;
+  state.flags |= MODIFIED;
   state.source.data_pool->clear_stream();
 }
 
@@ -2807,28 +2589,44 @@ DjVuFile::change_info(GP<DjVuInfo> xinfo,const bool do_reset)
 }
 
 #ifndef NEED_DECODER_ONLY
+static void
+replace_text(DjVuFile &file, const GP<DjVuTXT> &txt, bool do_reset, GCriticalSection &guard)
+{
+  GP<DjVuText> content = DjVuText::create();
+  if (file.contains_text())
+    {
+      const GP<ByteStream> existing = file.get_text();
+      if (existing)
+        content->decode(existing);
+    }
+  GCriticalSectionLock lock(&guard);
+  file.set_modified(true);
+  if (do_reset)
+    file.reset();
+  content->txt = txt;
+  file.text = ByteStream::create();
+  content->encode(file.text);
+}
+
 void
 DjVuFile::change_text(GP<DjVuTXT> txt,const bool do_reset)
 {
   DEBUG_MSG("DjVuFile::change_text()\n");
-  GP<DjVuText> gtext_c=DjVuText::create();
-  DjVuText &text_c=*gtext_c;
-  if(contains_text())
+  replace_text(*this, txt, do_reset, state.text_lock);
+}
+
+static void
+write_metadata(const GP<ByteStream> &stream, const GUTF8String &value)
+{
+  if (!value.length())
+    return;
+  const GP<IFFByteStream> iff = IFFByteStream::create(stream);
+  iff->put_chunk("METz");
   {
-    const GP<ByteStream> file_text(get_text());
-    if(file_text)
-    {
-      text_c.decode(file_text);
-    }
+    GP<ByteStream> compressed = BSByteStream::create(iff->get_bytestream(), 50);
+    compressed->writestring(value);
   }
-  GCriticalSectionLock lock(&state.text_lock);
-  // Mark this as modified
-  set_modified(true);
-  if(do_reset)
-    reset();
-  text_c.txt = txt;
-  text=ByteStream::create();
-  text_c.encode(text);
+  iff->close_chunk();
 }
 
 void
@@ -2845,17 +2643,7 @@ DjVuFile::change_meta(const GUTF8String &xmeta,const bool do_reset)
     reset();
   GCriticalSectionLock lock(&state.meta_lock);
   meta=ByteStream::create();
-  if(xmeta.length())
-  {
-    const GP<IFFByteStream> giff=IFFByteStream::create(meta);
-    IFFByteStream &iff=*giff;
-    iff.put_chunk("METz");
-    {
-      GP<ByteStream> gbsiff=BSByteStream::create(iff.get_bytestream(),50);
-      gbsiff->writestring(xmeta);
-    }
-    iff.close_chunk();
-  }
+  write_metadata(meta, xmeta);
 }
 #endif
 

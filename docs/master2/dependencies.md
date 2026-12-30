@@ -47,3 +47,17 @@ the original page ID. It also checks the remaining ID after deletion.
 ```sh
 "$BUILD/tests/master2/field-groups" "$PWD/doc/lizard2002.djvu"
 ```
+
+## DjVuFile
+
+Navigation, annotation merging, relocation and serialization record
+visited URLs before following INCL references. The layer readers handle
+mask, JPEG and palette decoding. Text, annotation and metadata operations
+share chunk selection, buffering, presence checks and removal code.
+Merged annotations retain their separate framing rules for FORM:ANNO
+and ANTz. The reader processes included files first, so local
+annotations still take precedence. The trigger callback uses a scoped
+lock while copying the include list.
+
+Run `annotation-regression.py` and `palette-regression.py` with the
+installed prefix and source root. Run `switch-mmr.py` with the prefix.
