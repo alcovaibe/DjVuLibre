@@ -46,3 +46,42 @@ if test "$tiff" = yes; then
         echo "PASS: two-page PDF exports with raw and zip settings, no diagnostics"
     fi
 fi
+
+# Six disconnected marks in two lines. The highest mark on each line
+# is not the leftmost, so the two sorting passes give different orders.
+{
+    printf 'P4\n64 48\n'
+    y=0
+    while test "$y" -lt 48; do
+        case $y in
+            2|3|4)          printf '\000\000\000\377\000\000\000\000' ;;
+            [5-9]|1[0-3])   printf '\000\377\000\377\000\377\000\000' ;;
+            1[4-6])         printf '\000\377\000\000\000\000\000\000' ;;
+            2[89]|3[01])    printf '\000\000\000\000\000\000\377\000' ;;
+            3[2-9]|4[0-2])  printf '\000\000\377\000\377\000\377\000' ;;
+            *)              printf '\000\000\000\000\000\000\000\000' ;;
+        esac
+        y=$((y + 1))
+    done
+} > "$work/marks.pbm"
+
+"$tools/cjb2$ext" "$work/marks.pbm" "$work/cjb2.djvu"
+for fmt in ppm rle; do
+    "$tools/ddjvu$ext" -1 -format="$fmt" "$work/cjb2.djvu" "$work/marks.$fmt"
+done
+"$tools/cpaldjvu$ext" "$work/marks.ppm" "$work/cpaldjvu.djvu"
+"$tools/csepdjvu$ext" "$work/marks.rle" "$work/csepdjvu.djvu"
+
+# Reordering disjoint marks leaves the pixels unchanged. The Sjbz chunk
+# from 342f1ab also checks the sequence of the six encoded blits.
+{
+    printf '\201\372\272\155\034\352\336\365\247\241\214\333\331'
+    printf '\143\124\102\161\232\312\232\160\152\322\205\306\075'
+} > "$work/marks.jb2"
+for encoder in cjb2 cpaldjvu csepdjvu; do
+    "$tools/ddjvu$ext" -1 -mode=mask -format=pbm "$work/$encoder.djvu" "$work/$encoder.pbm"
+    cmp "$work/marks.pbm" "$work/$encoder.pbm"
+    "$tools/djvuextract$ext" "$work/$encoder.djvu" "Sjbz=$work/$encoder.jb2"
+    cmp "$work/marks.jb2" "$work/$encoder.jb2"
+done
+echo 'PASS: cjb2, cpaldjvu and csepdjvu two-line masks and JB2 order'

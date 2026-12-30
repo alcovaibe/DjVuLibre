@@ -141,3 +141,105 @@ The five CodeQL maintainability queries reported the same 74 classes
 above ten dependencies. The four enabled clang-tidy rules reported zero
 diagnostics. The [PDF follow-up](tiff-types.md#pdf-directory-diagnostics-after-the-c11-migration)
 records both libtiff diagnostics, their fixes and the all-page comparison.
+
+## Shared JB2 reading order
+
+The follow-up to [342f1ab](https://github.com/alcovaibe/DjVuLibre/commit/342f1abffb34a3cd216c6f1f2a77c376ad2e2308)
+moves the three copies of the connected-component ordering algorithm in
+`cjb2`, `cpaldjvu` and `csepdjvu` into a [private tool header](../../tools/reading-order.h).
+Each encoder retains its own descriptor and run types. Automake and the
+three Visual Studio projects include the header. No installed header,
+library source, format identifier or command-line option changed.
+
+### Algorithm and storage
+
+1. Return immediately for fewer than two regular components. Copy only
+   the regular prefix into a local vector. The special suffix stays in
+   place. The vector and a reusable vector of lower edges release their
+   storage on both normal return and exception unwinding. Previously a
+   failed second allocation could leave the first array allocated.
+2. Sort by descending top, ascending left edge and ascending first run.
+   The first run breaks geometric ties because populated components own
+   disjoint nonempty ranges of runs.
+3. Starting with the topmost component, gather candidates whose top pixel
+   reaches the running lower edge and lies within `max(32, width / 40)`
+   pixels of the first top. In DjVu coordinates the top pixel is
+   `ymax - 1`. A single candidate forms a line by itself.
+4. For multiple candidates use `std::nth_element` in descending order at
+   index `(count - 1) / 2`. This selects the upper median for an even
+   count. The old comparator also sorted descending despite its name.
+   Re-evaluate the line against this median across all remaining
+   components. Sort the resulting line by ascending left edge, descending
+   top and ascending first run.
+5. Copy the ordered descriptors back and update the component ID on
+   each of their runs. Color and other encoder-specific fields travel
+   with the descriptor. The image data stays in its original storage.
+
+Temporary storage is linear in the regular component count. The median
+step needs only one ranked value. No performance gain is assumed.
+
+### Required checks and comparison
+
+On native builds `make check` runs the [C++ test](../../tests/master2/reading-order.cpp)
+for even medians, equal edges, page width, multiple runs, colors and the
+special suffix. The [command-line test](../../tests/master2/build-check.sh)
+encodes six staggered marks on two lines in PBM, PPM and R4 form. It
+compares the decoded masks and the 26-byte Sjbz payload from `342f1ab`.
+Skipping the sort in each old encoder left the mask unchanged and
+failed the payload comparison. Review the reference bytes if a future
+change intentionally alters the JB2 representation.
+
+For a larger comparison, install the reference and candidate with the
+same options and codec libraries. Run from the repository root. The
+[generator](../../tests/master2/reading-order.py) needs Python 3 and the
+two installations. It writes temporary inputs and removes them on exit.
+
+```sh
+python3 tests/master2/reading-order.py "$OLD_FULL" "$NEW_FULL"
+python3 tests/master2/reading-order.py "$OLD_SMALL" "$NEW_SMALL"
+python3 tests/master2/abi-check.py "$OLD_FULL" "$NEW_FULL"
+python3 tests/master2/abi-check.py --static "$OLD_SMALL" "$NEW_SMALL"
+python3 tests/master2/windows-build.py
+```
+
+The Linux x86-64 comparison used GCC 14.2 and C++11. All 29 inputs per
+encoder passed in each profile, including empty and single-mark pages,
+color changes, coincident edges, subdivision boundaries, different page
+widths and seeded multiline inputs. All 174 pairs of complete DjVu files
+matched byte for byte. The decoded masks or RGB foregrounds matched both
+the reference output and the generated source. An additional local check
+compared 20,000 generated descriptor sequences and their run IDs with
+the old cjb2 routine. All matched.
+
+| Native checks | 342f1ab | After both changes |
+| --- | ---: | ---: |
+| Full build with pinned codecs | 21 | 24 |
+| Minimal static build | 18 | 20 |
+| Installed smoke groups | 20 + 16 | 20 + 16 |
+| Shared library names and types | 2,864 | 2,864 |
+| Distinct static definitions | 2,867 | 2,867 |
+
+The public header matrix passed all 38 probes. C11 and C++98 clients ran
+against both shared libraries. The earlier GCC layout comparison against
+`1a542b9` still matched for 72 virtual tables and 262 class layouts in
+C++11 and C++17. The optional standalone `-Wall -Wextra -Werror` probe
+encountered unused parameters in the existing GContainer.h and
+GSmartPointer.h. The reading-order test passed with `-Wall -Werror`.
+The project flags and warning policy are unchanged.
+
+Clang-tidy 23.1.8 reported zero diagnostics across 80 translation units
+under the four configured rules. ShellCheck passed four scripts. Lizard
+counted 3,514 functions, 158 above complexity 15 and a maximum of 111.
+The shared line and ordering functions scored 7 and 10. The PDF image
+and tile routines dropped from 77 and 57 to 65 and 46. These numbers
+cover the source tree, including conditional code.
+
+LLVM-MinGW cross-builds produced the DLL, 17 utilities and a C client
+for x86, x64 and ARM64. All DjVuLibre imports in those binaries resolved
+against the matching DLL. Export names matched the C++11 baseline, with
+3,052 on x86, 3,053 on x64 and 3,055 on ARM64. Only the ARM64 profile
+included the optional codecs. The 21 MSVC project manifests passed
+the structural checks. Existing Windows warnings include Libtool path
+conversion for uninstalled launchers, ignored DLL attributes and three
+size-format warnings in TIFF allocation diagnostics on ARM64. Native
+Windows execution and MSVC compilation remain outstanding.

@@ -16,14 +16,14 @@ bzz_LDADD = $(DJLIB) $(PTHREAD_LIBS)
 c44_SOURCES = c44.cpp common.h
 c44_LDADD = $(DJLIB) $(PTHREAD_LIBS)
 
-cjb2_SOURCES = cjb2.cpp jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
+cjb2_SOURCES = cjb2.cpp reading-order.h jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
 cjb2_CPPFLAGS = $(AM_CPPFLAGS) $(TIFF_CFLAGS)
 cjb2_LDADD = $(DJLIB) $(TIFF_LIBS) $(PTHREAD_LIBS)
 
-cpaldjvu_SOURCES = cpaldjvu.cpp jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
+cpaldjvu_SOURCES = cpaldjvu.cpp reading-order.h jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
 cpaldjvu_LDADD = $(DJLIB) $(PTHREAD_LIBS)
 
-csepdjvu_SOURCES = csepdjvu.cpp jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
+csepdjvu_SOURCES = csepdjvu.cpp reading-order.h jb2tune.cpp common.h jb2tune.h $(jb2cmp_SOURCES)
 csepdjvu_LDADD = $(DJLIB) $(PTHREAD_LIBS)
 
 ddjvu_SOURCES = ddjvu.cpp tiff2pdf.c tiff2pdf.h

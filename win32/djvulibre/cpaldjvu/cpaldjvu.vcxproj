@@ -101,6 +101,7 @@
   <ItemGroup>
     <ClInclude Include="..\..\..\tools\jb2cmp\classify.h" />
     <ClInclude Include="..\..\..\tools\jb2tune.h" />
+    <ClInclude Include="..\..\..\tools\reading-order.h" />
     <ClInclude Include="..\..\..\tools\jb2cmp\mdjvucfg.h" />
     <ClInclude Include="..\..\..\tools\jb2cmp\minidjvu.h" />
     <ClInclude Include="..\..\..\tools\jb2cmp\patterns.h" />

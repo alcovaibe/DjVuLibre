@@ -118,6 +118,7 @@
 #include "GURL.h"
 #include "DjVuMessage.h"
 #include "jb2tune.h"
+#include "reading-order.h"
 #include "common.h"
 #if HAVE_TIFF
 #include <tiffio.h>
@@ -560,100 +561,11 @@ CCImage::merge_and_split_ccs()
 }
 
 
-// -- Helps sorting cc
-static int 
-top_edges_descending (const void *pa, const void *pb)
-{
-  if (((CC*) pa)->bb.ymax != ((CC*) pb)->bb.ymax)
-    return (((CC*) pb)->bb.ymax - ((CC*) pa)->bb.ymax);
-  if (((CC*) pa)->bb.xmin != ((CC*) pb)->bb.xmin)
-    return (((CC*) pa)->bb.xmin - ((CC*) pb)->bb.xmin);
-  return (((CC*) pa)->frun - ((CC*) pb)->frun);
-}
-
-
-// -- Helps sorting cc
-static int 
-left_edges_ascending (const void *pa, const void *pb)
-{
-  if (((CC*) pa)->bb.xmin != ((CC*) pb)->bb.xmin)
-    return (((CC*) pa)->bb.xmin - ((CC*) pb)->bb.xmin);
-  if (((CC*) pb)->bb.ymax != ((CC*) pa)->bb.ymax)
-    return (((CC*) pb)->bb.ymax - ((CC*) pa)->bb.ymax);
-  return (((CC*) pa)->frun - ((CC*) pb)->frun);
-}
-
-
-// -- Helps sorting cc
-static int 
-integer_ascending (const void *pa, const void *pb)
-{
-  return ( *(int*)pb - *(int*)pa );
-}
-
-
-// -- Sort ccs in approximate reading order
-void 
+// -- Sort regular components in approximate reading order
+void
 CCImage::sort_in_reading_order()
 {
-  if (nregularccs<2) return;
-  CC *ccarray = new CC[nregularccs];
-  // Copy existing ccarray (but segregate special ccs)
-  int ccid;
-  for(ccid=0; ccid<nregularccs; ccid++)
-    ccarray[ccid] = ccs[ccid];
-  // Sort the ccarray list into top-to-bottom order.
-  qsort (ccarray, nregularccs, sizeof(CC), top_edges_descending);
-  // Subdivide the ccarray list roughly into text lines [LYB]
-  // - Determine maximal top deviation
-  int maxtopchange = width / 40;
-  if (maxtopchange < 32) 
-    maxtopchange = 32;
-  // - Loop until processing all ccs
-  int ccno = 0;
-  int *bottoms = new int[nregularccs];
-  while (ccno < nregularccs)
-    {
-      // - Gather first line approximation
-      int nccno;
-      int sublist_top = ccarray[ccno].bb.ymax-1;
-      int sublist_bottom = ccarray[ccno].bb.ymin;
-      for (nccno=ccno; nccno < nregularccs; nccno++)
-        {
-          if (ccarray[nccno].bb.ymax-1 < sublist_bottom) break;
-          if (ccarray[nccno].bb.ymax-1 < sublist_top - maxtopchange) break;
-          int bottom = ccarray[nccno].bb.ymin;
-          bottoms[nccno-ccno] = bottom;
-          if (bottom < sublist_bottom)
-            sublist_bottom = bottom;
-        }
-      // - If more than one candidate cc for the line
-      if (nccno > ccno + 1)
-        {
-          // - Compute median bottom
-          qsort(bottoms, nccno-ccno, sizeof(int), integer_ascending);
-          int bottom = bottoms[ (nccno-ccno-1)/2 ];
-          // - Compose final line
-          for (nccno=ccno; nccno < nregularccs; nccno++)
-            if (ccarray[nccno].bb.ymax-1 < bottom)
-              break;
-          // - Sort final line
-          qsort (ccarray+ccno, nccno-ccno, sizeof(CC), left_edges_ascending);
-        }
-      // - Next line
-      ccno = nccno;
-    }
-  // Copy ccarray back and renumber the runs
-  for(ccid=0; ccid<nregularccs; ccid++)
-    {
-      CC& cc = ccarray[ccid];
-      ccs[ccid] = cc;
-      for(int r=cc.frun; r<cc.frun+cc.nrun; r++)
-        runs[r].ccid = ccid;
-    }
-  // Free memory
-  delete [] bottoms;
-  delete[] ccarray;
+  jb2::sort_reading_order(ccs, runs, nregularccs, width);
 }
 
 

@@ -10,6 +10,10 @@ comparisons and the C++98 client. The [codec build](codecs.md) pins
 libjpeg-turbo 3.2.2, libtiff 4.7.2 and zlib 1.4 for repeatable tests.
 Use [the updated Windows build](windows-build.md) for MSVC and
 [the tool setup](analysis-tools.md) for local analysis.
+The [PDF checks](tiff-types.md#pdf-directory-diagnostics-after-the-c11-migration)
+compare all pages across three export settings. The
+[JB2 checks](cxx11.md#shared-jb2-reading-order) cover the shared C++11
+sorter and compare output from the three encoders.
 
 ## Branches and synchronization
 
