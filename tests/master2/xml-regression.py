@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Check DjVu XML round trips in temporary copies. Run with PREFIX SOURCE."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from xml.etree import ElementTree as ET
+
+
+class XMLRoundTrip(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.env = os.environ.copy()
+        libs = self.env.get("LD_LIBRARY_PATH")
+        self.env["LD_LIBRARY_PATH"] = str(prefix / "lib") + (":" + libs if libs else "")
+        self.env["LC_ALL"] = "C.UTF-8"
+
+    def tool(self, program, *args):
+        result = subprocess.run(
+            [prefix / "bin" / program, *args], cwd=self.work, env=self.env,
+            check=True, stdout=subprocess.PIPE, timeout=45,
+        )
+        return result.stdout
+
+    def export(self, document, *options):
+        self.tool("djvutoxml", *options, document, "page.xml")
+        return ET.parse(self.work / "page.xml")
+
+    def blank(self, name):
+        (self.work / "blank.pbm").write_bytes(b"P4\n16 16\n" + bytes(32))
+        self.tool("cjb2", "blank.pbm", name)
+
+    def set_text(self, name, script):
+        (self.work / "ocr.sed").write_text(script, encoding="utf-8")
+        self.tool("djvused", "-s", "-f", "ocr.sed", name)
+
+    def test_map_references_and_preservation(self):
+        """#4. Restore the exported layers and preserve the omitted ones."""
+        def layers():
+            root = ET.fromstring(self.tool("djvutoxml", "--page", "1", "book.djvu"))
+            words = [(w.text, w.get("coords")) for w in root.iter("WORD")]
+            areas = [a.attrib for a in root.iter("AREA")]
+            return words, areas
+
+        book = source / "doc" / "djvulibre-book-ru.djvu"
+        shutil.copyfile(book, self.work / "book.djvu")
+        original = layers()
+        self.assertTrue(all(original))
+        for options, text, anno in [
+            ((), True, True),
+            (("--with-text",), True, False),
+            (("--without-anno",), True, False),
+            (("--with-anno",), False, True),
+            (("--without-text",), False, True),
+            (("--with-text", "--with-anno"), True, True),
+            (("--without-text", "--without-anno"), False, False),
+        ]:
+            with self.subTest(options=options):
+                shutil.copyfile(book, self.work / "book.djvu")
+                xml = self.export("book.djvu", "--page", "1", *options)
+                obj, = xml.iter("OBJECT")
+                self.assertEqual(obj.find("HIDDENTEXT") is not None, text)
+                maps = list(xml.iter("MAP"))
+                if anno:
+                    area_map, = maps
+                    self.assertTrue(area_map.get("name"))
+                    self.assertEqual(obj.get("usemap"), area_map.get("name"))
+                else:
+                    self.assertNotIn("usemap", obj.attrib)
+                    self.assertFalse(maps)
+
+                # Destroy only what the XML should restore, ruling out a no-op import.
+                commands = ["select 1"]
+                if text:
+                    commands.append("remove-txt")
+                if anno:
+                    commands.append("remove-ant")
+                if len(commands) > 1:
+                    self.tool("djvused", "-s", "-e", "; ".join(commands), "book.djvu")
+                    self.assertEqual(layers(), ([] if text else original[0],
+                                                [] if anno else original[1]))
+                self.tool("djvuxmlparser", "page.xml")
+                self.assertEqual(layers(), original)
+
+    def test_hidden_text_controls(self):
+        """#7. XML 1.0 disallows form feed even in a character reference."""
+        self.blank("line.djvu")
+        raw = r"foo\fbar\013baz\035quux\037end A&B <x> Привет\t다음\rA\nB"
+        expected = "foo bar baz quux end A&B <x> Привет\t다음\rA\nB"
+        self.set_text("line.djvu", 'select 1\nset-txt\n'
+                      f'(page 0 0 16 16 (line 1 1 15 15 "{raw}"))\n.\n')
+        xml = self.export("line.djvu")
+        self.assertEqual(xml.findtext(".//LINE").strip(), expected)
+        self.tool("djvused", "-s", "-e", "remove-txt", "line.djvu")
+        self.assertFalse(self.tool("djvutxt", "line.djvu").strip())
+        self.tool("djvuxmlparser", "page.xml")
+        self.assertEqual(self.export("line.djvu").findtext(".//LINE").strip(), expected)
+
+    def test_word_and_page_identity(self):
+        """#12 and #25. Match hyphenated words to page IDs independently of map names."""
+        pages = ["web1990gard_p173.djvu", "web1990gard_p174.djvu"]
+        words = ["Page-173", "Тест-174-A"]
+        for page in pages:
+            self.blank(page)
+        self.tool("djvm", "-c", "book.djvu", *pages)
+        self.set_text("book.djvu", "".join(
+            f'select {i}\nset-txt\n(page 0 0 16 16 (line 1 1 15 15 '
+            f'(word 1 1 15 15 "{word}")))\n.\n'
+            for i, word in enumerate(words, 1)
+        ))
+        xml = self.export("book.djvu")
+        self.assertEqual([w.text for w in xml.iter("WORD")], words)
+        body = xml.find("BODY")
+        objects = body.findall("OBJECT")
+        maps = body.findall("MAP")
+        self.assertEqual([o.find("PARAM[@name='PAGE']").get("value") for o in objects], pages)
+        self.assertEqual(len(maps), len(objects))
+        for i, (obj, area_map) in enumerate(zip(objects, maps)):
+            obj.set("usemap", f"map-{i}")
+            area_map.set("name", f"map-{i}")
+        # A positional import would now put the words on the wrong pages.
+        body[:] = objects[::-1] + maps
+        xml.write(self.work / "edited.xml", encoding="utf-8", xml_declaration=True)
+        self.tool("djvused", "-s", "-e", "remove-txt", "book.djvu")
+        self.assertFalse(self.tool("djvutxt", "book.djvu").strip())
+        self.tool("djvuxmlparser", "edited.xml")
+        for i, word in enumerate(words, 1):
+            text = self.tool("djvutxt", f"--page={i}", "book.djvu")
+            self.assertEqual(text.decode("utf-8").strip(), word)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prefix", type=Path)
+    parser.add_argument("source", type=Path)
+    args = parser.parse_args()
+    prefix, source = args.prefix.resolve(), args.source.resolve()
+    unittest.main(argv=[__file__], verbosity=2)

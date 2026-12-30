@@ -1431,9 +1431,12 @@ DjVuImage::writeXML(ByteStream &str_out,const GURL &doc_url,const int flags) con
   {
     str_out.writestring(Object+doc_url.get_string());
   }
+  GUTF8String usemap;
+  if(!(flags & NOMAP))
+    usemap=" usemap=\""+pagename.toEscaped()+"\"";
   str_out.writestring("\" type=\""+get_mimetype()+"\" height=\""
     +GUTF8String(height)+"\" width=\""+GUTF8String(get_width())
-    +"\" usemap=\""+pagename.toEscaped()+"\" >\n");
+    +"\""+usemap+" >\n");
   if(!(flags & NOINFO))
   {
     const GP<DjVuInfo> info(get_info());
@@ -1513,7 +1516,7 @@ DjVuImage::get_XML(const GURL &doc_url,const int flags) const
 {
   GP<ByteStream> gbs(ByteStream::create());
   ByteStream &bs=*gbs;
-  writeXML(bs,doc_url);
+  writeXML(bs,doc_url,flags);
   bs.seek(0L);
   return bs.getAsUTF8();
 }

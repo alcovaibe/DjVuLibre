@@ -886,6 +886,26 @@ writeText( ByteStream & str_out,
   str_out.writestring(tolayer(layer,zlayer));
 }
 
+// XML 1.0 forbids most C0 controls even as numeric references. Keep
+// adjacent words separate without changing the source text or zone offsets.
+static GUTF8String
+escapeXMLText(GUTF8String text)
+{
+  char *normalized = 0;
+  const char *bytes = text;
+  for (int i=0; bytes[i]; ++i)
+    {
+      const unsigned char c = bytes[i];
+      if (c < 0x20 && c != '\t' && c != '\n' && c != '\r')
+        {
+          if (!normalized)
+            bytes = normalized = text.getbuf();
+          normalized[i] = ' ';
+        }
+    }
+  return text.toEscaped();
+}
+
 static void
 writeText( ByteStream & str_out,
             const GUTF8String &textUTF8,
@@ -906,7 +926,7 @@ writeText( ByteStream & str_out,
     const int start=zone.text_start;
     const int end=textUTF8.firstEndSpace(start,zone.text_length);
     str_out.writestring(start_tag(zone.ztype,coords));
-    str_out.writestring(textUTF8.substr(start,end-start).toEscaped());
+    str_out.writestring(escapeXMLText(textUTF8.substr(start,end-start)));
     str_out.writestring(end_tag(zone.ztype));
   } else
   {

@@ -428,7 +428,9 @@ CCImage::merge_and_split_ccs(int smallsize, int largesize)
         }
       else if (ccheight>=largesize || ccwidth>=largesize)
         {
-          key.color = -ccid;
+          // Use a distinct negative key even for component zero. This key
+          // groups fragments of one component, while runs retain their color.
+          key.color = -1 - ccid;
           for(int runid=cc->frun; runid<cc->frun+cc->nrun; runid++)
             {
               Run *r = & runs[runid];
@@ -453,7 +455,7 @@ CCImage::merge_and_split_ccs(int smallsize, int largesize)
                       newrun.x1 = x;
                       x += splitsize;
                       newrun.x2 = x-1;
-                      newrun.color = key.color;
+                      newrun.color = r->color;
                       newrun.ccid = makeccid(key, map, ncc);
                     }
                   // append last run to the run array
@@ -461,7 +463,7 @@ CCImage::merge_and_split_ccs(int smallsize, int largesize)
                   newrun.y = r->y;
                   newrun.x1 = x;
                   newrun.x2 = x_end;
-                  newrun.color = key.color;
+                  newrun.color = r->color;
                   newrun.ccid = makeccid(key, map, ncc);
                 }
             }

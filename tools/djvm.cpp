@@ -130,6 +130,7 @@
 //@}
 
 #include "GException.h"
+#include "ByteStream.h"
 #include "DjVuDocEditor.h"
 #include "GOS.h"
 #include "DjVuMessage.h"
@@ -195,8 +196,25 @@ create(GArray<GUTF8String> &argv)
    doc->insert_group(list);
 
    const GURL::Filename::UTF8 url(argv[2]);
-      // Save in BUNDLED format
-   doc->save_as(url, true);
+   // GURL normalizes both "-" and "./-" to the same URL. Keep the
+   // command-line distinction here, before the general stream handling.
+   if (argv[2] == "-")
+     doc->write(ByteStream::get_stdout("wb"));
+   else if (url.fname() == "-")
+     {
+       GP<ByteStream> data = ByteStream::create();
+       doc->write(data);
+       data->seek(0);
+       FILE *file = fopen((const char *)url.NativeFilename(), "wb");
+       if (!file)
+         G_THROW(ERR_MSG("ByteStream.open_fail") "\t" + url.name()
+                 + "\t" + GNativeString(strerror(errno)).getNative2UTF8());
+       GP<ByteStream> output = ByteStream::create(file, "wb", true);
+       output->copy(*data);
+       output->flush();
+     }
+   else
+     doc->save_as(url, true);
 }
 
 static void

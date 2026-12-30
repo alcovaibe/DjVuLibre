@@ -253,8 +253,21 @@ elements.  Since languages such as Japanese do not use spaces between
 words, it is quite common for Asian OCR engines to use
 .B WORD
 as characters instead.
+.PP
+During export, control characters below U+0020 that XML 1.0 excludes,
+such as form feed, become spaces in hidden text.
+This conversion is lossy.
+Tab, line feed and carriage return remain legal XML character references.
 
 .SS MAP Elements
+With
+.BR --without-anno ,
+the exporter omits both the
+.B MAP
+element and its
+.B usemap
+reference. Importing such a document leaves existing annotations in place.
+.PP
 The body of the 
 .B MAP
 elements consist of 

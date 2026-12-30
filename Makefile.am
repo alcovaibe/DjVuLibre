@@ -25,7 +25,8 @@ EXTRA_DIST += AGENTS.md .gitignore .github/README.md \
  docs/master2/windows-build.md tests/master2/windows-build.py \
  tests/master2/analyze.py tests/master2/quality.qls \
  tests/master2/build-check.sh tests/master2/cases.py tests/master2/check-dist.py \
- tests/master2/compare.sh \
+ tests/master2/cli-regression.py tests/master2/compare.sh \
+ tests/master2/palette-regression.py tests/master2/xml-regression.py \
  tests/master2/header-matrix.py tests/master2/read.c tests/master2/smoke.sh
 
 check-local:

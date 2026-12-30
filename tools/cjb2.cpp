@@ -113,6 +113,7 @@
 #include "GBitmap.h"
 #include "JB2Image.h"
 #include "DjVuInfo.h"
+#include "DjVmDoc.h"
 #include "GOS.h"
 #include "GURL.h"
 #include "DjVuMessage.h"
@@ -770,25 +771,19 @@ static void unmapproc(thandle_t, tdata_t, toff_t) {
 }
 
 static void
-read_tiff(CCImage &rimg, ByteStream *bs, cjb2opts &opts)
+read_tiff_page(CCImage &rimg, TIFF *tiff, cjb2opts &opts)
 {
-  TIFF *tiff = TIFFClientOpen("libtiff", "rm", (thandle_t)bs,
-                              readproc, writeproc, seekproc,
-                              closeproc, sizeproc, 
-                              mapproc, unmapproc );
-  if (! tiff)
-    G_THROW("Tiff image is corrupted (cannot open)");
   // bitonal
-  uint16 bps = 0, spp = 0;
+  uint16_t bps = 0, spp = 0;
   TIFFGetFieldDefaulted(tiff, TIFFTAG_BITSPERSAMPLE, &bps);
   TIFFGetFieldDefaulted(tiff, TIFFTAG_SAMPLESPERPIXEL, &spp);
   if (bps != 1 || spp != 1)
     G_THROW("Tiff image is not bitonal");
   // photometric
-  uint16 photo = PHOTOMETRIC_MINISWHITE;
+  uint16_t photo = PHOTOMETRIC_MINISWHITE;
   TIFFGetFieldDefaulted(tiff, TIFFTAG_PHOTOMETRIC, &photo);
   // image size
-  uint32 w, h;
+  uint32_t w, h;
   if (!TIFFGetFieldDefaulted(tiff, TIFFTAG_IMAGEWIDTH, &w) ||
       !TIFFGetFieldDefaulted(tiff, TIFFTAG_IMAGELENGTH, &h) )
     G_THROW("Tiff image size is not defined");
@@ -845,29 +840,14 @@ read_tiff(CCImage &rimg, ByteStream *bs, cjb2opts &opts)
       if (c)
         rimg.add_single_run(yy, lastx, w-1);
     }
-  // close
-  TIFFClose(tiff);
 }
 
 #endif // HAVE_TIFF
 
 
-void 
-cjb2(const GURL &urlin, const GURL &urlout, cjb2opts &opts)
+static GP<ByteStream>
+encode_page(CCImage &rimg, const cjb2opts &opts)
 {
-  GP<ByteStream> ibs=ByteStream::create(urlin, "rb");
-  CCImage rimg;
-
-#if HAVE_TIFF
-  if (is_tiff(ibs))
-    read_tiff(rimg, ibs, opts);
-  else
-#endif
-    {
-      GP<GBitmap> input=GBitmap::create(*ibs);
-      rimg.init(input->columns(), input->rows(), opts.dpi);
-      rimg.add_bitmap_runs(*input); 
-    }
   if (opts.verbose)
     DjVuFormatErrorUTF8( "%s\t%d", ERR_MSG("cjb2.runs"), 
                          rimg.runs.size() );
@@ -907,7 +887,7 @@ cjb2(const GURL &urlin, const GURL &urlout, cjb2opts &opts)
     }
   
   // Code
-  GP<ByteStream> obs=ByteStream::create(urlout, "wb");
+  GP<ByteStream> obs=ByteStream::create();
   GP<IFFByteStream> giff=IFFByteStream::create(obs);
   IFFByteStream &iff=*giff;
   // -- main composite chunk
@@ -927,11 +907,94 @@ cjb2(const GURL &urlin, const GURL &urlout, cjb2opts &opts)
   iff.close_chunk();
   // -- terminate main composite chunk
   iff.close_chunk();
-  // Finished!
+  obs->seek(0);
+  return obs;
 }
-      
 
+// Keep compressed pages until all inputs succeed. A single image still
+// produces the original FORM:DJVU stream, without a document directory.
+class PageWriter
+{
+  GP<DjVmDoc> doc;
+  GP<ByteStream> first;
+  int count;
 
+  void append(const GP<ByteStream> &page, int number)
+  {
+    GUTF8String id;
+    id.format("p%04d.djvu", number);
+    doc->insert_file(*page, DjVmDir::File::PAGE, id, id);
+  }
+
+public:
+  PageWriter() : count(0) {}
+
+  void add(const GP<ByteStream> &page)
+  {
+    // The DIRM entry count is an unsigned 16-bit field.
+    if (count == 65535)
+      G_THROW("Too many pages for a bundled DjVu document");
+    if (++count == 1)
+      first = page;
+    else
+      {
+        if (count == 2)
+          {
+            doc = DjVmDoc::create();
+            append(first, 1);
+            first = 0;
+          }
+        append(page, count);
+      }
+  }
+
+  void write(const GURL &url)
+  {
+    GP<ByteStream> output = ByteStream::create(url, "wb");
+    if (count == 1)
+      output->copy(*first);
+    else
+      doc->write(output);
+    output->flush();
+  }
+};
+
+static void
+encode_input(const GUTF8String &name, const cjb2opts &opts, PageWriter &pages)
+{
+  GP<ByteStream> ibs = ByteStream::create(GURL::Filename::UTF8(name), "rb");
+#if HAVE_TIFF
+  if (is_tiff(ibs))
+    {
+      TIFF *tiff = TIFFClientOpen("libtiff", "rm", (thandle_t)(ByteStream *)ibs,
+                                  readproc, writeproc, seekproc, closeproc,
+                                  sizeproc, mapproc, unmapproc);
+      if (!tiff)
+        G_THROW("Tiff image is corrupted (cannot open)");
+      struct TiffCloser {
+        TIFF *handle;
+        ~TiffCloser() { TIFFClose(handle); }
+      } closer = { tiff };
+      for (;;)
+        {
+          CCImage image;
+          cjb2opts pageopts = opts;
+          read_tiff_page(image, tiff, pageopts);
+          pages.add(encode_page(image, pageopts));
+          if (TIFFLastDirectory(tiff))
+            break;
+          if (!TIFFReadDirectory(tiff))
+            G_THROW("Cannot read the next TIFF directory");
+        }
+      return;
+    }
+#endif
+  GP<GBitmap> input = GBitmap::create(*ibs);
+  CCImage image;
+  image.init(input->columns(), input->rows(), opts.dpi);
+  image.add_bitmap_runs(*input);
+  pages.add(encode_page(image, opts));
+}
 
 
 
@@ -947,7 +1010,8 @@ usage()
          "CJB2 --- DjVuLibre-" DJVULIBRE_VERSION "\n"
 #endif
          "Simple DjVuBitonal encoder\n\n"
-         "Usage: cjb2 [options] <input-pbm-or-tiff> <output-djvu>\n"
+         "Usage: cjb2 [options] <input-pbm-or-tiff> ... <output-djvu>\n"
+         "Each input image and each TIFF directory becomes one page.\n"
          "Options are:\n"
          " -verbose        Display additional messages.\n"
          " -dpi <n>        Specify image resolution (default 300).\n"
@@ -968,8 +1032,8 @@ main(int argc, const char **argv)
     dargv[i]=GNativeString(argv[i]);
   G_TRY
     {
-      GURL inputpbmurl;
-      GURL outputdjvuurl;
+      GList<GUTF8String> inputs;
+      GUTF8String output;
       cjb2opts opts;
       // Defaults
       opts.forcedpi = 0;
@@ -987,7 +1051,7 @@ main(int argc, const char **argv)
               if (*end || opts.dpi<25 || opts.dpi>1200)
                 usage();
             }
-          else if (arg == "-losslevel")
+          else if (arg == "-losslevel" && i+1<argc)
             {
               char *end;
               opts.losslevel = strtol(dargv[++i], &end, 10);
@@ -1004,17 +1068,36 @@ main(int argc, const char **argv)
             opts.verbose = true;
           else if (arg[0] == '-' && arg[1])
             usage();
-          else if (inputpbmurl.is_empty())
-            inputpbmurl = GURL::Filename::UTF8(arg);
-          else if (outputdjvuurl.is_empty())
-            outputdjvuurl = GURL::Filename::UTF8(arg);
           else
-            usage();
+            {
+              if (output.length())
+                inputs.append(output);
+              output = arg;
+            }
         }
-      if (inputpbmurl.is_empty() || outputdjvuurl.is_empty())
+      if (!inputs.size() || !output.length())
         usage();
-      // Execute
-      cjb2(inputpbmurl, outputdjvuurl, opts);
+      PageWriter pages;
+      for (GPosition pos=inputs; pos; ++pos)
+        {
+          const GUTF8String &name = inputs[pos];
+          if (inputs.size() == 1 && name.search(',') >= 0 &&
+              !GURL::Filename::UTF8(name).is_file())
+            {
+              int start = 0, comma;
+              while ((comma = name.search(',', start)) >= 0)
+                {
+                  if (comma == start) usage();
+                  encode_input(GUTF8String(name, start, comma-start), opts, pages);
+                  start = comma+1;
+                }
+              if (start >= (int)name.length()) usage();
+              encode_input(GUTF8String(name, start, name.length()-start), opts, pages);
+            }
+          else
+            encode_input(name, opts, pages);
+        }
+      pages.write(GURL::Filename::UTF8(output));
     }
   G_CATCH(ex)
     {
