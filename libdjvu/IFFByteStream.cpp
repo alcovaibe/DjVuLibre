@@ -274,9 +274,7 @@ IFFByteStream::get_chunk(GUTF8String &chkid, int *rawoffsetptr, int *rawsizeptr)
   next.offEnd = seekto + size;
   next.bComposite = composite;
   ctx = new IFFContext(next);
-  chkid = GUTF8String(ctx->idOne, 4);
-  if (composite)
-    chkid = chkid + ":" + GUTF8String(ctx->idTwo, 4);
+  short_id(chkid);
   if (rawoffsetptr)
     *rawoffsetptr = rawoffset;
   if (rawsizeptr)
@@ -497,49 +495,52 @@ IFFByteStream::tell() const
   return (seekto>offset)?seekto:offset;
 }
 
+namespace {
+// Consume a header on both sides before comparing the payloads.
+bool matching_headers(IFFByteStream &left, IFFByteStream &right, int &size)
+{
+  GUTF8String left_id, right_id;
+  size = left.get_chunk(left_id);
+  return size == right.get_chunk(right_id) && left_id == right_id;
+}
+
+bool matching_payload(IFFByteStream &left, IFFByteStream &right)
+{
+  char data[4096], other[sizeof(data)];
+  while (const size_t count = left.read(data, sizeof(data)))
+    {
+      size_t used = 0;
+      while (used < count)
+        {
+          const size_t n = right.read(other + used, count - used);
+          if (!n)
+            return false;
+          used += n;
+        }
+      if (memcmp(data, other, count))
+        return false;
+    }
+  return true;
+}
+}
+
 bool
 IFFByteStream::compare(IFFByteStream &iff)
 {
   // Wrapper::operator& returns the underlying stream, not this wrapper.
-  bool retval=(std::addressof(iff) == this);
-  if(!retval)
-  {
-    GUTF8String chkid1, chkid2;
-    int size;
-    while((size=get_chunk(chkid1)) == iff.get_chunk(chkid2))
+  if (std::addressof(iff) == this)
+    return true;
+  int size;
+  while (matching_headers(*this, iff, size))
     {
-      if(chkid1 != chkid2)
-      {
-        break;
-      }
-      if(!size)
-      {
-        retval=true;
-        break;
-      }
-      char buf[4096];
-      int len;
-      while((len=read(buf,sizeof(buf))))
-      {
-        int s=0;
-        char buf2[sizeof(buf)];
-        while(s<len)
-        {
-          const int i=iff.read(buf2+s,len-s);
-          if(!i)
-            break;
-          s+=i;
-        }
-        if((s != len)||memcmp(buf,buf2,len))
-          break;
-      }
-      if(len)
-        break;
+      if (!size)
+        return true;
+      if (!matching_payload(*this, iff))
+        return false;
       iff.close_chunk();
       close_chunk();
     }
-  }
-  return retval;
+  return false;
 }
 
 
