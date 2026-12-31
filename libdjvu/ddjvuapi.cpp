@@ -299,54 +299,30 @@ xstr(const GUTF8String &u)
   return xstr( n );
 }
 
-// Fill a message head
-static ddjvu_message_any_t 
-xhead(ddjvu_message_tag_t tag,
-      ddjvu_context_t *context)
+// Keep the origin fields in ddjvu_message_any_t order. Documents are their
+// own jobs, whereas a page reports its associated decoding job.
+static ddjvu_message_any_t
+xhead(ddjvu_message_tag_t tag, ddjvu_context_t *context)
 {
-  ddjvu_message_any_t any;
-  any.tag = tag;
-  any.context = context;
-  any.document = 0;
-  any.page = 0;
-  any.job = 0;
-  return any;
+  return {tag, context, nullptr, nullptr, nullptr};
 }
-static ddjvu_message_any_t 
-xhead(ddjvu_message_tag_t tag,
-      ddjvu_job_t *job)
+
+static ddjvu_message_any_t
+xhead(ddjvu_message_tag_t tag, ddjvu_job_t *job)
 {
-  ddjvu_message_any_t any;
-  any.tag = tag;
-  any.context = job->myctx;
-  any.document = job->mydoc;
-  any.page = 0;
-  any.job = job;
-  return any;
+  return {tag, job->myctx, job->mydoc, nullptr, job};
 }
-static ddjvu_message_any_t 
-xhead(ddjvu_message_tag_t tag,
-      ddjvu_document_t *document)
+
+static ddjvu_message_any_t
+xhead(ddjvu_message_tag_t tag, ddjvu_document_t *document)
 {
-  ddjvu_message_any_t any;
-  any.tag = tag;
-  any.context = document->myctx;
-  any.document = document;
-  any.page = 0;
-  any.job = document;
-  return any;
+  return {tag, document->myctx, document, nullptr, document};
 }
-static ddjvu_message_any_t 
-xhead(ddjvu_message_tag_t tag,
-      ddjvu_page_t *page)
+
+static ddjvu_message_any_t
+xhead(ddjvu_message_tag_t tag, ddjvu_page_t *page)
 {
-  ddjvu_message_any_t any;
-  any.tag = tag;
-  any.context = page->myctx;
-  any.document = page->mydoc;
-  any.page = page;
-  any.job = page->job;
-  return any;
+  return {tag, page->myctx, page->mydoc, page, page->job};
 }
 
 
@@ -641,6 +617,52 @@ ddjvu_job_s::notify_status(const DjVuPort *p, const GUTF8String &m)
   return post_info(this, m);
 }
 
+// A single origin can occupy more than one field. Clear every match while
+// preserving unrelated owners, the context and the message payload.
+static bool
+detach_origin(ddjvu_message_any_t &head, ddjvu_job_t *job)
+{
+  bool found = false;
+  if (head.job == job)
+    {
+      head.job = nullptr;
+      found = true;
+    }
+  if (head.document == job)
+    {
+      head.document = nullptr;
+      found = true;
+    }
+  if (head.page == job)
+    {
+      head.page = nullptr;
+      found = true;
+    }
+  return found;
+}
+
+static void
+detach_job_messages(ddjvu_job_t *job)
+{
+  ddjvu_context_t *ctx = job->myctx;
+  // Publish the flag and drain the queue under the same lock as msg_push.
+  GMonitorLock lock(ctx ? &ctx->monitor : nullptr);
+  job->released = true;
+  if (!ctx)
+    return;
+  GPosition next = ctx->mlist;
+  while (next)
+    {
+      GPosition current = next;
+      ++next;
+      if (detach_origin(ctx->mlist[current]->p.m_any, job))
+        ctx->mlist.del(current);
+    }
+  // The caller can still read a borrowed message until ddjvu_message_pop.
+  if (ctx->mpeeked)
+    detach_origin(ctx->mpeeked->p.m_any, job);
+}
+
 void
 ddjvu_job_release(ddjvu_job_t *job)
 {
@@ -650,33 +672,7 @@ ddjvu_job_release(ddjvu_job_t *job)
         return;
       job->release();
       job->userdata = 0;
-      job->released = true;
-      // clean all messages
-      ddjvu_context_t *ctx = job->myctx;
-      if (ctx)
-        {
-          GMonitorLock lock(&ctx->monitor);
-          GPosition p = ctx->mlist;
-          while (p) 
-            {
-              GPosition s = p; ++p;
-              if (ctx->mlist[s]->p.m_any.job == job ||
-                  ctx->mlist[s]->p.m_any.document == job ||
-                  ctx->mlist[s]->p.m_any.page == job )
-                ctx->mlist.del(s);
-            }
-          // cleanup pointers in current message as well.
-          if (ctx->mpeeked)
-            {
-              ddjvu_message_t *m = &ctx->mpeeked->p;
-              if (m->m_any.job == job)       
-                m->m_any.job = 0;
-              if (m->m_any.document == job)
-                m->m_any.document = 0;
-              if (m->m_any.page == job)
-                m->m_any.page = 0;
-            }
-        }
+      detach_job_messages(job);
       // decrement reference counter
       unref(job);
     }
@@ -738,52 +734,46 @@ ddjvu_job_get_user_data(ddjvu_job_t *job)
 // Message queue
 
 
-ddjvu_message_t *
-ddjvu_message_peek(ddjvu_context_t *ctx)
+// Both readers borrow the same message. Only the wait policy differs.
+static ddjvu_message_t *
+message_front(ddjvu_context_t *ctx, bool blocking)
 {
   G_TRY
     {
       GMonitorLock lock(&ctx->monitor);
       if (ctx->mpeeked)
-        return &ctx->mpeeked->p;        
-      if (! ctx->mlist.size())
+        return &ctx->mpeeked->p;
+      if (blocking)
+        {
+          while (!ctx->mlist.size())
+            ctx->monitor.wait();
+        }
+      else if (!ctx->mlist.size())
         ctx->monitor.wait(0);
-      GPosition p = ctx->mlist;
-      if (! p)
-        return 0;
-      ctx->mpeeked = ctx->mlist[p];
-      ctx->mlist.del(p);
+      GPosition first = ctx->mlist;
+      if (!first)
+        return nullptr;
+      ctx->mpeeked = ctx->mlist[first];
+      ctx->mlist.del(first);
       return &ctx->mpeeked->p;
     }
   G_CATCH_ALL
     {
     }
   G_ENDCATCH;
-  return 0;
+  return nullptr;
+}
+
+ddjvu_message_t *
+ddjvu_message_peek(ddjvu_context_t *ctx)
+{
+  return message_front(ctx, false);
 }
 
 ddjvu_message_t *
 ddjvu_message_wait(ddjvu_context_t *ctx)
 {
-  G_TRY
-    {
-      GMonitorLock lock(&ctx->monitor);
-      if (ctx->mpeeked)
-        return &ctx->mpeeked->p;        
-      while (! ctx->mlist.size())
-        ctx->monitor.wait();
-      GPosition p = ctx->mlist;
-      if (! p)
-        return 0;
-      ctx->mpeeked = ctx->mlist[p];
-      ctx->mlist.del(p);
-      return &ctx->mpeeked->p;        
-    }
-  G_CATCH_ALL
-    {
-    }
-  G_ENDCATCH;
-  return 0;
+  return message_front(ctx, true);
 }
 
 void

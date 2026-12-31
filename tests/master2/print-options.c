@@ -95,6 +95,51 @@ static void check_rejected(ddjvu_context_t *ctx, ddjvu_document_t *doc)
     CHECK(!fclose(out));
 }
 
+static ddjvu_message_t *check_error_origin(ddjvu_context_t *ctx,
+                                           ddjvu_document_t *doc, const char *option)
+{
+    ddjvu_message_t *msg = ddjvu_message_peek(ctx);
+    CHECK(msg && msg->m_any.tag == DDJVU_ERROR && msg->m_error.any.tag == DDJVU_ERROR);
+    CHECK(msg->m_error.any.context == ctx && msg->m_error.any.document == doc);
+    CHECK(!msg->m_error.any.page && msg->m_error.any.job == ddjvu_document_job(doc));
+    CHECK(msg->m_error.message && strstr(msg->m_error.message, option));
+    return msg;
+}
+
+/* Invalid print options enqueue errors synchronously, before any worker starts.
+   Releasing a document keeps a borrowed message valid until pop, but removes
+   its undelivered messages without disturbing other documents in the queue. */
+static void check_message_release(ddjvu_context_t *ctx, ddjvu_document_t *other,
+                                  const char *filename)
+{
+    ddjvu_document_t *doc = ddjvu_document_create_by_filename_utf8(ctx, filename, 0);
+    CHECK(doc);
+    wait_for(ctx, doc, NULL, ddjvu_document_job(doc));
+    FILE *out = tmpfile();
+    CHECK(out);
+    const char *held = "held-option", *drop = "drop-option";
+    const char *first = "first-option", *last = "last-option";
+    CHECK(!ddjvu_document_print(doc, out, 1, &held));
+    ddjvu_message_t *msg = check_error_origin(ctx, doc, held);
+    const char *text = msg->m_error.message;
+    CHECK(!ddjvu_document_print(doc, out, 1, &drop));
+    CHECK(!ddjvu_document_print(other, out, 1, &first));
+    CHECK(!ddjvu_document_print(doc, out, 1, &drop));
+    CHECK(!ddjvu_document_print(other, out, 1, &last));
+    ddjvu_document_release(doc);
+    CHECK(ddjvu_message_peek(ctx) == msg && ddjvu_message_wait(ctx) == msg);
+    CHECK(msg->m_any.tag == DDJVU_ERROR && msg->m_error.any.context == ctx);
+    CHECK(!msg->m_any.document && !msg->m_any.job && !msg->m_any.page);
+    CHECK(msg->m_error.message == text && strstr(text, held));
+    ddjvu_message_pop(ctx);
+    check_error_origin(ctx, other, first);
+    ddjvu_message_pop(ctx);
+    check_error_origin(ctx, other, last);
+    ddjvu_message_pop(ctx);
+    CHECK(!ddjvu_message_peek(ctx));
+    CHECK(!fclose(out));
+}
+
 static void check_output(ddjvu_context_t *ctx, ddjvu_document_t *doc,
                          int argc, const char *const *args,
                          size_t count, const char *const *markers)
@@ -390,6 +435,7 @@ int main(int argc, char **argv)
     check_formats(ctx, doc);
     check_pageinfo_prefix(doc);
     check_fileinfo_prefix(doc);
+    check_message_release(ctx, doc, argv[1]);
     ddjvu_document_release(doc);
     check_legacy_annotation(ctx);
     ddjvu_context_release(ctx);
