@@ -242,6 +242,36 @@ stop_routed_files(const GUTF8String &prefix)
    DataPool::close_all();
 }
 
+namespace {
+enum class StopPending { DataOnly, CancelDecode, WaitForDecode };
+
+template<class Queue>
+void
+stop_pending_files(Queue &queue, StopPending mode)
+{
+  for (;;)
+    {
+      GP<DjVuDocument::UnnamedFile> entry;
+      {
+        GCriticalSectionLock lock(&queue.files_lock);
+        GPosition pos=queue.files;
+        if (!pos)
+          return;
+        entry=queue.files[pos];
+        queue.files.del(pos);
+      }
+      // Never wait for the decoder or run callbacks under the queue lock.
+      // An in-progress creator stops its own file if this entry is gone.
+      if (entry->file)
+        {
+          if (mode!=StopPending::DataOnly)
+            entry->file->stop_decode(mode==StopPending::WaitForDecode);
+          entry->file->stop(false);
+        }
+    }
+}
+}
+
 DjVuDocument::~DjVuDocument(void)
 {
       // No more messages, please. We're being destroyed.
@@ -251,17 +281,7 @@ DjVuDocument::~DjVuDocument(void)
       // and is still being decoded. We have to stop them manually because
       // they keep the "life saver" in the decoding thread and won't stop
       // when we clear the last reference to them
-   {
-      GCriticalSectionLock lock(&pending.files_lock);
-      for(GPosition pos=pending.files;pos;++pos)
-      {
-          GP<DjVuFile> file=pending.files[pos]->file;
-          file->stop_decode(false);
-          file->stop(false);	// Disable any access to data
-      }
-      pending.files.empty();
-   }
-
+   stop_pending_files(pending, StopPending::CancelDecode);
    stop_routed_files(get_int_prefix());
 }
 
@@ -279,13 +299,7 @@ DjVuDocument::stop_init(void)
 
       if (ndir_file) ndir_file->stop(false);
 
-      {
-	 GCriticalSectionLock lock(&pending.files_lock);
-	 for(GPosition pos=pending.files;pos;++pos)
-	    pending.files[pos]->file->stop(false);	// Disable any access to data
-	 pending.files.empty();
-      }
-
+      stop_pending_files(pending, StopPending::DataOnly);
       init_thread_flags.wait(50);
    }
 }
@@ -555,7 +569,8 @@ DjVuDocument::set_file_aliases(const DjVuFile * file)
    } else pcaster->add_alias(file, get_int_prefix()+file->get_url());
 }
 
-// The caller holds the pending list lock while connections are made.
+// Only the initialization worker resolves entries. The retained entry
+// keeps its file and pool alive even if stop_init cancels the request.
 static void
 connect_pending_file(DjVuPortcaster &caster, DjVuDocument::UnnamedFile &pending,
                      const GURL &url)
@@ -571,110 +586,161 @@ connect_pending_file(DjVuPortcaster &caster, DjVuDocument::UnnamedFile &pending,
   pending.file->move(url.base());
 }
 
+namespace {
+using PendingFile = DjVuDocument::UnnamedFile;
+
+GPosition
+pending_position(const GPList<PendingFile> &files, const GP<PendingFile> &entry)
+{
+  GPosition pos=files;
+  while (pos && files[pos]!=entry)
+    ++pos;
+  return pos;
+}
+
+template<class Queue>
+bool
+remove_pending_file(Queue &queue, const GP<PendingFile> &entry)
+{
+  GCriticalSectionLock lock(&queue.files_lock);
+  GPosition pos=pending_position(queue.files, entry);
+  if (!pos)
+    return false;
+  queue.files.del(pos);
+  return true;
+}
+
+template<class Queue, class CreateEntry>
+GP<DjVuFile>
+request_pending_file(Queue &queue, const GURL &url, DjVuDocument *owner,
+                     DjVuPort::ErrorRecoveryAction recovery, bool verbose,
+                     CreateEntry create_entry)
+{
+  // Both lookup overloads already hold the flags monitor. Keep the queue
+  // lock local to publication: DjVuFile::init calls request_data itself.
+  GP<PendingFile> entry;
+  {
+    GCriticalSectionLock lock(&queue.files_lock);
+    for (GPosition pos=queue.files; pos; ++pos)
+      if (queue.files[pos]->url==url)
+        return queue.files[pos]->file;
+    entry=create_entry();
+    entry->data_pool=DataPool::create();
+    queue.files.append(entry);
+  }
+
+  GP<DjVuFile> file;
+  G_TRY
+    {
+      file=DjVuFile::create(url, owner, recovery, verbose);
+    }
+  G_CATCH_ALL
+    {
+      remove_pending_file(queue, entry);
+      G_RETHROW;
+    }
+  G_ENDCATCH;
+  {
+    GCriticalSectionLock lock(&queue.files_lock);
+    if (pending_position(queue.files, entry))
+      {
+        entry->file=file;
+        return file;
+      }
+  }
+  file->stop(false);
+  return file;
+}
+
+GURL
+pending_url(DjVuDocument &doc, PendingFile &entry)
+{
+  const bool by_id=entry.id_type==PendingFile::ID;
+  const GURL url=by_id ? doc.id_to_url(entry.id) : doc.page_to_url(entry.page_num);
+  if (url.is_empty() && doc.is_init_complete())
+    {
+      if (entry.data_pool)
+        entry.data_pool->set_eof();
+      GUTF8String msg;
+      if (by_id)
+        msg=ERR_MSG("DjVuDocument.miss_page_name") "\t"+entry.id;
+      else
+        msg=ERR_MSG("DjVuDocument.miss_page_num") "\t"+GUTF8String(entry.page_num);
+      G_THROW(msg);
+    }
+  return url;
+}
+
+template<class Queue, class SetAliases>
+void
+resolve_pending_files(Queue &queue, DjVuDocument &doc, SetAliases set_aliases)
+{
+  // Registration locks flags before files_lock. URL lookup also consults
+  // flags, so take a snapshot and release files_lock first. Keep records
+  // visible to stop_init until the connection and aliases are complete.
+  GPList<PendingFile> ready;
+  {
+    GCriticalSectionLock lock(&queue.files_lock);
+    for (GPosition pos=queue.files; pos; ++pos)
+      if (queue.files[pos]->file)
+        ready.append(queue.files[pos]);
+  }
+  DjVuPortcaster *caster=DjVuPort::get_portcaster();
+  for (GPosition pos=ready; pos; ++pos)
+    {
+      GP<PendingFile> entry=ready[pos];
+      GURL url;
+      G_TRY
+        {
+          url=pending_url(doc, *entry);
+        }
+      G_CATCH(exc)
+        {
+          if (remove_pending_file(queue, entry))
+            {
+              caster->notify_error(&doc, exc.get_cause());
+              if (entry->data_pool)
+                entry->data_pool->stop();
+            }
+          continue;
+        }
+      G_ENDCATCH;
+      if (url.is_empty())
+        continue;
+      {
+        GCriticalSectionLock lock(&queue.files_lock);
+        if (!pending_position(queue.files, entry))
+          continue;
+      }
+
+      DEBUG_MSG("Fixing file: '" << entry->url << "'=>'" << url << "'\n");
+      G_TRY
+        {
+          connect_pending_file(*caster, *entry, url);
+          set_aliases(entry->file);
+        }
+      G_CATCH(exc)
+        {
+          caster->notify_error(&doc, exc.get_cause());
+        }
+      G_ENDCATCH;
+      remove_pending_file(queue, entry);
+    }
+}
+}
+
 void
 DjVuDocument::check_unnamed_files(void)
 {
   DEBUG_MSG("DjVuDocument::check_unnamed_files(): Seeing if we can fix some...\n");
   DEBUG_MAKE_INDENT(3);
-  
   if (flags & DOC_INIT_FAILED)
-  {
-    // Init failed. All unnamed files should be terminated
-    GCriticalSectionLock lock(&pending.files_lock);
-    for(GPosition pos=pending.files;pos;++pos)
+    stop_pending_files(pending, StopPending::WaitForDecode);
+  else if (flags & DOC_TYPE_KNOWN)
     {
-      GP<DjVuFile> file=pending.files[pos]->file;
-      file->stop_decode(true);
-      file->stop(false);	// Disable any access to data
+      const auto aliases=[this](const DjVuFile *file) { set_file_aliases(file); };
+      resolve_pending_files(pending, *this, aliases);
     }
-    pending.files.empty();
-    return;
-  }
-  
-  if ((flags & DOC_TYPE_KNOWN)==0)
-    return;
-  
-  // See the list of unnamed files (created when there was insufficient
-  // information about DjVuDocument structure) and try to fix those,
-  // which can be fixed at this time
-  while(true)
-  {
-    DjVuPortcaster * pcaster=get_portcaster();
-    
-    GP<UnnamedFile> ufile;
-    GURL new_url;
-    GPosition pos ;   
-	   GCriticalSectionLock lock(&pending.files_lock);
-     for(pos=pending.files;pos;)
-     {
-	G_TRY
-        {
-          GP<UnnamedFile> f=pending.files[pos];
-          if (f->id_type==UnnamedFile::ID) 
-            new_url=id_to_url(f->id);
-          else 
-            new_url=page_to_url(f->page_num);
-          if (!new_url.is_empty())
-          {
-            ufile=f;
-            // Don't take it off the list. We want to be
-            // able to stop the init from ~DjVuDocument();
-            //
-            // pending.files.del(pos);
-            break;
-          } else if (is_init_complete())
-          {
-            // No empty URLs are allowed at this point.
-            // We now know all information about the document
-            // and can determine if a page is inside it or not
-            f->data_pool->set_eof();
-            GUTF8String msg;
-            if (f->id_type==UnnamedFile::ID)
-              msg= ERR_MSG("DjVuDocument.miss_page_name") "\t"+f->id;
-            else 
-              msg= ERR_MSG("DjVuDocument.miss_page_num") "\t"+GUTF8String(f->page_num);
-            G_THROW(msg);
-          }
-          ++pos;
-        }
-        G_CATCH(exc)
-        {
-          pcaster->notify_error(this, exc.get_cause());
-          GP<DataPool> pool=pending.files[pos]->data_pool;
-          if (pool)
-            pool->stop();
-          GPosition this_pos=pos;
-          ++pos;
-          pending.files.del(this_pos);
-        }
-        G_ENDCATCH;
-     }
-     
-     if (ufile && !new_url.is_empty())
-       {
-         DEBUG_MSG("Fixing file: '" << ufile->url << "'=>'" << new_url << "'\n");
-         G_TRY
-           {
-             connect_pending_file(*pcaster, *ufile, new_url);
-             set_file_aliases(ufile->file);
-           }
-         G_CATCH(exc)
-           {
-             pcaster->notify_error(this, exc.get_cause());
-           }   
-         G_ENDCATCH;
-       }
-     else
-       break;
-     
-     // Remove the 'ufile' from the list
-     for(pos=pending.files;pos;++pos)
-       if (pending.files[pos]==ufile)
-         {
-           pending.files.del(pos);
-           break;
-         }
-  } // while(1)
 }
 
 int
@@ -942,27 +1008,9 @@ DjVuDocument::get_djvu_file(int page_num, bool dont_create) const
             name+=".djvu";
             url=invent_url(name);
 
-            GCriticalSectionLock(&(const_cast<DjVuDocument *>(this)->pending.files_lock));
-	    for(GPosition pos=pending.files;pos;++pos)
-	    {
-	       GP<UnnamedFile> f=pending.files[pos];
-	       if (f->url==url) return f->file;
-	    }
-	    GP<UnnamedFile> ufile=new UnnamedFile(UnnamedFile::PAGE_NUM, 0,
-						  page_num, url, 0);
-
-	       // We're adding the record to the list before creating the DjVuFile
-	       // because DjVuFile::init() will call request_data(), and the
-	       // latter should be able to find the record.
-	       //
-	       // We also want to keep pending.files_lock to make sure that when
-	       // request_data() is called, the record is still there
-	    const_cast<DjVuDocument *>(this)->pending.files.append(ufile);
-      
-	    GP<DjVuFile> file=
-              DjVuFile::create(url,const_cast<DjVuDocument *>(this),recover_errors,verbose_eof);
-	    ufile->file=file;
-	    return file;
+            DjVuDocument *owner=const_cast<DjVuDocument *>(this);
+            return request_pending_file(owner->pending, url, owner, recover_errors, verbose_eof,
+              [&] { return new UnnamedFile(UnnamedFile::PAGE_NUM, 0, page_num, url, 0); });
 	 } else url=((DjVuFile *) (DjVuPort *) port)->get_url();
       }
    }
@@ -1015,26 +1063,8 @@ DjVuDocument::get_djvu_file(const GUTF8String& id, bool dont_create)
       url=invent_url(id);
       DEBUG_MSG("Invented url='" << url << "'\n");
 
-      GCriticalSectionLock lock(&pending.files_lock);
-      for(GPosition pos=pending.files;pos;++pos)
-      {
-        GP<UnnamedFile> f=pending.files[pos];
-        if (f->url==url)
-          return f->file;
-      }
-      GP<UnnamedFile> ufile=new UnnamedFile(UnnamedFile::ID, id, 0, url, 0);
-
-      // We're adding the record to the list before creating the DjVuFile
-      // because DjVuFile::init() will call request_data(), and the
-      // latter should be able to find the record.
-      //
-      // We also want to keep pending.files_lock to make sure that when
-      // request_data() is called, the record is still there
-      pending.files.append(ufile);
-      
-      GP<DjVuFile> file=DjVuFile::create(url,this,recover_errors,verbose_eof);
-      ufile->file=file;
-      return file;
+      return request_pending_file(pending, url, this, recover_errors, verbose_eof,
+        [&] { return new UnnamedFile(UnnamedFile::ID, id, 0, url, 0); });
     }
   }
      
@@ -1447,10 +1477,7 @@ pending_file_pool(GPList<DjVuDocument::UnnamedFile> &files, const GURL &url)
     {
       GP<DjVuDocument::UnnamedFile> file=files[pos];
       if (file->url==url)
-        {
-          file->data_pool=DataPool::create();
-          return file->data_pool;
-        }
+        return file->data_pool;
     }
   return 0;
 }

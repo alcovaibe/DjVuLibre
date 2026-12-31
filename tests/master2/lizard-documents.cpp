@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "config.h"
-#include "ByteStream.h"
+#include "DjVuDocument.h"
+#include "DjVuDocEditor.h"
 #include "DataPool.h"
+#include "DjVuFile.h"
+#include "ByteStream.h"
 #include "DjVmDir0.h"
 #include "DjVmDoc.h"
 #include "DjVmNav.h"
-#include "DjVuDocument.h"
 #include "DjVuInfo.h"
 #include "DjVuNavDir.h"
 #include "IFFByteStream.h"
+#include <cstdlib>
+#include <initializer_list>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 
@@ -57,6 +64,219 @@ GP<DataPool> page()
   iff->close_chunk();
   bytes->seek(0);
   return DataPool::create(bytes);
+}
+
+// Initializing the first pending page calls the document back for data.
+// A fresh request must finish while that callback waits. Bounded waits
+// turn a reversed lock order into a test failure instead of hanging make.
+class ConcurrentDocument : public DjVuDocument
+{
+  std::mutex guard;
+  std::condition_variable changed;
+  bool entered = false, requested = false, overlapped = false;
+public:
+  void open(const GP<DataPool> &input)
+  {
+    init_data_pool = input;
+    start_init(GURL());
+  }
+
+  GP<DataPool> request_data(const DjVuPort *source, const GURL &url) override
+  {
+    if (url.fname() == "a.djvu")
+      {
+        std::unique_lock<std::mutex> lock(guard);
+        entered = true;
+        changed.notify_all();
+        overlapped = changed.wait_for(lock, std::chrono::seconds(5),
+                                      [this] { return requested; });
+      }
+    return DjVuDocument::request_data(source, url);
+  }
+
+  bool request_during_callback()
+  {
+    std::unique_lock<std::mutex> lock(guard);
+    if (!changed.wait_for(lock, std::chrono::seconds(5), [this] { return entered; }))
+      return false;
+    lock.unlock();
+    GP<DjVuFile> file = get_djvu_file(GUTF8String("c.djvu"));
+    lock.lock();
+    requested = !!file;
+    changed.notify_all();
+    return requested;
+  }
+
+  bool completed_together()
+  {
+    std::lock_guard<std::mutex> lock(guard);
+    return overlapped;
+  }
+};
+
+void deferred_components()
+{
+  // Withhold the directory so that both lookups must use temporary URLs.
+  typedef DjVmDir::File File;
+  GP<DjVmDoc> bundle = DjVmDoc::create();
+  bundle->insert_file(File::create("a.djvu", "a.djvu", "A", File::PAGE), page());
+  bundle->insert_file(File::create("b.djvu", "b.djvu", "B", File::PAGE), page());
+  bundle->insert_file(File::create("c.djvu", "c.djvu", "C", File::PAGE), page());
+  GP<ByteStream> bytes = ByteStream::create();
+  bundle->write(bytes);
+  bytes->seek(0);
+  GP<DataPool> input = DataPool::create();
+  GP<ConcurrentDocument> doc = new ConcurrentDocument;
+  doc->open(input);
+  const GUTF8String id("b.djvu");
+  GP<DjVuFile> first = doc->get_djvu_file(0);
+  GP<DjVuFile> second = doc->get_djvu_file(id);
+  const bool reused = first && second && first != second &&
+    first == doc->get_djvu_file(0) && second == doc->get_djvu_file(id);
+  const TArray<char> data = bytes->get_data();
+  input->add_data(&data[0], data.size());
+  input->set_eof();
+  const bool requested = doc->request_during_callback();
+  check(doc->wait_for_complete_init() && doc->is_init_ok() && reused,
+        "reuse pending requests by page number and component ID");
+  check(requested && doc->completed_together(), "request another component while resolving a pending URL");
+  check(first->get_url() == doc->page_to_url(0) &&
+        second->get_url() == doc->page_to_url(1),
+        "resolve both temporary URLs with the new directory");
+  check(first->get_init_data_pool()->get_length() == bundle->get_data("a.djvu")->get_length() &&
+        second->get_init_data_pool()->get_length() == bundle->get_data(id)->get_length(),
+        "connect deferred readers to their component data");
+}
+
+TArray<char> pool_bytes(const GP<DataPool> &pool)
+{
+  GP<ByteStream> bytes = ByteStream::create();
+  bytes->copy(*pool->get_stream());
+  return bytes->get_data();
+}
+
+bool same_bytes(const TArray<char> &a, const TArray<char> &b)
+{
+  return a.size() > 0 && a.size() == b.size() && !std::memcmp(&a[0], &b[0], a.size());
+}
+
+void editor_includes()
+{
+  // Pool insertion takes only a single page. It must drop every INCL
+  // without changing the order or payloads of other chunks.
+  GP<ByteStream> bytes = ByteStream::create();
+  GP<IFFByteStream> iff = IFFByteStream::create(bytes);
+  iff->put_chunk("FORM:DJVU", true);
+  iff->put_chunk("INFO");
+  GP<DjVuInfo> info = DjVuInfo::create();
+  info->width = 38;
+  info->height = 21;
+  info->encode(*iff->get_bytestream());
+  iff->close_chunk();
+  for (int i = 0; i < 2; ++i)
+    {
+      iff->put_chunk("INCL");
+      iff->get_bytestream()->writestring(GUTF8String("missing.iff"));
+      iff->close_chunk();
+      iff->put_chunk(i ? "TWO2" : "ONE1");
+      iff->get_bytestream()->writestring(GUTF8String(i ? "two" : "one"));
+      iff->close_chunk();
+    }
+  iff->close_chunk();
+  bytes->seek(0);
+  GP<DataPool> pool = DataPool::create(bytes);
+  GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
+  const GURL::UTF8 name("memory://doc/page.djvu");
+  editor->insert_page(pool, name, 0);
+  GP<DjVuFile> file = editor->get_djvu_file(0);
+  check(file && file->get_chunks_number() == 3 && file->get_chunk_name(0) == "INFO" &&
+        file->get_chunk_name(1) == "ONE1" && file->get_chunk_name(2) == "TWO2",
+        "strip all INCL chunks during pool insertion");
+  const TArray<char> before = pool_bytes(file->get_init_data_pool());
+  check(same_bytes(before, pool_bytes(DjVuFile::unlink_file(pool, "missing.iff"))),
+        "legacy pool removal drops repeated references to the same include");
+  editor->create_shared_anno_file();
+  GP<DjVmDir::File> shared = editor->get_djvm_dir()->get_shared_anno_file();
+  check(shared && file->get_chunks_number() == 4 && file->get_chunk_name(1) == "INCL",
+        "insert a shared annotation reference after INFO");
+  editor->simplify_anno();
+  editor->remove_file(shared->get_load_name());
+  check(file->get_chunks_number() == 3 && !editor->get_djvm_dir()->get_shared_anno_file() &&
+        same_bytes(before, pool_bytes(file->get_init_data_pool())),
+        "unlink shared annotations and retain every unrelated byte");
+}
+
+void malformed_include()
+{
+#ifdef UNIX
+  char pattern[] = "import-test-XXXXXX";
+  check(mkdtemp(pattern), "create group import fixture");
+  const GURL::Filename::UTF8 root(pattern);
+  const GURL::UTF8 source("page.djvu", root);
+  const GURL::UTF8 child("child.djvi", root);
+  {
+    GP<IFFByteStream> out = IFFByteStream::create(ByteStream::create(source, "wb"));
+    out->put_chunk("FORM:DJVU", true);
+    for (const char *name : {" \t\n ", " child.djvi\n"})
+      {
+        out->put_chunk("INCL");
+        out->get_bytestream()->writall(name, std::strlen(name));
+        out->close_chunk();
+      }
+    out->close_chunk();
+    out = IFFByteStream::create(ByteStream::create(child, "wb"));
+    out->put_chunk("FORM:DJVI", true);
+    out->put_chunk("ANTa");
+    out->close_chunk();
+    out->close_chunk();
+  }
+  bool rejected = false, retained = false;
+  {
+    GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
+    G_TRY {
+      editor->insert_page(source);
+    } G_CATCH(ex) {
+      rejected = std::strstr(ex.get_cause(), "DjVuFile.malformed");
+    } G_ENDCATCH;
+    if (editor->get_djvm_dir()->id_to_file("child.djvi"))
+      {
+        GP<DjVuFile> file = editor->get_djvu_file(0);
+        retained = file && file->get_chunks_number() == 1 && file->get_chunk_name(0) == "INCL";
+      }
+  }
+  check(!root.cleardir() && !root.deletefile(), "remove group import fixture");
+  check(rejected && retained, "report empty INCL and retain the next valid child");
+#endif
+}
+
+void thumbnail_groups()
+{
+  // Exercise the first single-image group, a full group and a partial one.
+  GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
+  for (int i = 0; i < 4; ++i)
+    {
+      GP<DataPool> data = page();
+      editor->insert_page(data, GURL::UTF8("memory://doc/p" + GUTF8String(i) + ".djvu"), i);
+    }
+  editor->generate_thumbnails(32);
+  check(editor->get_thumbnails_num() == 4, "generate four thumbnails");
+  GP<ByteStream> bytes = ByteStream::create();
+  const int previous = DjVuDocEditor::thumbnails_per_file;
+  DjVuDocEditor::thumbnails_per_file = 2;
+  editor->write(bytes, true);
+  DjVuDocEditor::thumbnails_per_file = previous;
+  bytes->seek(0);
+  GP<DjVuDocument> copy = DjVuDocument::create(bytes);
+  copy->wait_for_complete_init();
+  check(copy->is_init_ok() && copy->get_pages_num() == 4, "open thumbnail bundle");
+  GP<DjVmDir> directory = copy->get_djvm_dir();
+  check(directory->get_files_num() == 7 &&
+        directory->pos_to_file(0)->get_load_name() == "p0.thumb" &&
+        directory->pos_to_file(2)->get_load_name() == "p2.thumb" &&
+        directory->pos_to_file(5)->get_load_name() == "p3.thumb",
+        "thumbnail files precede their groups and use the final page basename");
+  for (int i = 0; i < 4; ++i)
+    check(!!copy->get_thumbnail(i, true), "read each thumbnail from its stored group");
 }
 
 void directory_positions()
@@ -235,6 +455,10 @@ int main()
 {
   G_TRY {
     sparse_reads();
+    deferred_components();
+    editor_includes();
+    malformed_include();
+    thumbnail_groups();
     directory_positions();
     legacy_directory();
     navigation_directory();
@@ -245,6 +469,7 @@ int main()
     std::fprintf(stderr, "%s\n", ex.get_cause());
     return 1;
   } G_ENDCATCH;
+  std::puts("PASS deferred component requests, include editing and thumbnail groups");
   std::puts("PASS sparse reads, nested pools, reserved component names and bundle offsets");
   return 0;
 }

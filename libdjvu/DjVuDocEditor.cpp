@@ -114,6 +114,20 @@ public:
   GP<DjVuFile>	file;
 };
 
+typedef GPMap<GUTF8String, DjVuDocEditor::File> EditorFiles;
+
+// Newly inserted components have no backing directory data yet. Publish
+// their owned pool before exposing any references to the new component.
+static void
+cache_inserted_pool(EditorFiles &files, GCriticalSection &guard,
+                    const GUTF8String &id, const GP<DataPool> &pool)
+{
+  GP<DjVuDocEditor::File> entry=new DjVuDocEditor::File;
+  entry->pool=pool;
+  GCriticalSectionLock lock(&guard);
+  files[id]=entry;
+}
+
 void
 DjVuDocEditor::check(void)
 {
@@ -391,48 +405,101 @@ DjVuDocEditor::find_unique_id(GUTF8String id)
   return id;
 }
 
-GP<DataPool>
-DjVuDocEditor::strip_incl_chunks(const GP<DataPool> & pool_in)
+// Use the original trimmed INCL name as the map key and the resolved URL
+// to load the child from the parent file's directory.
+static GUTF8String
+read_include_name(IFFByteStream &input)
 {
-   DEBUG_MSG("DjVuDocEditor::strip_incl_chunks() called\n");
-   DEBUG_MAKE_INDENT(3);
+  GUTF8String name;
+  char buffer[1024];
+  int length;
+  while ((length=input.read(buffer, sizeof(buffer))))
+    name+=GUTF8String(buffer, length);
+  while (name.length() && isspace((unsigned char)name[0]))
+    name=name.substr(1, (unsigned int)-1);
+  while (name.length() && isspace((unsigned char)name[(int)name.length()-1]))
+    name.setat(name.length()-1, 0);
+  return name;
+}
 
-   const GP<IFFByteStream> giff_in(
-     IFFByteStream::create(pool_in->get_stream()));
+static void
+write_include(IFFByteStream &out, const GUTF8String &id)
+{
+  out.put_chunk("INCL");
+  out.get_bytestream()->writestring(id);
+  out.close_chunk();
+}
 
-   const GP<ByteStream> gbs_out(ByteStream::create());
-   const GP<IFFByteStream> giff_out(IFFByteStream::create(gbs_out));
+// Pool insertion strips references. Group insertion resolves child URLs
+// recursively and rewrites successful references to their directory IDs.
+// In both cases copy all other chunks, including unknown ones, in order.
+template<class ImportChild>
+static GP<DataPool>
+rewrite_includes(const GP<DataPool> &pool, const GURL *parent,
+                 const GP<DjVmDir::File> &shared, GUTF8String &errors,
+                 ImportChild import_child)
+{
+  const GP<IFFByteStream> input=IFFByteStream::create(pool->get_stream());
+  const GP<ByteStream> bytes=ByteStream::create();
+  const GP<IFFByteStream> output=IFFByteStream::create(bytes);
+  GUTF8String id;
+  if (!input->get_chunk(id) && !parent)
+    return pool;
+  output->put_chunk(id);
+  bool found=false;
+  while (input->get_chunk(id))
+    {
+      if (id!="INCL")
+        {
+          output->put_chunk(id);
+          output->copy(*input->get_bytestream());
+          input->close_chunk();
+          output->close_chunk();
+          if (shared && id=="INFO")
+            write_include(*output, shared->get_load_name());
+          continue;
+        }
+      found=true;
+      if (!parent)
+        {
+          input->close_chunk();
+          continue;
+        }
+      const GUTF8String name=read_include_name(*input);
+      input->close_chunk();
+      G_TRY
+        {
+          if (!name.length())
+            G_THROW(ERR_MSG("DjVuFile.malformed"));
+          const GURL::UTF8 url(name, parent->base());
+          GUTF8String child_id;
+          if (import_child(url, name, child_id))
+            write_include(*output, child_id);
+        }
+      G_CATCH(exc)
+        {
+          // A failed child must not suppress subsequent valid references.
+          if (errors.length())
+            errors+="\n\n";
+          errors+=exc.get_cause();
+        }
+      G_ENDCATCH;
+    }
+  output->close_chunk();
+  if (!parent && !found)
+    return pool;
 
-   IFFByteStream &iff_in=*giff_in;
-   IFFByteStream &iff_out=*giff_out;
+  // Group imports can refer to temporary files. Always own the new bytes.
+  bytes->seek(0);
+  return DataPool::create(bytes);
+}
 
-   bool have_incl=false;
-   int chksize;
-   GUTF8String chkid;
-   if (iff_in.get_chunk(chkid))
-   {
-      iff_out.put_chunk(chkid);
-      while((chksize=iff_in.get_chunk(chkid)))
-      {
-         if (chkid!="INCL")
-         {
-            iff_out.put_chunk(chkid);
-            iff_out.copy(*iff_in.get_bytestream());
-            iff_out.close_chunk();
-         } else
-         {
-           have_incl=true;
-         }
-         iff_in.close_chunk();
-      }
-      iff_out.close_chunk();
-   }
-
-   if (have_incl)
-   {
-      gbs_out->seek(0,SEEK_SET);
-      return DataPool::create(gbs_out);
-   } else return pool_in;
+GP<DataPool>
+DjVuDocEditor::strip_incl_chunks(const GP<DataPool> &pool)
+{
+  GUTF8String errors;
+  return rewrite_includes(pool, 0, 0, errors,
+    [](const GURL &, const GUTF8String &, GUTF8String &) { return false; });
 }
 
 GUTF8String
@@ -494,13 +561,7 @@ DjVuDocEditor::insert_file(const GURL &file_url, const GUTF8String &parent_id,
      ++pos;
    dir->insert_file(frec, pos);
 
-      // Add it to our "cache"
-   {
-      const GP<File> f(new File);
-      f->pool=file_pool;
-      GCriticalSectionLock lock(&files_lock);
-      files_map[id]=f;
-   }
+   cache_inserted_pool(files_map, files_lock, id, file_pool);
 
       // And insert it into the parent DjVuFile
    parent_file->insert_file(id, chunk_num);
@@ -592,22 +653,6 @@ DjVuDocEditor::insert_file(const GURL &file_url, bool is_page,
   return insert_file(file_pool,file_url,is_page,file_pos,name2id,source);
 }
 
-// Use the original trimmed INCL name as the map key and the resolved URL
-// to load the child from the parent file's directory.
-static GURL
-read_include_url(IFFByteStream &input, const GURL &parent, GUTF8String &name)
-{
-  char buffer[1024];
-  int length;
-  while ((length=input.read(buffer, sizeof(buffer))))
-    name+=GUTF8String(buffer, length);
-  while (isspace((unsigned char)name[0]))
-    name=name.substr(1, (unsigned int)-1);
-  while (isspace((unsigned char)name[(int)name.length()-1]))
-    name.setat(name.length()-1, 0);
-  return GURL::UTF8(name, parent.base());
-}
-
 // Reuse an existing include under its original ID, even when the caller
 // supplied a different filename. A matching pool can record the alias
 // early, but only equal IFF contents finish the insertion here.
@@ -678,85 +723,21 @@ DjVuDocEditor::insert_file(const GP<DataPool> &file_pool,
          // And insert it into the directory
       file_pos=dir->insert_file(file, file_pos);
 
-         // And add the File record (containing the file URL and DataPool)
+      cache_inserted_pool(files_map, files_lock, id, file_pool);
+
+      const auto import_child=[&](const GURL &url, const GUTF8String &child_name,
+                                  GUTF8String &child_id)
+        {
+          if (!insert_file(url, false, file_pos, name2id, source))
+            return false;
+          child_id=name2id[child_name];
+          return true;
+        };
+      const GP<DataPool> new_file_pool=rewrite_includes(
+        file_pool, &file_url, djvm_dir->get_shared_anno_file(), errors, import_child);
+      if (file_pos>=0)
+        ++file_pos;
       {
-         const GP<File> f(new File);
-         f->pool=file_pool;
-         GCriticalSectionLock lock(&files_lock);
-         files_map[id]=f;
-      }
-
-         // The file has been added. If it doesn't include anything else,
-         // that will be enough. Otherwise repeat what we just did for every
-         // included child. Don't forget to modify the contents of INCL
-         // chunks due to name2id translation.
-         // We also want to include here our file with shared annotations,
-         // if it exists.
-      GUTF8String chkid;
-      const GP<IFFByteStream> giff_in(
-        IFFByteStream::create(file_pool->get_stream()));
-      IFFByteStream &iff_in=*giff_in;
-      const GP<ByteStream> gstr_out(ByteStream::create());
-      const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-      IFFByteStream &iff_out=*giff_out;
-
-      const GP<DjVmDir::File> shared_frec(djvm_dir->get_shared_anno_file());
-
-      iff_in.get_chunk(chkid);
-      iff_out.put_chunk(chkid);
-      while(iff_in.get_chunk(chkid))
-      {
-         if (chkid!="INCL")
-         {
-            iff_out.put_chunk(chkid);
-            iff_out.copy(*iff_in.get_bytestream());
-            iff_in.close_chunk();
-            iff_out.close_chunk();
-            if (shared_frec && chkid=="INFO")
-            {
-               iff_out.put_chunk("INCL");
-               iff_out.get_bytestream()->writestring(shared_frec->get_load_name());
-               iff_out.close_chunk();
-            }
-         } else
-         {
-            GUTF8String name;
-            const GURL full_url=read_include_url(iff_in, file_url, name);
-            iff_in.close_chunk();
-
-            G_TRY {
-               if (insert_file(full_url, false, file_pos, name2id, source))
-               {
-                     // If the child file has been inserted (doesn't
-                     // contain NDIR chunk), add INCL chunk.
-                  GUTF8String id=name2id[name];
-                  iff_out.put_chunk("INCL");
-                  iff_out.get_bytestream()->writestring(id);
-                  iff_out.close_chunk();
-               }
-            } G_CATCH(exc) {
-                  // Should an error occur, we move on. INCL chunk will
-                  // not be copied.
-               if (errors.length())
-                 errors+="\n\n";
-               errors+=exc.get_cause();
-            } G_ENDCATCH;
-         }
-      } // while(iff_in.get_chunk(chkid))
-      iff_out.close_chunk();
-
-      // Increment the file_pos past the page inserted.
-      if (file_pos>=0) file_pos++;
-
-         // We have just inserted every included file. We may have modified
-         // contents of the INCL chunks. So we need to update the DataPool...
-      gstr_out->seek(0);
-      const GP<DataPool> new_file_pool(DataPool::create(gstr_out));
-      {
-            // It's important that we replace the pool here anyway.
-            // By doing this we load the file into memory. And this is
-            // exactly what insert_group() wants us to do because
-            // it creates temporary files.
          GCriticalSectionLock lock(&files_lock);
          files_map[id]->pool=new_file_pool;
       }
@@ -811,6 +792,17 @@ import_pages(DjVuDocEditor &editor, const GURL &url,
     insert(renamed->page_to_url(page), renamed);
 }
 
+// Read the container after applying the import codec. A repeated filename
+// needs the same ID reservation and renaming pass as a multipage document.
+static bool
+needs_page_import(const GP<DataPool> &data, const GURL &url,
+                  const GMap<GUTF8String, GUTF8String> &names)
+{
+  GUTF8String id;
+  IFFByteStream::create(data->get_stream())->get_chunk(id);
+  return names.contains(url.fname()) || id=="FORM:DJVM";
+}
+
 void
 DjVuDocEditor::insert_group(const GList<GURL> & file_urls, int page_num,
                              void (* _refresh_cb)(void *), void * _cl_data)
@@ -848,18 +840,10 @@ DjVuDocEditor::insert_group(const GList<GURL> & file_urls, int page_num,
       DEBUG_MSG( "Inserting file '" << furl << "'\n" );
       G_TRY
       {
-               // Check if it's a multipage document...
-        GP<DataPool> xdata_pool(DataPool::create(furl));
-        if(xdata_pool && furl.is_valid()
-           && furl.is_local_file_url() && DjVuDocument::djvu_import_codec)
-        {
-          (*DjVuDocument::djvu_import_codec)(xdata_pool,furl,
-                                             properties.needs_compression,
-                                             properties.can_compress);
-        }
-        GUTF8String chkid;
-        IFFByteStream::create(xdata_pool->get_stream())->get_chunk(chkid);
-        if (name2id.contains(furl.fname())||(chkid=="FORM:DJVM"))
+        GP<DataPool> data=DataPool::create(furl);
+        if (data && furl.is_valid() && furl.is_local_file_url() && djvu_import_codec)
+          djvu_import_codec(data, furl, properties.needs_compression, properties.can_compress);
+        if (needs_page_import(data, furl, name2id))
         {
           import_pages(*this, furl, recover_errors, verbose_eof,
                        [&](const GURL &url, DjVuDocument *source) {
@@ -931,13 +915,7 @@ DjVuDocEditor::insert_page(GP<DataPool> & _file_pool,
    int pos=dir->get_page_pos(page_num);
    dir->insert_file(frec, pos);
 
-      // Add it to our "cache"
-   {
-      GP<File> f=new File;
-      f->pool=file_pool;
-      GCriticalSectionLock lock(&files_lock);
-      files_map[id]=f;
-   }
+   cache_inserted_pool(files_map, files_lock, id, file_pool);
 }
 
 // Build the reverse include graph once per URL. Multiple parents of
@@ -1379,6 +1357,33 @@ flatten_page_annotations(DjVuFile &file, const GList<GURL> &ignored)
     file.anno=0;
 }
 
+// Preserve the shared annotation file. Iterate a snapshot because deleting
+// an empty component can change the directory and unlink other records.
+static void
+clean_included_annotations(DjVuDocEditor &editor, DjVmDir &directory,
+                            const GUTF8String &shared_id,
+                            void (*progress)(float, void *), void *data)
+{
+  GPList<DjVmDir::File> files=directory.get_files_list();
+  int index=0;
+  for (GPosition pos=files; pos; ++pos, ++index)
+    {
+      const GP<DjVmDir::File> entry=files[pos];
+      if (!entry->is_page() && entry->get_load_name()!=shared_id)
+        {
+          const GP<DjVuFile> file=editor.get_djvu_file(entry->get_load_name());
+          if (file)
+            {
+              file->remove_anno();
+              if (file->get_chunks_number()==0)
+                editor.remove_file(entry->get_load_name(), true);
+            }
+        }
+      if (progress)
+        progress(float(0.5+index/2.0/files.size()), data);
+    }
+}
+
 void
 DjVuDocEditor::simplify_anno(void (* progress_cb)(float progress, void *),
                              void * cl_data)
@@ -1411,28 +1416,21 @@ DjVuDocEditor::simplify_anno(void (* progress_cb)(float progress, void *),
         progress_cb((float)(page_num/2.0/pages_num), cl_data);
    }
 
-      // Now remove annotations from every file except for
-      // the top-level page files and SHARED_ANNO file.
-      // Unlink empty files too.
-   GPList<DjVmDir::File> files_list=djvm_dir->get_files_list();
-   int cnt;
-   GPosition pos;
-   for(pos=files_list, cnt=0;pos;++pos, cnt++)
-   {
-      GP<DjVmDir::File> frec=files_list[pos];
-      if (!frec->is_page() && frec->get_load_name()!=shared_id)
-      {
-         GP<DjVuFile> djvu_file=get_djvu_file(frec->get_load_name());
-         if (djvu_file)
-         {
-            djvu_file->remove_anno();
-            if (djvu_file->get_chunks_number()==0)
-               remove_file(frec->get_load_name(), true);
-         }
-      }
-      if (progress_cb)
-         progress_cb((float)(0.5+cnt/2.0/files_list.size()), cl_data);
-   }
+   clean_included_annotations(*this, *djvm_dir, shared_id, progress_cb, cl_data);
+}
+
+static GP<DataPool>
+empty_shared_annotations()
+{
+  const GP<ByteStream> bytes=ByteStream::create();
+  const GP<IFFByteStream> out=IFFByteStream::create(bytes);
+  out->put_chunk("FORM:DJVI");
+  out->put_chunk("ANTa");
+  out->close_chunk();
+  out->close_chunk();
+  bytes->flush();
+  bytes->seek(0);
+  return DataPool::create(bytes);
 }
 
 void
@@ -1442,18 +1440,7 @@ DjVuDocEditor::create_shared_anno_file(void (* progress_cb)(float progress, void
    if (djvm_dir->get_shared_anno_file())
       G_THROW( ERR_MSG("DjVuDocEditor.share_fail") );
 
-      // Prepare file with ANTa chunk inside
-   const GP<ByteStream> gstr(ByteStream::create());
-   const GP<IFFByteStream> giff(IFFByteStream::create(gstr));
-   IFFByteStream &iff=*giff;
-   iff.put_chunk("FORM:DJVI");
-   iff.put_chunk("ANTa");
-   iff.close_chunk();
-   iff.close_chunk();
-   ByteStream &str=*gstr;
-   str.flush();
-   str.seek(0);
-   const GP<DataPool> file_pool(DataPool::create(gstr));
+   const GP<DataPool> file_pool=empty_shared_annotations();
 
       // Get a unique ID for the new file
    const GUTF8String id(find_unique_id("shared_anno.iff"));
@@ -1463,13 +1450,7 @@ DjVuDocEditor::create_shared_anno_file(void (* progress_cb)(float progress, void
      DjVmDir::File::SHARED_ANNO));
    djvm_dir->insert_file(frec, 1);
 
-      // Add it to our "cache"
-   {
-      GP<File> f=new File;
-      f->pool=file_pool;
-      GCriticalSectionLock lock(&files_lock);
-      files_map[id]=f;
-   }
+   cache_inserted_pool(files_map, files_lock, id, file_pool);
 
       // Now include this shared file into every top-level page file
    int pages_num=djvm_dir->get_pages_num();
@@ -1622,6 +1603,30 @@ DjVuDocEditor::unfile_thumbnails(void)
    discard_thumbnails(pending.thumbnails, pending.thumbnails_lock, djvm_dir);
 }
 
+// The caller holds thumb_lock while reading this group of images.
+static GP<DataPool>
+thumbnail_bundle(const DjVuDocEditor &editor,
+                 const GPMap<GUTF8String, DataPool> &thumbnails,
+                 int first, int count, GUTF8String &last_id)
+{
+  const GP<ByteStream> bytes=ByteStream::create();
+  const GP<IFFByteStream> out=IFFByteStream::create(bytes);
+  out->put_chunk("FORM:THUM");
+  for (int page=first; page<first+count; ++page)
+    {
+      last_id=editor.page_to_id(page);
+      const GPosition pos=thumbnails.contains(last_id);
+      if (!pos)
+        G_THROW( ERR_MSG("DjVuDocEditor.no_thumb") "\t"+GUTF8String(page));
+      out->put_chunk("TH44");
+      out->copy(*thumbnails[pos]->get_stream());
+      out->close_chunk();
+    }
+  out->close_chunk();
+  bytes->seek(0);
+  return DataPool::create(bytes);
+}
+
 void
 DjVuDocEditor::file_thumbnails(void)
       // The purpose of this function is to create files containing
@@ -1645,71 +1650,26 @@ DjVuDocEditor::file_thumbnails(void)
 
    GCriticalSectionLock lock(&thumb_lock);
 
-      // The first thumbnail file always contains only one thumbnail
-   int ipf=1;
-   int image_num=0;
-   int page_num=0, pages_num=djvm_dir->get_pages_num();
-   GP<ByteStream> str(ByteStream::create());
-   GP<IFFByteStream> iff(IFFByteStream::create(str));
-   iff->put_chunk("FORM:THUM");
-   for(;;)
-   {
-      GUTF8String id(page_to_id(page_num));
-      const GPosition pos(thumb_map.contains(id));
-      if (! pos)
-      {
-        G_THROW( ERR_MSG("DjVuDocEditor.no_thumb") "\t"+GUTF8String(page_num));
-      }
-      iff->put_chunk("TH44");
-      iff->copy(*(thumb_map[pos]->get_stream()));
-      iff->close_chunk();
-      image_num++;
-      page_num++;
-      if (image_num>=ipf || page_num>=pages_num)
-      {
-         int i=id.rsearch('.');
-         if(i<=0)
-         {
-           i=id.length();
-         }
-         id=id.substr(0,i)+".thumb";
-            // Get unique ID for this file
-         id=find_unique_id(id);
+   const int pages=djvm_dir->get_pages_num();
+   for (int first=0; first<pages;)
+     {
+       // The first thumbnail stands alone. Remaining files cover up
+       // to thumbnails_per_file pages and use the final page's basename.
+       const int limit=first==0 || thumbnails_per_file<1 ? 1 : thumbnails_per_file;
+       const int count=limit<pages-first ? limit : pages-first;
+       GUTF8String id;
+       const GP<DataPool> pool=thumbnail_bundle(*this, thumb_map, first, count, id);
+       const int dot=id.rsearch('.');
+       id=find_unique_id(id.substr(0, dot>0 ? dot : id.length())+".thumb");
 
-            // Create a file record with the chosen ID
-         GP<DjVmDir::File> file(DjVmDir::File::create(id, id, id,
-           DjVmDir::File::THUMBNAILS));
+       const GP<DjVmDir::File> file=DjVmDir::File::create(
+         id, id, id, DjVmDir::File::THUMBNAILS);
+       djvm_dir->insert_file(file, djvm_dir->get_page_pos(first));
 
-            // Set correct file position (so that it will cover the next
-            // ipf pages)
-         int file_pos=djvm_dir->get_page_pos(page_num-image_num);
-         djvm_dir->insert_file(file, file_pos);
-
-            // Now add the File record (containing the file URL and DataPool)
-            // After we do it a simple save_as() will save the document
-            // with the thumbnails. This is because DjVuDocument will see
-            // the file in DjVmDir and will ask for data. We will intercept
-            // the request for data and will provide this DataPool
-         iff->close_chunk();
-         str->seek(0);
-         const GP<DataPool> file_pool(DataPool::create(str));
-         GP<File> f=new File;
-         f->pool=file_pool;
-         GCriticalSectionLock lock(&files_lock);
-         files_map[id]=f;
-
-            // And create new streams
-         str=ByteStream::create();
-         iff=IFFByteStream::create(str);
-         iff->put_chunk("FORM:THUM");
-         image_num=0;
-
-            // Reset ipf to correct value (after we stored first
-            // "exceptional" file with thumbnail for the first page)
-         if (page_num==1) ipf=thumbnails_per_file;
-         if (page_num>=pages_num) break;
-      }
-   }
+       // Register the pool so save_as can read the new component.
+       cache_inserted_pool(files_map, files_lock, id, pool);
+       first+=count;
+     }
 }
 
 // Unlike an on-demand request, the editor needs a rewound stream to
@@ -1813,7 +1773,6 @@ DjVuDocEditor::save_pages_as(const GP<ByteStream> &str, const GList<int> &pages)
   write_selection(*this, djvm_dir, sortList(pages), str);
 }
 
-typedef GPMap<GUTF8String, DjVuDocEditor::File> EditorFiles;
 typedef GMap<GUTF8String, GUTF8String> SavedNames;
 
 static void
