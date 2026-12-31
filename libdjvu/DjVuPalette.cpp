@@ -64,7 +64,6 @@
 #include "ByteStream.h"
 #include "BSByteStream.h"
 #include "DjVuPalette.h"
-#include <utility>
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -141,17 +140,10 @@ DjVuPalette::DjVuPalette(const DjVuPalette &ref)
 
 // Merge adjacent color bins without invalidating the old histogram if
 // allocating a bucket fails. The mask and entries must change together.
-static void
-merge_bins(const GMap<int,int> &source, GMap<int,int> &dest, int mask)
-{
-  for (GPosition p = source; p; ++p)
-    dest[source.key(p) | mask] += source[p];
-}
-
 void
 DjVuPalette::allocate_hist()
 {
-  if (!hist.entries)
+  if (!hist.initialized())
     {
       hist.initialize();
       mask = 0;
@@ -160,8 +152,10 @@ DjVuPalette::allocate_hist()
   const int next_mask = (mask << 1) | 0x010101;
   ColorMap reduced;
   reduced.initialize();
-  merge_bins(*hist.entries, *reduced.entries, next_mask);
-  std::swap(hist.entries, reduced.entries);
+  hist.for_each_bin([&](int key, int weight) {
+    reduced.add(key | next_mask, weight);
+  });
+  hist.swap(reduced);
   mask = next_mask;
 }
 
@@ -277,20 +271,19 @@ using CompareChannel = int (CALLINGCONVENTION *)(const void *, const void *);
 // Paul Heckbert, "Color Image Quantization for Frame Buffer Display",
 // SIGGRAPH '82, p. 297. Boxes borrow consecutive ranges of the histogram
 // samples. Finish collecting all samples before creating those ranges.
+template<class Histogram>
 static void
-collect_samples(const GMap<int,int> &hist, PData *samples, GList<PBox> &boxes)
+collect_samples(const Histogram &hist, PData *samples, GList<PBox> &boxes)
 {
   int sum = 0, count = 0;
-  for (GPosition p = hist; p; ++p)
-    {
-      PData &data = samples[count++];
-      const int key = hist.key(p);
-      data.p[0] = (key>>16) & 0xff;
-      data.p[1] = (key>>8) & 0xff;
-      data.p[2] = key & 0xff;
-      data.w = hist[p];
-      sum += data.w;
-    }
+  hist.for_each_bin([&](int key, int weight) {
+    PData &data = samples[count++];
+    data.p[0] = (key>>16) & 0xff;
+    data.p[1] = (key>>8) & 0xff;
+    data.p[2] = key & 0xff;
+    data.w = weight;
+    sum += weight;
+  });
   const PBox initial = { samples, count, 256, sum };
   boxes.append(initial);
 }
@@ -333,19 +326,19 @@ representative_color(const PBox &box, unsigned char *color)
   color[3] = (color[0]*BMUL + color[1]*GMUL + color[2]*RMUL) / SMUL;
 }
 
-template<class Palette>
+template<class Histogram, class Palette>
 static void
-median_cut(const GMap<int,int> *hist, int maxcolors, int minboxsize,
+median_cut(const Histogram &hist, int maxcolors, int minboxsize,
            const CompareChannel *compare, Palette &palette)
 {
-  if (!hist)
+  if (!hist.initialized())
     G_THROW( ERR_MSG("DjVuPalette.no_color") );
   if (maxcolors < 1 || maxcolors > MAXPALETTESIZE)
     G_THROW( ERR_MSG("DjVuPalette.many_colors") );
   // One sample per distinct bin. Allocate once before taking any pointers.
-  GTArray<PData> samples(0, hist->size()-1);
+  GTArray<PData> samples(0, hist.size()-1);
   GList<PBox> boxes;
-  collect_samples(*hist, samples, boxes);
+  collect_samples(hist, samples, boxes);
   partition_samples(boxes, maxcolors, minboxsize, compare);
   palette.empty();
   palette.resize(0, boxes.size()-1);
@@ -358,7 +351,7 @@ int
 DjVuPalette::compute_palette(int maxcolors, int minboxsize)
 {
   const CompareChannel compare[] = {bcomp, gcomp, rcomp};
-  median_cut(hist.entries, maxcolors, minboxsize, compare, palette);
+  median_cut(hist, maxcolors, minboxsize, compare, palette);
   // Save dominant color
   PColor dcolor = palette[0];
   // Sort palette colors in luminance order

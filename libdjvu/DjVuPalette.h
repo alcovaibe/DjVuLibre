@@ -65,6 +65,7 @@
 
 #include "GContainer.h"
 #include "GPixmap.h"
+#include <utility>
 #include <string.h>
 
 
@@ -209,7 +210,9 @@ private:
   // pointer so that previously compiled inline accessors still agree.
   struct ColorMap
   {
+  private:
     GMap<int,int> *entries;
+  public:
     ColorMap() : entries(nullptr) {}
     ColorMap(const ColorMap &) = delete;
     ColorMap &operator=(const ColorMap &) = delete;
@@ -228,6 +231,19 @@ private:
     {
       if (!entries)
         entries = new GMap<int,int>;
+    }
+    bool initialized() const { return entries != nullptr; }
+    int size() const { return entries->size(); }
+    template<class Visitor>
+    void for_each_bin(Visitor visit) const
+    {
+      const GMap<int,int> &bins = *entries;
+      for (GPosition p = bins; p; ++p)
+        visit(bins.key(p), bins[p]);
+    }
+    void swap(ColorMap &other)
+    {
+      std::swap(entries, other.entries);
     }
     bool needs_reduction() const
     {
@@ -324,7 +340,7 @@ DjVuPalette::size() const
 inline int 
 DjVuPalette::color_to_index(const unsigned char *bgr)
 {
-  if (!pmap.entries)
+  if (!pmap.initialized())
     allocate_pmap();
   int key = (bgr[0]<<16)|(bgr[1]<<8)|(bgr[2]);
   const int index = pmap.lookup(key);

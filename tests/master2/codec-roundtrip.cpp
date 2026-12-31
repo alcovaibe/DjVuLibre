@@ -282,6 +282,14 @@ void palette_reuse()
   pal->compute_palette(1);
   pal->index_to_color(0, actual);
   check(actual.b == 1 && actual.g == 11 && actual.r == 212, "Merged histogram weights");
+
+  // A fresh histogram must not inherit the low-bit mask of the reduced one.
+  pal->histogram_clear();
+  const int sums[] = {2, 4, 6};
+  pal->histogram_norm_and_add(sums, 2);
+  pal->compute_palette(1);
+  pal->index_to_color(0, actual);
+  check(actual.b == 1 && actual.g == 2 && actual.r == 3, "Reset merged histogram mask");
 }
 
 void palette_lookup()
