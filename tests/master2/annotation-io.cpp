@@ -245,6 +245,68 @@ void text_selection(bool vertical)
         "selection outside text resets the result");
 }
 
+void selection_order()
+{
+  GP<DjVuTXT> page = DjVuTXT::create();
+  page->textUTF8 = "abcdef";
+  auto &root = page->page_zone;
+  root.rect = GRect(0,0,80,60);
+  root.text_length = 6;
+  auto para = root.append_child();
+  para->ztype = DjVuTXT::PARAGRAPH;
+  para->rect = GRect(0,0,60,30);
+  para->text_length = 6;
+  DjVuTXT::Zone *words[6];
+  for (int row = 0; row < 2; ++row)
+    {
+      auto line = para->append_child();
+      const int y = 20 - 20 * row;
+      line->ztype = DjVuTXT::LINE;
+      line->rect = GRect(0,y,60,10);
+      line->text_start = 3 * row;
+      line->text_length = 3;
+      for (int col = 0; col < 3; ++col)
+        {
+          const int index = 3 * row + col;
+          auto word = words[index] = line->append_child();
+          word->ztype = DjVuTXT::WORD;
+          word->rect = GRect(20 * col,y,10,10);
+          word->text_start = index;
+          word->text_length = 1;
+        }
+    }
+
+  GList<DjVuTXT::Zone *> list;
+  list.append(words[4]);
+  list.append(words[1]);
+  list.append(words[4]);
+  page->get_zones(DjVuTXT::WORD, &root, list);
+  const int order[] = {4,1,4,0,2,3,5};
+  check(list.size() == 7, "keep existing duplicates and skip preselected words");
+  int i = 0;
+  for (GPosition pos = list; pos; ++pos)
+    check(list[pos] == words[order[i++]], "append new words in document order");
+
+  GUTF8String text;
+  const GRect middle(22,0,4,30);
+  const auto boxes = page->find_text_with_rect(middle, text, -1);
+  check(text == "bcde" && boxes.size() == 4, "continuous range across two lines");
+  i = 1;
+  for (GPosition pos = boxes; pos; ++pos)
+    check(boxes[pos] == words[i++]->rect, "word bounds in text order");
+
+  // An empty paragraph with identical coverage must lose the tie.
+  auto second = root.append_child();
+  second->ztype = DjVuTXT::PARAGRAPH;
+  second->rect = para->rect;
+  const auto selected = page->find_text_in_rect(middle, text);
+  const int edge_order[] = {1,2,4,3};
+  check(text == "bcde" && selected.size() == 4, "first paragraph wins a tie");
+  i = 0;
+  for (GPosition pos = selected; pos; ++pos)
+    check(selected[pos] == words[edge_order[i++]], "last line prefix runs backwards");
+}
+
 void duplicate_text(bool compressed_first)
 {
   GP<ByteStream> page = ByteStream::create();
@@ -279,6 +341,7 @@ int main()
     mixed_page(true);
     text_selection(false);
     text_selection(true);
+    selection_order();
     duplicate_text(false);
     duplicate_text(true);
   } G_CATCH(ex) {

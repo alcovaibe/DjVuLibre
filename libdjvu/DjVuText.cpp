@@ -558,9 +558,9 @@ DjVuTXT::Zone::get_text_with_rect(const GRect &box,
 
 // A fully covered zone represents its entire subtree. For a partial
 // overlap descend to the first level whose text cannot be divided further.
+template<class Visit>
 static void
-collect_range(const DjVuTXT::Zone &zone, int start, int end,
-              GList<DjVuTXT::Zone *> &result)
+visit_range(const DjVuTXT::Zone &zone, int start, int end, const Visit &visit)
 {
   const int limit = zone.text_start + zone.text_length;
   const bool covered = zone.text_start >= start && limit <= end;
@@ -572,17 +572,19 @@ collect_range(const DjVuTXT::Zone &zone, int start, int end,
       if (!is_leaf(zone))
         {
           for (GPosition pos=zone.children; pos; ++pos)
-            collect_range(zone.children[pos], start, end, result);
+            visit_range(zone.children[pos], start, end, visit);
           return;
         }
     }
-  result.append(const_cast<DjVuTXT::Zone *>(&zone));
+  visit(zone);
 }
 
 void
 DjVuTXT::Zone::find_zones(GList<Zone *> &list, int start, int end) const
 {
-  collect_range(*this, start, end, list);
+  visit_range(*this, start, end, [&](const Zone &zone) {
+    list.append(const_cast<Zone *>(&zone));
+  });
 }
 
 // Passing zero padding still expands a word to the height or width of
@@ -632,26 +634,43 @@ DjVuTXT::Zone::get_smallest(GList<GRect> &list, int padding) const
   collect_boxes(*this, list, &padding);
 }
 
-// Some files omit intermediate levels. Visit each child in document
-// order and retain entries the caller has already added to the list.
+// Levels may be absent. Visit each matching descendant once, including
+// in reverse order when selecting the prefix of the last line.
+template<class Visit>
 static void
-collect_level(const DjVuTXT::Zone &parent, int type, GList<DjVuTXT::Zone *> &zones)
+visit_level(const DjVuTXT::Zone &parent, int type, const Visit &visit, bool reverse = false)
 {
   if (parent.ztype >= type)
     return;
-  for (GPosition pos=parent.children; pos; ++pos)
+  const auto &children = parent.children;
+  GPosition pos = reverse ? children.lastpos() : children.firstpos();
+  while (pos)
     {
-      const DjVuTXT::Zone &child = parent.children[pos];
+      const auto &child = children[pos];
       if (child.ztype == type)
-        {
-          DjVuTXT::Zone *match = const_cast<DjVuTXT::Zone *>(&child);
-          GPosition found = zones;
-          if (!zones.search(match, found))
-            zones.append(match);
-        }
+        visit(child);
       else if (child.ztype < type)
-        collect_level(child, type, zones);
+        visit_level(child, type, visit, reverse);
+      if (reverse)
+        --pos;
+      else
+        ++pos;
     }
+}
+
+// Child lists own their elements by value. Only the original entries
+// supplied by the caller can duplicate a zone reached during this walk.
+static void
+collect_level(const DjVuTXT::Zone &parent, int type, GList<DjVuTXT::Zone *> &zones)
+{
+  const int original = zones.size();
+  visit_level(parent, type, [&](const DjVuTXT::Zone &zone) {
+    int remaining = original;
+    for (GPosition pos = zones; remaining; ++pos, --remaining)
+      if (zones[pos] == &zone)
+        return;
+    zones.append(const_cast<DjVuTXT::Zone *>(&zone));
+  });
 }
 
 void
@@ -665,12 +684,9 @@ range_boxes(const DjVuTXT::Zone &root, int start, int end, int padding)
 {
   GList<GRect> boxes;
   if (start != end)
-    {
-      GList<DjVuTXT::Zone *> zones;
-      collect_range(root, start, end, zones);
-      for (GPosition pos=zones; pos; ++pos)
-        collect_boxes(*zones[pos], boxes, padding >= 0 ? &padding : 0);
-    }
+    visit_range(root, start, end, [&](const DjVuTXT::Zone &zone) {
+      collect_boxes(zone, boxes, padding >= 0 ? &padding : 0);
+    });
   return boxes;
 }
 
@@ -685,103 +701,81 @@ DjVuTXT::find_text_with_rect(const GRect &box, GUTF8String &text, int padding) c
 }
 
 
-// Prefer the paragraph with the greatest fraction of its area covered.
-// A tie keeps the first paragraph in document order.
+// A tie keeps the first paragraph in document order. Only pages with
+// no paragraph structure at all fall back to searching the whole page.
 static const DjVuTXT::Zone *
-selected_paragraph(const GList<DjVuTXT::Zone *> &paragraphs, const GRect &box)
+selected_paragraph(const DjVuTXT::Zone &page, const GRect &box)
 {
   const DjVuTXT::Zone *selected = 0;
+  bool has_paragraph = false;
   float best = 0;
-  for (GPosition pos = paragraphs; pos; ++pos)
-    {
-      GRect rect = paragraphs[pos]->rect;
-      const int area = rect.area();
-      if (rect.intersect(rect, box))
-        {
-          const float fraction = rect.area() / (float)area;
-          if (fraction > best)
-            {
-              best = fraction;
-              selected = paragraphs[pos];
-            }
-        }
-    }
-  return selected;
+  visit_level(page, DjVuTXT::PARAGRAPH, [&](const DjVuTXT::Zone &paragraph) {
+    has_paragraph = true;
+    GRect rect = paragraph.rect;
+    const int area = rect.area();
+    if (rect.intersect(rect, box))
+      {
+        const float fraction = rect.area() / (float)area;
+        if (fraction > best)
+          {
+            best = fraction;
+            selected = &paragraph;
+          }
+      }
+  });
+  return has_paragraph ? selected : &page;
 }
 
+enum class LinePart { single, first, middle, last };
+
+// A single line contributes only intersecting words. For multiple lines,
+// keep the first suffix, all interior words and the last prefix in reverse.
 static void
-selected_lines(const DjVuTXT &page, const GRect &box, GList<DjVuTXT::Zone *> &lines)
+append_line_words(const DjVuTXT::Zone &line, const GRect &box, LinePart part,
+                  GList<DjVuTXT::Zone *> &result)
 {
-  GList<DjVuTXT::Zone *> zones;
-  page.get_zones(DjVuTXT::PARAGRAPH, &page.page_zone, zones);
-  // OCR without paragraph structure falls back to all lines on the page.
-  const DjVuTXT::Zone *parent = zones.isempty() ? &page.page_zone : selected_paragraph(zones, box);
-  if (!parent)
-    return;
-  zones.empty();
-  page.get_zones(DjVuTXT::LINE, parent, zones);
-  for (GPosition pos = zones; pos; ++pos)
-    {
-      GRect rect = zones[pos]->rect;
-      const int half = rect.height() / 2;
-      if (rect.intersect(rect, box) && rect.height() > half)
-        lines.append(zones[pos]);
-    }
-}
-
-// On a multi-line selection, take the suffix of the first line and the
-// prefix of the last. The API returns that last prefix in reverse order.
-static void
-append_line_edge(const GList<DjVuTXT::Zone *> &words, const GRect &box,
-                 bool reverse, GList<DjVuTXT::Zone *> &result)
-{
-  bool started = false;
-  GPosition pos = words;
-  if (reverse)
-    pos = words.lastpos();
-  while (pos)
-    {
-      GRect rect = words[pos]->rect;
-      if (started || rect.intersect(rect, box))
-        {
-          result.append(words[pos]);
-          started = true;
-        }
-      if (reverse)
-        --pos;
-      else
-        ++pos;
-    }
+  bool include = part == LinePart::middle;
+  visit_level(line, DjVuTXT::WORD, [&](const DjVuTXT::Zone &word) {
+    GRect rect = word.rect;
+    if (include || rect.intersect(rect, box))
+      {
+        result.append(const_cast<DjVuTXT::Zone *>(&word));
+        include = part != LinePart::single;
+      }
+  }, part == LinePart::last);
 }
 
 static void
-selected_words(const GList<DjVuTXT::Zone *> &lines, const GRect &box,
+selected_words(const DjVuTXT::Zone &page, const GRect &box,
                GList<DjVuTXT::Zone *> &result)
 {
-  const int count = lines.size();
-  int index = 0;
-  for (GPosition line = lines; line; ++line, ++index)
-    {
-      GList<DjVuTXT::Zone *> words;
-      collect_level(*lines[line], DjVuTXT::WORD, words);
-      if (count > 1 && (index == 0 || index == count - 1))
-        append_line_edge(words, box, index == count - 1, result);
-      else
-        for (GPosition word = words; word; ++word)
-          {
-            GRect rect = words[word]->rect;
-            if (count > 1 || rect.intersect(rect, box))
-              result.append(words[word]);
-          }
-    }
+  const auto parent = selected_paragraph(page, box);
+  if (!parent)
+    return;
+  // Delay one line until the next match tells us it is not the last.
+  const DjVuTXT::Zone *pending = 0;
+  bool first = true;
+  visit_level(*parent, DjVuTXT::LINE, [&](const DjVuTXT::Zone &line) {
+    GRect rect = line.rect;
+    const int half = rect.height() / 2;
+    if (!rect.intersect(rect, box) || rect.height() <= half)
+      return;
+    if (pending)
+      {
+        append_line_words(*pending, box, first ? LinePart::first : LinePart::middle, result);
+        first = false;
+      }
+    pending = &line;
+  });
+  if (pending)
+    append_line_words(*pending, box, first ? LinePart::single : LinePart::last, result);
 }
 
 GList<DjVuTXT::Zone *>
 DjVuTXT::find_text_in_rect(GRect target_rect, GUTF8String &text) const
 {
-  GList<Zone *> result, lines;
-  selected_lines(*this, target_rect, lines);
-  selected_words(lines, target_rect, result);
+  GList<Zone *> result;
+  selected_words(page_zone, target_rect, result);
   return result;
 }
 
