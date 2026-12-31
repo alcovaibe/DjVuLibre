@@ -19,7 +19,8 @@ FIELDS = {
         eof_flag=read_state.eof stop_flag=read_state.stop stop_blocked_flag=read_state.stop_blocked
         active_readers pool furl fstream class_stream_lock data data_lock block_list
         add_at=range.add_at start=range.start length=range.length
-        readers_list readers_lock triggers_list triggers_lock trigger_lock""",
+        readers_list=readers.list readers_lock=readers.lock triggers_list=triggers.list
+        triggers_lock=triggers.lock trigger_lock=triggers.callback_lock""",
     "ZPCodec": """
         gbs bs encoding byte scount delay a code fence subend buffer nrun
         p=adaptation.p m=adaptation.m up=adaptation.up dn=adaptation.dn ffzt""",
@@ -72,6 +73,12 @@ FIELDS = {
         lineruns=runs.current glineruns=runs.current_storage
         prevruns=runs.previous gprevruns=runs.previous_storage
         src=input.src mrtable=input.mrtable wtable=input.wtable btable=input.btable""",
+    "DjVuMemoryPort": "lock=bindings.lock map=bindings.map",
+    "DjVuPortcaster": """
+        map_lock=registry.lock route_map=registry.routes cont_map=registry.ports a2p_map=registry.aliases""",
+    "DjVmDir": """
+        class_lock files_list page2file=indexes.pages name2file=indexes.by_name id2file=indexes.by_id""",
+    "DjVuPalette": "colordata mask hist=hist.entries palette pmap=pmap.entries",
     "DjVuDocEditor": "",  # Derived type, check total size and alignment.
 }
 
@@ -95,7 +102,8 @@ def protected_paths():
 def includes():
     yield '#include "config.h"'
     for header in ("DjVuToPS", "DataPool", "JB2Image", "ZPCodec", "DjVuDocEditor", "DjVuFile",
-                   "DjVmNav", "DjVuNavDir", "DjVmDir0", "MMRDecoder", "GMapAreas"):
+                   "DjVmNav", "DjVuNavDir", "DjVmDir0", "MMRDecoder", "GMapAreas",
+                   "DjVuPort", "DjVuPalette", "DjVmDir"):
         yield f'#include "{header}.h"'
 
 

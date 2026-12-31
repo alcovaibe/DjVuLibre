@@ -193,10 +193,16 @@ def check_layout(baseline, build):
         "DjVmDir0::FileIndex", "DjVmDir0::FileIndex::Records",
         "DjVuNavDir::PageTable", "DjVuNavDir::PageLookup",
         "MMRDecoder::RunBuffers", "MMRDecoder::CodeInput",
+        "DataPool::ReaderQueue", "DataPool::TriggerQueue", "DjVmDir::Indexes",
+        "DjVuMemoryPort::Bindings", "DjVuPortcaster::Registry", "DjVuPalette::ColorMap",
         "GMapPoly::Axis", "JB2Dict::LocalShapes", "JB2Image::BlitList",
     )}
+    # Palette ownership now instantiates the map traits from a header.
+    # Factory only dispatches constructors and has no instances in an image.
+    helpers = {"Class DJVU::IW44Image::Factory",
+               "Class DJVU::GCont::NormTraits<DJVU::GCont::MapNode<int, int> >"}
     tables, classes = layout(baseline, "c++98")
-    added = storage - {entry[0] for entry in classes}
+    added = (storage | helpers) - {entry[0] for entry in classes}
     reference = None
     for standard in ("c++11", "c++17"):
         # Test the current header alone. Assigning a raw stream to GP needs
@@ -230,16 +236,48 @@ int page_info(const DjVuImage &page)
          (bg ? bg->get_width() : 0) + (fg ? fg->get_width() : 0);
 }
 """)
+        # Both entry headers must support assignment of exposed smart
+        # pointers without relying on another caller's include order.
+        subprocess.run([*compiler(ROOT, standard), "-"], text=True, check=True, input="""
+#include "DjVuDocument.h"
+#ifdef HAVE_NAMESPACES
+using namespace DJVU;
+#endif
+void attach(DjVuDocument::UnnamedFile &pending, DataPool *pool, DjVuFile *file)
+{
+  pending.file = file;
+  pending.data_pool = pool;
+}
+""")
+        subprocess.run([*compiler(ROOT, standard), "-"], text=True, check=True, input="""
+#include "DjVuFile.h"
+#ifdef HAVE_NAMESPACES
+using namespace DJVU;
+#endif
+void attach(DjVuFile &f, IW44Image *bg, GPixmap *pm, JB2Image *jb, JB2Dict *jd,
+            ByteStream *stream, DjVuNavDir *dir)
+{
+  f.bg44 = bg;
+  f.fgpm = pm;
+  f.bgpm = pm;
+  f.fgjb = jb;
+  f.fgjd = jd;
+  f.anno = stream;
+  f.meta = stream;
+  f.text = stream;
+  f.dir = dir;
+}
+""")
         current, sizes = layout(ROOT, standard)
         require(current == tables, f"Virtual tables changed in {standard}")
         original = [row for row in sizes if row[0] not in added]
         require(original == classes, f"Class size or alignment changed in {standard}")
-        require(added <= {row[0] for row in sizes}, f"Missing storage layouts in {standard}")
+        require(storage <= {row[0] for row in sizes}, f"Missing storage layouts in {standard}")
         if reference is None:
             reference = sizes
         require(reference == sizes, f"Storage layout changed in {standard}")
         print(f"PASS {standard}: {len(tables)} vtables and {len(classes)} original class layouts"
-              f" and {len(added)} new storage layouts")
+              f" and {len(added & storage)} new storage layouts")
 
 
 def main():
