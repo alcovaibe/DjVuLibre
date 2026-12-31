@@ -702,34 +702,41 @@ DjVuANT::~DjVuANT()
 {
 }
 
+// Both XML parameters and ANTa records use the same named presets.
+// Bound the signed value before negation, including for INT_MIN.
+static const char *
+zoom_preset(int value)
+{
+  return value < 0 && value > -zoom_strings_size ? zoom_strings[-value] : nullptr;
+}
+
+static void
+append_parameter(GUTF8String &out, const char *name, const GUTF8String &value)
+{
+  out += "<PARAM name=\"";
+  out += name;
+  out += "\" value=\"";
+  out += value;
+  out += "\" />\n";
+}
+
 GUTF8String
 DjVuANT::get_paramtags(void) const
 {
-  GUTF8String retval;
-  if(zoom > 0)
-  {
-    retval+="<PARAM name=\"" ZOOM_TAG "\" value=\""+GUTF8String(zoom)+="\" />\n";
-  }else if(zoom && ((-zoom)<zoom_strings_size))
-  {
-    retval+="<PARAM name=\"" ZOOM_TAG "\" value=\""+GUTF8String(zoom_strings[-zoom])+"\" />\n";
-  }
-  if((mode>0)&&(mode<mode_strings_size))
-  {
-    retval+="<PARAM name=\"" MODE_TAG "\" value=\""+GUTF8String(mode_strings[mode])+"\" />\n";
-  }
-  if((hor_align>ALIGN_UNSPEC)&&(hor_align<align_strings_size))
-  {
-    retval+="<PARAM name=\"" HALIGN_TAG "\" value=\""+GUTF8String(align_strings[hor_align])+"\" />\n";
-  }
-  if((ver_align>ALIGN_UNSPEC)&&(ver_align<align_strings_size))
-  {
-    retval+="<PARAM name=\"" VALIGN_TAG "\" value=\""+GUTF8String(align_strings[ver_align])+"\" />\n";
-  }
-  if((bg_color&0xffffff) == bg_color)
-  {
-    retval+="<PARAM name=\"" BACKGROUND_TAG "\" value=\""+GUTF8String().format("#%06lX",bg_color)+"\" />\n";
-  }
-  return retval;
+  GUTF8String out;
+  if (zoom > 0)
+    append_parameter(out, ZOOM_TAG, GUTF8String(zoom));
+  else if (const char *preset = zoom_preset(zoom))
+    append_parameter(out, ZOOM_TAG, preset);
+  if (mode > MODE_UNSPEC && mode < mode_strings_size)
+    append_parameter(out, MODE_TAG, mode_strings[mode]);
+  if (hor_align > ALIGN_UNSPEC && hor_align < align_strings_size)
+    append_parameter(out, HALIGN_TAG, align_strings[hor_align]);
+  if (ver_align > ALIGN_UNSPEC && ver_align < align_strings_size)
+    append_parameter(out, VALIGN_TAG, align_strings[ver_align]);
+  if ((bg_color & 0xffffff) == bg_color)
+    append_parameter(out, BACKGROUND_TAG, GUTF8String().format("#%06lX", bg_color));
+  return out;
 }
 
 void
@@ -789,27 +796,31 @@ DjVuANT::decode(class GLParser & parser)
 }
 
 
-void 
-DjVuANT::decode(ByteStream & str)
+// Parse the current records first for merge, before consuming input.
+// The parser checks compatibility separately for each byte sequence.
+template<class Read>
+static void
+read_annotations(GLParser &parser, Read read, const DjVuANT *previous = nullptr)
 {
-   GLParser parser(read_raw(str));
-   decode(parser);
+  if (previous)
+    parser.parse(previous->encode_raw());
+  parser.parse(read());
 }
 
 void
-DjVuANT::merge(ByteStream & str)
+DjVuANT::decode(ByteStream &str)
 {
-   GLParser parser(encode_raw());
-   GUTF8String add_raw=read_raw(str);
-   parser.parse(add_raw);
-   decode(parser);
+  GLParser parser;
+  read_annotations(parser, [&]() { return read_raw(str); });
+  decode(parser);
 }
 
 void
-DjVuANT::encode(ByteStream &bs)
+DjVuANT::merge(ByteStream &str)
 {
-  GUTF8String raw=encode_raw();
-  bs.writall((const char*) raw, raw.length());
+  GLParser parser;
+  read_annotations(parser, [&]() { return read_raw(str); }, this);
+  decode(parser);
 }
 
 unsigned int 
@@ -1204,18 +1215,6 @@ alignment_name(DjVuANT::alignment value)
   return align_strings[value];
 }
 
-static GUTF8String
-print_annotations(GLParser &parser)
-{
-  GP<ByteStream> stream = ByteStream::create();
-  parser.print(*stream, 1);
-  GUTF8String text;
-  const int size = stream->size();
-  stream->seek(0);
-  stream->read(text.getbuf(size), size);
-  return text;
-}
-
 static void
 write_view_options(GLParser &parser, const DjVuANT &ant)
 {
@@ -1225,10 +1224,10 @@ write_view_options(GLParser &parser, const DjVuANT &ant)
       buffer.format("(" BACKGROUND_TAG " #%06lX)", ant.bg_color & 0xffffffUL);
       parser.parse(buffer);
     }
-  if (ant.zoom > 0 || (ant.zoom >= DjVuANT::ZOOM_STRETCH && ant.zoom <= DjVuANT::ZOOM_PAGE))
+  const char *preset = zoom_preset(ant.zoom);
+  if (ant.zoom > 0 || preset)
     {
-      GUTF8String zoom = ant.zoom < 0 ? GUTF8String(zoom_strings[-ant.zoom])
-                                      : "d" + GUTF8String(ant.zoom);
+      GUTF8String zoom = preset ? GUTF8String(preset) : "d" + GUTF8String(ant.zoom);
       parser.parse("(" ZOOM_TAG " " + zoom + ")");
     }
   if (ant.mode > DjVuANT::MODE_UNSPEC && ant.mode < mode_strings_size)
@@ -1260,25 +1259,55 @@ write_links(GLParser &parser, const GPList<GMapArea> &areas)
     parser.parse(areas[pos]->print());
 }
 
+// Use the records actually emitted by the encoder, including its rules
+// for omitted defaults and unsupported options. Every record has a tag.
+static bool
+collect_annotations(GLParser &parser, const DjVuANT &ant)
+{
+  write_view_options(parser, ant);
+  write_metadata(parser, ant.metadata, ant.xmpmetadata);
+  write_links(parser, ant.map_areas);
+  return !parser.get_list().isempty();
+}
+
+// Keep the temporary stream private to the printer. Both destinations
+// receive the same complete record sequence at position zero.
+template<class Emit>
+static void
+print_annotations(const DjVuANT &ant, Emit emit)
+{
+  GLParser parser;
+  collect_annotations(parser, ant);
+  const auto stream = ByteStream::create();
+  parser.print(*stream, 1);
+  stream->seek(0);
+  emit(*stream, stream->size());
+}
+
+void
+DjVuANT::encode(ByteStream &bs)
+{
+  print_annotations(*this, [&](ByteStream &stream, int size) {
+    if (size)
+      bs.copy(stream, size);
+  });
+}
+
 GUTF8String
 DjVuANT::encode_raw(void) const
 {
-  // Each record type is emitted once into a fresh parser, in wire order.
-  GLParser parser;
-  write_view_options(parser, *this);
-  write_metadata(parser, metadata, xmpmetadata);
-  write_links(parser, map_areas);
-  return print_annotations(parser);
+  GUTF8String text;
+  print_annotations(*this, [&](ByteStream &stream, int size) {
+    stream.read(text.getbuf(size), size);
+  });
+  return text;
 }
 
 bool
 DjVuANT::is_empty(void) const
 {
-   GUTF8String raw=encode_raw();
-   for(int i=raw.length()-1;i>=0;i--)
-     if (isspace((unsigned char)raw[i])) raw.setat(i, 0);
-      else break;
-   return raw.length()==0;
+  GLParser parser;
+  return !collect_annotations(parser, *this);
 }
 
 static void

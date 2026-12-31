@@ -518,12 +518,57 @@ void annotation_fields()
   check(anno->metadata.size() == 2 && anno->metadata["Title"] == "New" &&
         anno->metadata["Author"] == "A\"B" && anno->xmpmetadata == "first",
         "Metadata key override and XMP order");
+  const char parameters[] =
+    "<PARAM name=\"zoom\" value=\"125\" />\n"
+    "<PARAM name=\"mode\" value=\"bw\" />\n"
+    "<PARAM name=\"halign\" value=\"left\" />\n"
+    "<PARAM name=\"valign\" value=\"bottom\" />\n"
+    "<PARAM name=\"background\" value=\"#123ABC\" />\n";
+  auto output = ByteStream::create();
+  anno->writeParam(*output);
+  output->seek(0);
+  check(anno->get_paramtags() == parameters && output->getAsUTF8() == parameters,
+        "Parameter order and streamed XML values");
   const char extra[] = "(zoom width)(align top right)(metadata (Title \"Merged\"))(xmp \"later\")";
   anno->merge(*ByteStream::create(extra, sizeof(extra)-1));
   check(anno->zoom == DjVuANT::ZOOM_WIDTH && anno->hor_align == DjVuANT::ALIGN_UNSPEC &&
         anno->ver_align == DjVuANT::ALIGN_UNSPEC && anno->metadata["Title"] == "Merged" &&
         anno->metadata["Author"] == "A\"B" && anno->xmpmetadata == "first",
         "Annotation merge and invalid alignment axes");
+  check(anno->get_paramtags().search("value=\"width\"") >= 0, "Named zoom parameter");
+}
+
+void annotation_encoding()
+{
+  auto anno = DjVuANT::create();
+  auto out = ByteStream::create();
+  anno->encode(*out);
+  check(anno->is_empty() && !out->size() && !anno->encode_raw().length(),
+        "Default annotations emit no bytes");
+  anno->zoom = INT_MIN;
+  check(!anno->get_paramtags().length() && anno->is_empty(), "Ignore unknown zoom presets");
+  anno->mode = 10000;
+  check(anno->is_empty(), "Ignore a mode with no corresponding record");
+  anno->metadata["Title"] = "page \"one\"";
+  check(!anno->is_empty(), "Metadata alone emits an annotation");
+  anno->zoom = 125;
+  // Cross a ByteStream::copy block boundary with a single record.
+  anno->xmpmetadata = std::string(225000, 'a').c_str();
+  anno->xmpmetadata += "\n\xc3\xa9";
+  const auto raw = anno->encode_raw();
+  out->write8('!');
+  anno->encode(*out);
+  check(out->tell() == long(raw.length()) + 1, "Write annotations at the current position");
+  out->seek(1);
+  std::string bytes(raw.length(), 0);
+  check(out->readall(&bytes[0], bytes.size()) == bytes.size() &&
+        !std::memcmp(bytes.data(), (const char *)raw, bytes.size()),
+        "Streamed and raw annotations have identical bytes");
+  out->seek(1);
+  auto copy = DjVuANT::create();
+  copy->decode(*out);
+  check(copy->zoom == 125 && copy->xmpmetadata == anno->xmpmetadata &&
+        copy->metadata["Title"] == anno->metadata["Title"], "Annotation encoding round trip");
 }
 
 void invalid_annotation_options()
@@ -691,6 +736,7 @@ int main()
     wide_segments();
     polygon_edits();
     annotation_fields();
+    annotation_encoding();
     invalid_annotation_options();
     polygon_map();
     polygon_text();
