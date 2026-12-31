@@ -14,6 +14,7 @@
 #include "GMapAreas.h"
 #include "XMLTags.h"
 #include "miniexp.h"
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -450,6 +451,51 @@ void polygon_map()
         "Deep copy of annotation vertices");
 }
 
+// XML reads the virtual list exactly once, even when it differs from
+// the stored geometry. Preserve a final unpaired x supplied by a subclass.
+class CustomPolygon : public GMapPoly
+{
+public:
+  mutable int calls = 0;
+  void get_coords(GList<int> &coords) const override
+  {
+    ++calls;
+    coords.append(INT_MIN);
+    coords.append(INT_MAX);
+    coords.append(INT_MAX);
+    coords.append(INT_MIN);
+    coords.append(0);
+  }
+};
+
+void polygon_text()
+{
+  CustomPolygon custom;
+  check(std::strstr(custom.get_xmltag(0),
+        "coords=\"-2147483648,-2147483648,2147483647,2147483647,0\"") &&
+        custom.calls == 1, "Virtual polygon coordinates, sign and integer range");
+  check(!GMapPoly::create()->get_xmltag(1).length(), "Empty polygon XML");
+
+  const int x[] = {-4, 0, 5}, y[] = {2, -2, 6};
+  GP<GMapPoly> poly = GMapPoly::create(x, y, 3, true);
+  std::string raw = "(poly -4 2 0 -2 5 6";
+  std::string xml = "coords=\"-4,17,0,21,5,13";
+  for (int i = 6; i <= 1024; ++i)
+    {
+      poly->add_vertex(i, -i);
+      char pair[64];
+      std::snprintf(pair, sizeof(pair), " %d %d", i, -i);
+      raw += pair;
+      std::snprintf(pair, sizeof(pair), ",%d,%d", i, 19 + i);
+      xml += pair;
+    }
+  raw += ") (none)";
+  xml += "\" shape=\"poly\"";
+  check(std::strstr(poly->print(), raw.c_str()) &&
+        std::strstr(poly->get_xmltag(20), xml.c_str()),
+        "Long polygon ANTa and XML separators, origin and vertex order");
+}
+
 void links()
 {
   const char data[] =
@@ -492,6 +538,7 @@ int main()
     annotation_fields();
     invalid_annotation_options();
     polygon_map();
+    polygon_text();
     print_inputs();
   } G_CATCH(ex) {
     std::fprintf(stderr, "%s\n", ex.get_cause());

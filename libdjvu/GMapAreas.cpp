@@ -64,8 +64,10 @@
 #include "GException.h"
 #include "debug.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 
 #ifdef HAVE_NAMESPACES
@@ -762,14 +764,64 @@ GMapPoly::close_poly()
     sides=points;
 }
 
+namespace {
+// ANTa and XML both contain signed decimal coordinates. Grow the output
+// geometrically instead of copying the entire prefix for every vertex.
+class PolygonCoordinates
+{
+  char *data;
+  GPBuffer<char> buffer;
+  int used = 0;
+public:
+  PolygonCoordinates() : buffer(data) {}
+  PolygonCoordinates(const PolygonCoordinates &) = delete;
+  PolygonCoordinates &operator=(const PolygonCoordinates &) = delete;
+
+  void append(char separator, int value)
+  {
+    // Unsigned subtraction also works for INT_MIN.
+    unsigned magnitude = value < 0 ? 0u - unsigned(value) : unsigned(value);
+    char digits[sizeof(int) * CHAR_BIT + 2];
+    char *const end = digits + sizeof(digits);
+    char *p = end;
+    do
+      {
+        *--p = char('0' + magnitude % 10);
+        magnitude /= 10;
+      }
+    while (magnitude);
+    if (value < 0) *--p = '-';
+    if (separator) *--p = separator;
+    const int count = int(end - p);
+    if (used > INT_MAX - count)
+      G_THROW("Polygon coordinates too large");
+    const int capacity = buffer;
+    if (used + count > capacity)
+      {
+        const int next = capacity > INT_MAX / 2 ? INT_MAX : 2 * capacity;
+        buffer.resize(capacity ? next : 2 * sizeof(digits));
+      }
+    memcpy(data + used, p, count);
+    used += count;
+  }
+
+  GUTF8String finish() const
+  {
+    return GUTF8String(data, used);
+  }
+};
+}
+
 static GUTF8String
 print_polygon(const GMapPoly &polygon)
 {
-  GUTF8String result = GUTF8String('(') + GMapArea::POLY_TAG;
+  PolygonCoordinates coords;
   for (int i = 0; i < polygon.get_points_num(); ++i)
-    result += GUTF8String().format(" %d %d", polygon.get_x(i), polygon.get_y(i));
-  result += ") ";
-  return result;
+    {
+      coords.append(' ', polygon.get_x(i));
+      coords.append(' ', polygon.get_y(i));
+    }
+  return GUTF8String('(') + GMapArea::POLY_TAG + coords.finish() + ") ";
 }
 
 GUTF8String
@@ -1077,15 +1129,16 @@ polygon_xml(const GMapArea &area, int height)
   GPosition pos = vertices;
   if (!pos)
     return GUTF8String();
-  GUTF8String coords(vertices[pos]);
+  PolygonCoordinates coords;
+  coords.append(0, vertices[pos]);
   bool vertical = true;
   while (++pos)
     {
       const int value = vertices[pos];
-      coords += "," + GUTF8String(vertical ? height - 1 - value : value);
+      coords.append(',', vertical ? height - 1 - value : value);
       vertical = !vertical;
     }
-  return GMapArea2xmltag(area, coords);
+  return GMapArea2xmltag(area, coords.finish());
 }
 
 GUTF8String
