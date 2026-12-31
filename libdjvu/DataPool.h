@@ -64,6 +64,7 @@
 
 
 #include "GThreads.h"
+#include "ByteStream.h"
 #include "GString.h"
 #include "GURL.h"
 
@@ -74,7 +75,6 @@ namespace DJVU {
 #endif
 #endif
 
-class ByteStream;
 
 /** @name DataPool.h
     Files #"DataPool.h"# and #"DataPool.cpp"# implement classes \Ref{DataPool}

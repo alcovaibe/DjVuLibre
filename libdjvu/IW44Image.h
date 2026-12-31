@@ -163,6 +163,7 @@
 
 
 #include "GSmartPointer.h"
+#include "GBitmap.h"
 #include "ZPCodec.h"
 
 
@@ -176,7 +177,6 @@ namespace DJVU {
 class GRect;
 class IFFByteStream;
 class ByteStream;
-class GBitmap;
 class GPixmap;
 
 

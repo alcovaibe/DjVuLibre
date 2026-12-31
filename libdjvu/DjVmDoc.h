@@ -64,6 +64,9 @@
 
 
 #include "DjVmDir.h"
+#include "ByteStream.h"
+#include "DataPool.h"
+#include "DjVmNav.h"
 
 #ifdef HAVE_NAMESPACES
 namespace DJVU {
@@ -72,11 +75,8 @@ namespace DJVU {
 #endif
 #endif
 
-class ByteStream;
-class DataPool;
 class GURL;
 class GUTF8String;
-class DjVmNav;
 
 /** @name DjVmDoc.h
     Files #"DjVmDoc.h"# and #"DjVmDoc.cpp"# contain implementation of the

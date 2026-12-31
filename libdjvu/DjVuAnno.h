@@ -88,6 +88,7 @@
 
 
 #include "GString.h"
+#include "GMapAreas.h"
 
 #ifdef HAVE_NAMESPACES
 namespace DJVU {
@@ -96,7 +97,6 @@ namespace DJVU {
 #endif
 #endif
 
-class GMapArea;
 class ByteStream;
 
 // -------- DJVUANT --------

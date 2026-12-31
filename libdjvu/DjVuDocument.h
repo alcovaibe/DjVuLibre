@@ -66,6 +66,10 @@
 // UnnamedFile and ThumbReq expose assignable GP handles to these types.
 #include "DataPool.h"
 #include "DjVuFile.h"
+#include "DjVmDir.h"
+#include "DjVmDir0.h"
+#include "DjVmNav.h"
+#include "DjVuImage.h"
 #include "DjVuPort.h"
 
 #ifdef HAVE_NAMESPACES
@@ -76,10 +80,6 @@ namespace DJVU {
 #endif
 
 class DjVmDoc;
-class DjVmDir;
-class DjVmDir0;
-class DjVmNav;
-class DjVuImage;
 class DjVuFileCache;
 class DjVuNavDir;
 class ByteStream;

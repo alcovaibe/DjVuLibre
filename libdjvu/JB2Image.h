@@ -169,6 +169,7 @@
 
 
 #include "ByteStream.h"
+#include "GBitmap.h"
 #include "GString.h"
 #include "ZPCodec.h"
 
@@ -183,7 +184,6 @@ namespace DJVU {
 class JB2Dict;
 class JB2Image;
 class GRect;
-class GBitmap;
 
 /** Blit data structure.  A #JB2Image# contains an array of #JB2Blit# data
     structures.  Each array entry instructs the decoder to render a particular

@@ -69,6 +69,7 @@
 
 
 #include "GString.h"
+#include "ByteStream.h"
 
 #ifdef HAVE_NAMESPACES
 namespace DJVU {
@@ -78,7 +79,6 @@ namespace DJVU {
 #endif
 
 class lt_XMLTags;
-class ByteStream;
 
 /** Exception causes and external messages are passed as message lists which
     have the following syntax:

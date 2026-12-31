@@ -161,10 +161,11 @@ def check_layout(baseline, build):
     names = [h.name for h in sorted((ROOT / "libdjvu").glob("*.h"))
              if re.search(rb"\boverride\s*[;={]", h.read_bytes())]
     require(names, "No virtual declarations to compare")
-    # JB2Dict and JB2Image inherit a virtual destructor but declare no
-    # overrides of their own. Include their storage in both GCC dumps.
-    if "JB2Image.h" not in names:
-        names.append("JB2Image.h")
+    # Include inherited virtuals on both sides, independent of which
+    # headers include the bitmap dictionary and navigation types.
+    for header in ("JB2Image.h", "DjVmNav.h"):
+        if header not in names:
+            names.append(header)
     code = "#define IW44IMAGE_IMPLIMENTATION\n" + "".join(
         f'#include "{name}"\n' for name in names)
 
@@ -194,6 +195,7 @@ def check_layout(baseline, build):
         "DjVuNavDir::PageTable", "DjVuNavDir::PageLookup",
         "MMRDecoder::RunBuffers", "MMRDecoder::CodeInput",
         "DataPool::ReaderQueue", "DataPool::TriggerQueue", "DjVmDir::Indexes",
+        "DjVmNav::BookmarkStore",
         "DjVuMemoryPort::Bindings", "DjVuPortcaster::Registry", "DjVuPalette::ColorMap",
         "GMapPoly::Axis", "JB2Dict::LocalShapes", "JB2Image::BlitList",
     )}
@@ -267,6 +269,72 @@ void attach(DjVuFile &f, IW44Image *bg, GPixmap *pm, JB2Image *jb, JB2Dict *jd,
   f.text = stream;
   f.dir = dir;
 }
+""")
+        # Use the layer interfaces from their own headers. An umbrella
+        # translation unit can conceal a missing GPEnabled conversion.
+        for header, client in (
+            ("JB2Image", """
+void set_bits(JB2Shape &shape, GBitmap *bits) { shape.bits = bits; }
+"""),
+            ("IW44Image", """
+GP<IW44Image> encode(const GBitmap &pixels, GBitmap *mask)
+{
+  GP<GBitmap> layer;
+  layer = mask;
+  return IW44Image::create_encode(pixels, layer);
+}
+"""),
+            ("DataPool", """
+long stream_size(DataPool &pool) { return pool.get_stream()->size(); }
+"""),
+            ("DjVmDoc", """
+void bind(DjVmDoc &doc, DataPool *data, DjVmNav *nav, ByteStream *stream)
+{
+  GP<DataPool> pool;
+  GP<DjVmNav> bookmarks;
+  GP<ByteStream> output;
+  pool = data;
+  bookmarks = nav;
+  output = stream;
+  doc.read(pool);
+  doc.set_djvm_nav(bookmarks);
+  doc.write(output);
+}
+"""),
+            ("DjVuDocument", """
+int count(DjVuDocument &doc)
+{
+  GP<DjVmDir> dir = doc.get_djvm_dir();
+  GP<DjVmDir0> old = doc.get_djvm_dir0();
+  GP<DjVmNav> nav = doc.get_djvm_nav();
+  GP<DjVuImage> page = doc.get_page(0);
+  return (dir ? dir->get_files_num() : 0) + (old ? old->get_files_num() : 0)
+    + (nav ? nav->getBookMarkCount() : 0) + (page ? page->get_width() : 0);
+}
+"""),
+            ("DjVuAnno", """
+void append(DjVuANT &annotation, GMapArea *area)
+{
+  GP<GMapArea> entry;
+  entry = area;
+  annotation.map_areas.append(entry);
+}
+"""),
+            ("DjVuMessageLite", """
+void load_messages(ByteStream *stream)
+{
+  GP<ByteStream> source;
+  source = stream;
+  DjVuMessageLite::AddByteStreamLater(source);
+}
+"""),
+        ):
+            subprocess.run([*compiler(ROOT, standard), "-"], text=True, check=True, input=f"""
+#include "{header}.h"
+#ifdef HAVE_NAMESPACES
+using namespace DJVU;
+#endif
+{client}
 """)
         current, sizes = layout(ROOT, standard)
         require(current == tables, f"Virtual tables changed in {standard}")
