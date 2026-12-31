@@ -170,24 +170,42 @@ lt_XMLTags::create(XMLByteStream &xmlbs)
   return retval;
 }
 
-inline void
-lt_XMLTags::addtag (GP<lt_XMLTags> x)
+namespace xml_tags_detail {
+// A child appears in both document order and the list for its name.
+inline void append_child(GList<lt_XMLContents> &content,
+                         GMap<GUTF8String,GPList<lt_XMLTags> > &index,
+                         const lt_XMLContents &entry)
 {
-  content.append(lt_XMLContents(x));
-  allTags[x->name].append(x);
+  content.append(entry);
+  index[entry.tag->get_name()].append(entry.tag);
+}
+
+// Text belongs to the last child, except for the leading text of its parent.
+// The first fragment can share its original string representation.
+inline void append_text(GList<lt_XMLContents> &content, GUTF8String &leading,
+                        const GUTF8String &text)
+{
+  const GPosition last = content.lastpos();
+  GUTF8String &destination = last ? content[last].raw : leading;
+  if (!destination)
+    destination = text;
+  else
+    destination += text;
+}
 }
 
 inline void
-lt_XMLTags::addraw (GUTF8String r)
+lt_XMLTags::addtag(GP<lt_XMLTags> x)
 {
-  GPosition pos=content.lastpos();
-  if(pos)
-  {
-    content[pos].raw+=r;
-  }else
-  {
-    raw+=r;
-  }
+  lt_XMLContents entry;
+  entry.tag = x;
+  xml_tags_detail::append_child(content, allTags, entry);
+}
+
+inline void
+lt_XMLTags::addraw(GUTF8String r)
+{
+  xml_tags_detail::append_text(content, raw, r);
 }
 
 inline int

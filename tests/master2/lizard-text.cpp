@@ -278,6 +278,33 @@ void mixed_xml_content()
   check(result->getAsUTF8() == xml, "text stays after its own XML element");
 }
 
+// Lookup returns a snapshot, while text belongs to the preceding child
+// (or to its parent before the first child).
+void mixed_elements()
+{
+  const char source[] = "<?other a > b?><root>head<!-- > -->line"
+    "<item ID='A'>one</item>tail<item id='B'/>end</root>";
+  const GP<lt_XMLTags> root = lt_XMLTags::create(ByteStream::create(source, sizeof(source)-1));
+  GPList<lt_XMLTags> snapshot = root->get_Tags("item");
+  root->addtag(lt_XMLTags::create("item id='A'"));
+  root->addraw("more");
+  root->addraw(" text");
+  GMap<GUTF8String, GP<lt_XMLTags> > entries;
+  GPList<lt_XMLTags> parents;
+  parents.append(root);
+  lt_XMLTags::get_Maps("item", "id", parents, entries);
+  if (snapshot.size() != 2 || root->get_Tags("item").size() != 3 ||
+      entries.size() != 2 || !entries.contains("A") || !entries.contains("B") ||
+      entries["A"] != root->get_content()[root->get_content().lastpos()].tag)
+    G_THROW("XML child order, snapshot or duplicate attribute lookup");
+  const GP<ByteStream> out = ByteStream::create();
+  root->write(*out, false);
+  out->seek(0);
+  if (out->getAsUTF8() != "<root>headline<item id=\"A\">one</item>tail"
+                          "<item id=\"B\"/>end<item id=\"A\"/>more text</root>")
+    G_THROW("XML processing instructions, mixed elements and trailing text");
+}
+
 void catalogue_entries()
 {
   // Lookup must prefer the last named entry across all BODY elements.
@@ -533,6 +560,7 @@ int main()
     message_fields();
     catalogue_entries();
     mixed_xml_content();
+    mixed_elements();
     links();
     annotation_geometry();
     annotation_fields();

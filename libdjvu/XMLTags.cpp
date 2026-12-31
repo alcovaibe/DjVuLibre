@@ -193,8 +193,7 @@ read_instruction(XMLByteStream &xmlbs, GUTF8String &tag,
       len = (tag += cont).length();
     }
   const char *attributes;
-  const GUTF8String instruction = tag.substr(2, -1);
-  if (tagtoname(instruction, attributes).downcase() != "xml")
+  if (tagtoname(static_cast<const char *>(tag) + 2, attributes).downcase() != "xml")
     return;
   parse_attributes(attributes, args, true);
   // XMLByteStream selected the input encoding before any body bytes
@@ -223,7 +222,7 @@ skip_comment(XMLByteStream &xmlbs, GUTF8String &tag)
 static void
 close_element(GPList<lt_XMLTags> &level, const GUTF8String &tag, int line)
 {
-  const GUTF8String name = tagtoname(tag.substr(2, -1));
+  const GUTF8String name = tagtoname(static_cast<const char *>(tag) + 2);
   GPosition last = level.lastpos();
   if (!last)
     G_THROW(ERR_MSG("XMLTags.bad_form"));
@@ -268,10 +267,12 @@ read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
       default:
       {
         GPosition last=level.lastpos();
+        // The token owns its final '>' and stays alive throughout parsing.
+        const char *element = static_cast<const char *>(tag) + 1;
         GP<lt_XMLTags> t;
         if(last)
         {
-          t=lt_XMLTags::create(tag.substr(1,len-1));
+          t=lt_XMLTags::create(element);
           level[last]->addtag(t);
           if(tag[len-2] != '/')
           {
@@ -280,8 +281,7 @@ read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
         }else if(tag[len-2] != '/')
         {
           char const *n;
-          GUTF8String xtag = tag.substr(1,-1); 
-          name=tagtoname(xtag, n);
+          name=tagtoname(element, n);
           parse_attributes(n, args, true);
           t=&root;
           level.append(t);
@@ -328,18 +328,28 @@ lt_XMLTags::init(XMLByteStream &xmlbs)
   read_elements(xmlbs, *this, name, args);
 }
 
+// A lookup never creates an index entry. Internal traversals borrow the
+// existing list, whereas get_Tags returns an independent snapshot.
+static const GPList<lt_XMLTags> *
+find_children(const lt_XMLTags &parent, const GUTF8String &name)
+{
+  const auto &index = parent.get_allTags();
+  const GPosition pos = index.contains(name);
+  return pos ? &index[pos] : nullptr;
+}
+
 GPList<lt_XMLTags>
 lt_XMLTags::get_Tags(char const tagname[]) const
 {
-  GPosition pos=allTags.contains(tagname);
-  GPList<lt_XMLTags> retval;
-  return (pos?allTags[pos]:retval);
+  if (const auto *children = find_children(*this, tagname))
+    return *children;
+  return GPList<lt_XMLTags>();
 }
 
 // Only direct children participate. Traversal order makes the last
 // occurrence of a key win, including duplicates in a later parent.
 static void
-index_children(const GPList<lt_XMLTags> &children, const char *attribute,
+index_children(const GPList<lt_XMLTags> &children, const GUTF8String &attribute,
                GMap<GUTF8String, GP<lt_XMLTags> > &index)
 {
   for (GPosition pos=children; pos; ++pos)
@@ -355,7 +365,8 @@ index_children(const GPList<lt_XMLTags> &children, const char *attribute,
 }
 
 static void
-index_parents(const GPList<lt_XMLTags> &list, const char *tagname, const char *attribute,
+index_parents(const GPList<lt_XMLTags> &list, const GUTF8String &tagname,
+              const GUTF8String &attribute,
               GMap<GUTF8String, GP<lt_XMLTags> > &index)
 {
   for (GPosition pos = list; pos; ++pos)
@@ -363,9 +374,8 @@ index_parents(const GPList<lt_XMLTags> &list, const char *tagname, const char *a
       const GP<lt_XMLTags> &parent = list[pos];
       if (!parent)
         continue;
-      const GPosition children = parent->contains(tagname);
-      if (children)
-        index_children((*parent)[children], attribute, index);
+      if (const auto *children = find_children(*parent, tagname))
+        index_children(*children, attribute, index);
     }
 }
 
