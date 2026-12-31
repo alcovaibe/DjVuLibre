@@ -251,6 +251,39 @@ See [cross-compilation](windows-build.md) and [ARM64](windows-arm64.md).
 Use export names for comparison. Import ordinals are not a stable
 interface of these automatically exported DLLs.
 
+### Legacy zone and pixmap calls
+
+The two private OCR stream methods and the initializer of the internal
+pixmap encoder were visible in the shared library at `8729e8a`. Existing
+binaries can still refer to these symbols. The new codec paths no longer
+call them. The updated library provides all three entry points without
+changing the installed headers or virtual dispatch.
+
+`DJVU_LEGACY_ITANIUM_X64` in [DjVuGlobal.h](../../libdjvu/DjVuGlobal.h)
+selects the adapters for a namespaced Linux x86-64 LP64 build using ELF
+and the GNU C++ ABI. For these non-virtual functions returning void,
+the first pointer carries the original object. The remaining arguments
+retain their types and order, including the by-value mask. The assembler
+labels bind the functions to the old C++ symbol spellings. There are no
+handwritten instructions. On other targets the compiler emits the
+original member calls. Keep that fallback unless the target calling
+convention and old client binaries have been checked.
+
+The shared-library `--layout` check above now compiles two extra programs
+against the original source tree and links each once against the old
+library. Use the original C++98 tree for the first layout argument.
+The test checks the unresolved references with `nm`, confirms the loaded
+library with `ldd`, then runs each program against both installations.
+
+* The C++98 [zone client](../../tests/master2/zone-io.cpp) uses
+  `-fno-access-control` only for this test of formerly private calls.
+  It supplies explicit parent and sibling pointers as well as a root.
+* The C++11 pixmap client compiles the original nested class declaration
+  from `IW44EncodeCodec.cpp`. It reinitializes one encoder with each of
+  four chroma modes, with and without a mask. Each run compares the
+  encoded bytes and rendered pixels. The two outputs matched across
+  all eight calls, totaling 1,800 bytes per library.
+
 ## Results on 30 December 2026
 
 | Check | Baseline | C++11 |

@@ -2,6 +2,125 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Twelfth pass after 8729e8a
+
+The starting point is [8729e8a](https://github.com/alcovaibe/DjVuLibre/commit/8729e8a16f2b7fbf57b0a9bdd27fb356fe15ab25).
+The Linux x86-64 build used GCC 14.2, C++11, CodeQL CLI 2.27.7 and
+`codeql/cpp-queries` 1.10.2. Both runs used the same
+[five queries](../../tests/master2/quality.qls). The reporting threshold
+is still more than ten dependencies. No result was suppressed.
+
+The findings fell from **27 to 25**. All results came from
+`cpp/architecture/classes-with-many-dependencies`. The two resolved
+locations each lost three dependencies. Across the same 27 types, the
+sum fell from **518 to 512**. The remaining 25 accounted for 496
+dependencies before and after the change. The final run showed no
+increase in any of the original 27 types.
+
+| Class | Before | After | Status |
+| --- | ---: | ---: | --- |
+| `DjVuTXT::Zone` | 11 | 8 | Below threshold |
+| `IWPixmap::Encode` | 11 | 8 | Below threshold |
+| `JB2Image` | 11 | 11 | Open, direct element access retained |
+| `GMapPoly` | 11 | 11 | Open, virtual API and array layout retained |
+
+### Zone records and pixmap input
+
+The OCR reader and writer now share one rule for the origin of each
+relative coordinate. A first child uses its parent's upper left corner.
+A following line, paragraph or page starts relative to the preceding
+sibling's lower left corner, with Y increasing downwards. Other siblings
+use the preceding lower right corner, with Y increasing upwards. The
+root uses absolute coordinates. The recursive codec borrows one
+`ByteStream` throughout traversal. Failed reads clear the partial tree.
+The zone model no longer handles stream ownership.
+
+The [wire test](../../tests/master2/zone-io.cpp) starts from independently
+specified TXTa bytes. It checks both sibling directions, parent links,
+text offsets and exact output. It then truncates the last record and
+reuses the same object for a complete read. A separate C++98 program
+built against upstream 3.5.30.1 generated 1,024 trees of up to seven
+levels. It compared each decoded tree with its input and compared
+624,381 encoded bytes across the three libraries.
+
+The IW44 factory takes ownership of an empty encoder before starting
+the import. Each input description borrows the pixels and mask only
+until import completes. The progressive session owns its wavelet maps
+and keeps separate encoder and decoder channels. The
+[IW44 tests](../../tests/master2/iw44-chunks.cpp) release a pixmap and
+a padded mask before encoding, then compare the encoded signature and
+rendered pixels. The existing mixed-session test still covers decoding
+and encoding on one instance without an intervening close.
+
+Three non-virtual methods have historical linker names. On Linux x86-64
+with the namespaced Itanium ABI, two zone adapters and the pixmap input
+adapter provide those names. Other targets keep compiler-generated member
+functions forwarding to the same implementations. The counts above
+apply to the measured Linux configuration. See the
+[ABI checks](cxx11.md#legacy-zone-and-pixmap-calls) before changing any
+adapter or enabling it for another target.
+
+### Why two findings remain open
+
+Both classes use ten types through inheritance and their existing
+interfaces, plus one private storage type. Old callers access the arrays
+directly through inline code. A pointer to a separately allocated object
+would change those offsets. Removing the public methods or changing a
+virtual signature would affect callers.
+
+* [Polygons](../../tests/master2/lizard-text.cpp) keep their two
+  in-place axes. The new test invokes an override through `GMapArea`
+  and makes a qualified `GMapPoly::get_coords` call. It verifies
+  coordinate order, append behavior, inline reads, bounds, mapping,
+  inverse mapping and independence of a copy. A client built against
+  upstream 3.5.30.1 also exercised both factory signatures.
+* [JB2 images](../../tests/master2/codec-roundtrip.cpp) keep the
+  contiguous blit list and direct pointers. Appending a blit or shape
+  from the same array previously let growth invalidate the source
+  before the copy. The append operation now copies a small blit before
+  growth and retains a shape when the source belongs to the local array.
+  The new regression failed on the old library at the first incorrect
+  blit copy. It now appends 128 records of each kind, edits blits,
+  renders a region, checks encoded positions and verifies reset.
+  Callers must still reacquire pointers after an append.
+
+### Verification against 8729e8a
+
+* Native Linux `make check` printed 80 then 81 PASS lines for the full
+  profile and 73 then 74 for the minimal one. The installed smoke
+  suites passed 20 and 16 groups on both versions. Both updated profiles
+  also passed with fatal UBSan diagnostics. The four targeted programs
+  passed with ASan and UBSan together. That separate run disabled leak
+  detection because the host cannot run LeakSanitizer. It provides no
+  leak result.
+* Both installed headers, SONAME, 2,865 dynamic and 2,868 unique static
+  symbol names and types matched. The comparison covered 76 virtual
+  tables, 285 original layouts, 16 private storage layouts, 231 fields
+  in 23 types, 68 protected member paths and 38 header probes.
+  `IWPixmap::Encode` is defined in a source file. A separate GCC dump
+  confirmed its 112-byte size, 8-byte alignment and 18 virtual table
+  entries in C++11 and C++17.
+* C11 and C++98 clients from upstream 3.5.30.1 passed with the replacement
+  library. The [90 historical C++ differences](cxx11.md#limits-of-the-upstream-comparison)
+  from upstream did not change. The six sample files, 219 pages of
+  rendered pixels, extracted text and XML matched the baseline.
+  CLI, annotation, document and XML regressions passed. The minimal
+  configuration skips two CLI tests requiring optional codecs.
+* LLVM-MinGW built the library, 17 tools and a C client for x86, x64 and
+  ARM64. The same 281 imports resolved on each. All export sets matched
+  at 3,052, 3,053 and 3,052 respectively. The 231 field checks passed
+  on all three targets. Native Windows and MSVC were not run.
+  Separate GCC object comparisons also matched for the two codecs
+  without namespaces and for the decoder-only text build.
+* Clang-tidy checked 80 production units, seven changed C++ units
+  including tests, and C++11 and C++17 header probes. ShellCheck covered
+  five scripts. Lizard reported a maximum of 15 across 4,452 production
+  functions. The [allocation benchmark](#measuring-the-cost-of-each-operation)
+  matched the result, allocation count and requested bytes in all 14
+  operations across three runs. This does not measure peak memory.
+* Automake `distcheck` passed. The gzip, bzip2 and xz archives had
+  identical contents with 493 files each, including 470 tracked files.
+
 ## Eleventh pass after eae819d
 
 The [starting revision](https://github.com/alcovaibe/DjVuLibre/commit/eae819d89f0a60f4db2ce18c31baed5cb2ecee4e)

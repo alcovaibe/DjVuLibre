@@ -187,6 +187,11 @@ the [inline functions](cxx11.md#miniexp-integer-compatibility) to get the fix.
 
 ## Local static analysis
 
+The [twelfth dependency review](dependencies.md#twelfth-pass-after-8729e8a)
+covers the four classes that had eleven dependencies. The Linux x86-64
+run went from 27 to 25 findings. See the [old binary tests](cxx11.md#legacy-zone-and-pixmap-calls)
+and the [JB2 and polygon constraints](dependencies.md#why-two-findings-remain-open).
+
 The [eleventh dependency review](dependencies.md#eleventh-pass-after-eae819d)
 covers directory indexing, annotation output, document import and a
 mixed IW44 session. The total decreased from 528 to 518 dependencies.
