@@ -587,13 +587,20 @@ read_include_name(ByteStream &str)
 }
 
 static GURL
+include_url(DjVuFile &parent, DjVuPortcaster &ports, const GUTF8String &name)
+{
+  GURL url = ports.id_to_url(&parent, name);
+  if (url.is_empty())
+    url = GURL::UTF8(name, parent.get_url().base());
+  return url;
+}
+
+static GURL
 resolve_include(DjVuFile &parent, DjVuPortcaster &ports, const GUTF8String &name)
 {
   if (strpbrk(name, "/\\:"))
     G_THROW( ERR_MSG("DjVuFile.malformed") );
-  GURL url = ports.id_to_url(&parent, name);
-  if (url.is_empty())
-    url = GURL::UTF8(name, parent.get_url().base());
+  const GURL url = include_url(parent, ports, name);
   if (url == parent.get_url())
     G_THROW( ERR_MSG("DjVuFile.malformed") );
   return url;
@@ -2146,6 +2153,42 @@ save_page_chunk(IFFByteStream &out, IFFByteStream &input, const GUTF8String &id,
   out.close_chunk();
 }
 
+// The document traversal owns include recursion and cycle detection.
+// Serialization owns replacement streams, chunk accounting and recovery.
+template<class State, class WriteInclude>
+static void
+write_page_body(DjVuFile &page, State &state, IFFByteStream &iff, IFFByteStream &ostr,
+                bool included_too, bool no_ndir, WriteInclude write_include)
+{
+  GUTF8String id;
+  PageComponents components = {{page.anno, state.anno_lock, false},
+                               {page.text, state.text_lock, false},
+                               {page.meta, state.meta_lock, false}};
+  int chunks = 0, last_chunk = 0;
+  G_TRY
+  {
+    int left = state.recover_errors > DjVuPort::SKIP_PAGES ? state.chunks_number : -1;
+    while (left-- && iff.get_chunk(id))
+      {
+        ++chunks;
+        if (included_too && id == "INCL")
+          write_include(*iff.get_bytestream());
+        else
+          save_page_chunk(ostr, iff, id, page.info, components, no_ndir || page.dir);
+        iff.seek_close_chunk();
+        last_chunk = chunks;
+      }
+    if (state.chunks_number < 0)
+      state.chunks_number = last_chunk;
+  }
+  G_CATCH(ex)
+  {
+    report_chunk_error(page, ex, state.chunks_number, state.recover_errors, chunks, last_chunk);
+  }
+  G_ENDCATCH;
+  components.finish(ostr);
+}
+
 void
 DjVuFile::add_djvu_data(IFFByteStream &ostr, GMap<GURL, void *> &map,
                         const bool included_too, const bool no_ndir)
@@ -2155,9 +2198,6 @@ DjVuFile::add_djvu_data(IFFByteStream &ostr, GMap<GURL, void *> &map,
   if (visit == AlreadyVisited)
     return;
   const bool top_level = visit == RootFile;
-  PageComponents components = {{anno, state.anno_lock, false},
-                               {text, state.text_lock, false},
-                               {meta, state.meta_lock, false}};
   const GP<ByteStream> str(state.source.data_pool->get_stream());
   const GP<IFFByteStream> giff(IFFByteStream::create(str));
   IFFByteStream &iff = *giff;
@@ -2167,36 +2207,16 @@ DjVuFile::add_djvu_data(IFFByteStream &ostr, GMap<GURL, void *> &map,
   if (top_level)
     ostr.put_chunk(id);
 
-  int chunks = 0, last_chunk = 0;
-  G_TRY
-  {
-    int left = state.recover_errors > SKIP_PAGES ? state.chunks_number : -1;
-    while (left-- && iff.get_chunk(id))
-      {
-        ++chunks;
-        if (included_too && id == "INCL")
-          {
-            GP<DjVuFile> file = process_incl_chunk(*iff.get_bytestream());
-            if (file)
-              {
-                inherit_recovery(*file, state.recover_errors, state.verbose_eof);
-                file->add_djvu_data(ostr, map, included_too, no_ndir);
-              }
-          }
-        else
-          save_page_chunk(ostr, iff, id, info, components, no_ndir || dir);
-        iff.seek_close_chunk();
-        last_chunk = chunks;
-      }
-    if (state.chunks_number < 0)
-      state.chunks_number = last_chunk;
-  }
-  G_CATCH(ex)
-  {
-    report_chunk_error(*this, ex, state.chunks_number, state.recover_errors, chunks, last_chunk);
-  }
-  G_ENDCATCH;
-  components.finish(ostr);
+  const auto write_include=[&](ByteStream &stream)
+    {
+      GP<DjVuFile> file=process_incl_chunk(stream);
+      if (file)
+        {
+          inherit_recovery(*file, state.recover_errors, state.verbose_eof);
+          file->add_djvu_data(ostr, map, included_too, no_ndir);
+        }
+    };
+  write_page_body(*this, state, iff, ostr, included_too, no_ndir, write_include);
   if (top_level)
     ostr.close_chunk();
   state.source.data_pool->clear_stream();
@@ -2336,59 +2356,73 @@ DjVuFile::rebuild_data_pool(void)
   state.flags|=MODIFIED;
 }
 
-// Do NOT comment this function out. It's used by DjVuDocEditor to convert
-// old-style DjVu documents to BUNDLED format.
+static void
+write_include_chunk(IFFByteStream &out, const GUTF8String &name)
+{
+  out.put_chunk("INCL");
+  out.get_bytestream()->writestring(name);
+  out.close_chunk();
+}
 
+namespace {
+enum class IncludeEdit { Insert, Unlink, UnlinkFromPool };
+}
+
+// All three entry points preserve the FORM and the order of other chunks.
+// Only unlinking normalizes retained INCL names. Insertion copies them raw.
+static GP<DataPool>
+edit_includes(const GP<DataPool> &pool, const GUTF8String &name,
+              IncludeEdit action, int index=-1)
+{
+  const GP<IFFByteStream> input=IFFByteStream::create(pool->get_stream());
+  const GP<ByteStream> bytes=ByteStream::create();
+  const GP<IFFByteStream> output=IFFByteStream::create(bytes);
+  GUTF8String id;
+  if (!input->get_chunk(id))
+    return action==IncludeEdit::UnlinkFromPool ? pool : DataPool::create(bytes);
+
+  output->put_chunk(id);
+  int pos=0;
+  bool insert=action==IncludeEdit::Insert;
+  while (input->get_chunk(id))
+    {
+      if (insert && pos==index)
+        {
+          write_include_chunk(*output, name);
+          insert=false;
+        }
+      ++pos;
+      if (action!=IncludeEdit::Insert && id=="INCL")
+        {
+          const GUTF8String current=read_include_name(*input->get_bytestream());
+          if (current!=name)
+            write_include_chunk(*output, current);
+        }
+      else
+        {
+          output->put_chunk(id);
+          output->copy(*input->get_bytestream());
+          output->close_chunk();
+        }
+      input->close_chunk();
+    }
+  if (insert)
+    write_include_chunk(*output, name);
+  output->close_chunk();
+  if (action==IncludeEdit::UnlinkFromPool)
+    output->flush();
+  bytes->seek(0);
+  if (action==IncludeEdit::UnlinkFromPool)
+    pool->clear_stream();
+  return DataPool::create(bytes);
+}
+
+// Used by DjVuDocEditor to convert old-style bundles.
 GP<DataPool>
-DjVuFile::unlink_file(const GP<DataPool> & data, const GUTF8String &name)
-// Will process contents of data[] and remove any INCL chunk
-// containing 'name'
+DjVuFile::unlink_file(const GP<DataPool> &data, const GUTF8String &name)
 {
   DEBUG_MSG("DjVuFile::unlink_file()\n");
-  const GP<ByteStream> gstr_out(ByteStream::create());
-  const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-  IFFByteStream &iff_out=*giff_out;
-  
-  const GP<ByteStream> str_in(data->get_stream());
-  const GP<IFFByteStream> giff_in(IFFByteStream::create(str_in));
-  IFFByteStream &iff_in=*giff_in;
-  
-  int chksize;
-  GUTF8String chkid;
-  if (!iff_in.get_chunk(chkid)) return data;
-  
-  iff_out.put_chunk(chkid);
-  
-  while((chksize=iff_in.get_chunk(chkid)))
-  {
-    if (chkid=="INCL")
-    {
-      const GUTF8String incl_str = read_include_name(*iff_in.get_bytestream());
-      if (incl_str!=name)
-      {
-        iff_out.put_chunk(chkid);
-        iff_out.get_bytestream()->writestring(incl_str);
-        iff_out.close_chunk();
-      }
-    } else
-    {
-      iff_out.put_chunk(chkid);
-      char buffer[1024];
-      int length;
-      for(const GP<ByteStream> gbs(iff_out.get_bytestream());
-        (length=iff_in.read(buffer, 1024));)
-      {
-        gbs->writall(buffer, length);
-      }
-      iff_out.close_chunk();
-    }
-    iff_in.close_chunk();
-  }
-  iff_out.close_chunk();
-  iff_out.flush();
-  gstr_out->seek(0, SEEK_SET);
-  data->clear_stream();
-  return DataPool::create(gstr_out);
+  return edit_includes(data, name, IncludeEdit::UnlinkFromPool);
 }
 
 #ifndef NEED_DECODER_ONLY
@@ -2398,52 +2432,9 @@ DjVuFile::insert_file(const GUTF8String &id, int chunk_num)
   DEBUG_MSG("DjVuFile::insert_file(): id='" << id << "', chunk_num="
     << chunk_num << "\n");
   DEBUG_MAKE_INDENT(3);
-  
-  // First: create new data
-  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
-  const GP<IFFByteStream> giff_in(IFFByteStream::create(str_in));
-  IFFByteStream &iff_in=*giff_in;
-  
-  const GP<ByteStream> gstr_out(ByteStream::create());
-  const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-  IFFByteStream &iff_out=*giff_out;
-  
-  int chunk_cnt=0;
-  bool done=false;
-  GUTF8String chkid;
-  if (iff_in.get_chunk(chkid))
-  {
-    iff_out.put_chunk(chkid);
-    int chksize;
-    while((chksize=iff_in.get_chunk(chkid)))
-    {
-      if (chunk_cnt++==chunk_num)
-      {
-        iff_out.put_chunk("INCL");
-        iff_out.get_bytestream()->writestring(id);
-        iff_out.close_chunk();
-        done=true;
-      }
-      iff_out.put_chunk(chkid);
-      iff_out.copy(*iff_in.get_bytestream());
-      iff_out.close_chunk();
-      iff_in.close_chunk();
-    }
-    if (!done)
-    {
-      iff_out.put_chunk("INCL");
-      iff_out.get_bytestream()->writestring(id);
-      iff_out.close_chunk();
-    }
-    iff_out.close_chunk();
-  }
-  gstr_out->seek(0, SEEK_SET);
-  state.source.data_pool=DataPool::create(gstr_out);
+  state.source.data_pool=edit_includes(state.source.data_pool, id, IncludeEdit::Insert, chunk_num);
   state.chunks_number=-1;
-  
-  // Second: create missing DjVuFiles
   process_incl_chunks();
-  
   state.flags|=MODIFIED;
   state.source.data_pool->clear_stream();
 }
@@ -2452,63 +2443,21 @@ DjVuFile::insert_file(const GUTF8String &id, int chunk_num)
 void
 DjVuFile::unlink_file(const GUTF8String &id)
 {
-  DEBUG_MSG("DjVuFile::insert_file(): id='" << id << "'\n");
+  DEBUG_MSG("DjVuFile::unlink_file(): id='" << id << "'\n");
   DEBUG_MAKE_INDENT(3);
-  
-  // Remove the file from the list of included files
   {
-    GURL url=DjVuPort::get_portcaster()->id_to_url(this, id);
-    if (url.is_empty()) url=GURL::UTF8(id,this->state.source.url.base());
+    const GURL url=include_url(*this, *get_portcaster(), id);
     GCriticalSectionLock lock(&state.includes.lock);
-    for(GPosition pos=state.includes.files;pos;)
-      if (state.includes.files[pos]->get_url()==url)
+    for (GPosition pos=state.includes.files; pos;)
       {
-        GPosition this_pos=pos;
+        GPosition current=pos;
         ++pos;
-        state.includes.files.del(this_pos);
-      } else ++pos;
-  }
-  
-  // And update the data.
-  const GP<ByteStream> str_in(state.source.data_pool->get_stream());
-  const GP<IFFByteStream> giff_in(IFFByteStream::create(str_in));
-  IFFByteStream &iff_in=*giff_in;
-  
-  const GP<ByteStream> gstr_out(ByteStream::create());
-  const GP<IFFByteStream> giff_out(IFFByteStream::create(gstr_out));
-  IFFByteStream &iff_out=*giff_out;
-  
-  GUTF8String chkid;
-  if (iff_in.get_chunk(chkid))
-  {
-    iff_out.put_chunk(chkid);
-    int chksize;
-    while((chksize=iff_in.get_chunk(chkid)))
-    {
-      if (chkid!="INCL")
-      {
-        iff_out.put_chunk(chkid);
-        iff_out.copy(*iff_in.get_bytestream());
-        iff_out.close_chunk();
-      } else
-      {
-        const GUTF8String incl_str = read_include_name(*iff_in.get_bytestream());
-        if (incl_str!=id)
-        {
-          iff_out.put_chunk("INCL");
-          iff_out.get_bytestream()->writestring(incl_str);
-          iff_out.close_chunk();
-        }
+        if (state.includes.files[current]->get_url()==url)
+          state.includes.files.del(current);
       }
-      iff_in.close_chunk();
-    }
-    iff_out.close_chunk();
   }
-  
-  gstr_out->seek(0, SEEK_SET);
-  state.source.data_pool=DataPool::create(gstr_out);
+  state.source.data_pool=edit_includes(state.source.data_pool, id, IncludeEdit::Unlink);
   state.chunks_number=-1;
-  
   state.flags|=MODIFIED;
 }
 

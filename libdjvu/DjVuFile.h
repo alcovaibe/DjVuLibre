@@ -63,9 +63,16 @@
 #endif
 
 
+// The public image layers are assignable GP fields. Their pointer
+// conversions need complete definitions at the caller's include site.
+#include "ByteStream.h"
+#include "DataPool.h"
 #include "DjVuInfo.h"
+#include "DjVuNavDir.h"
 #include "DjVuPalette.h"
 #include "DjVuPort.h"
+#include "IW44Image.h"
+#include "JB2Image.h"
 
 #ifdef HAVE_NAMESPACES
 namespace DJVU {
@@ -75,14 +82,7 @@ namespace DJVU {
 #endif
 
 class DjVuTXT;
-class ByteStream;
-class DataPool;
-class JB2Image;
-class JB2Dict;
-class IW44Image;
 class IFFByteStream;
-class GPixmap;
-class DjVuNavDir;
 
 
 /** @name DjVuFile.h
