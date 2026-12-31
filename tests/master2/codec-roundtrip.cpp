@@ -533,6 +533,51 @@ void jb2_storage()
         "JB2 local shape references inherited shape");
 }
 
+// An accessor can supply the next value. Reacquire its address on each
+// call, since the append itself can move the backing array.
+void jb2_append_from_page()
+{
+  auto page = JB2Image::create();
+  page->set_dimension(256, 8);
+  JB2Shape glyph = {};
+  glyph.parent = -1;
+  glyph.userdata = 987;
+  glyph.bits = GBitmap::create(1, 1);
+  glyph.bits->fill(1);
+  page->add_shape(glyph);
+  page->add_blit({1, 2, 0});
+  const JB2Image &view = *page;
+  for (int i = 1; i < 128; ++i)
+    {
+      check(page->add_blit(*view.get_blit(0)) == i, "Append a blit from this page");
+      const auto &copy = *view.get_blit(i);
+      check(copy.left == 1 && copy.bottom == 2 && copy.shapeno == 0,
+            "Copied blit survives growth");
+      page->get_blit(i)->left = 2*i + 1;
+    }
+  check(view.get_blit(127) == page->get_blit(0) + 127 && view.get_blit(0)->left == 1,
+        "Contiguous, independently editable blits");
+  auto pixels = view.get_bitmap(GRect(254, 2, 2, 1));
+  check(!(*pixels)[0][0] && (*pixels)[0][1], "Rendering sees the edited last blit");
+  auto stream = ByteStream::create();
+  view.encode(stream);
+  stream->seek(0);
+  auto decoded = JB2Image::create();
+  decoded->decode(stream);
+  check(decoded->get_blit_count() == 128 && decoded->get_blit(127)->left == 255,
+        "Encoding sees the edited last blit");
+  for (int i = 1; i < 128; ++i)
+    {
+      check(page->add_shape(view.get_shape(i / 2)) == i, "Append a local shape");
+      const auto &copy = view.get_shape(i);
+      check(copy.parent == -1 && copy.userdata == 987 && copy.bits == glyph.bits,
+            "Copied shape retains its bitmap and metadata");
+    }
+  page->init();
+  check(!view.get_shape_count() && !view.get_blit_count() && (*glyph.bits)[0][0],
+        "Reset releases both arrays and leaves the original glyph intact");
+}
+
 void shared_dictionary()
 {
   GP<JB2Dict> first = JB2Dict::create();
@@ -803,6 +848,7 @@ int main()
       jb2(false);
       jb2(true);
       jb2_storage();
+      jb2_append_from_page();
       shared_dictionary();
       refined_shape(false);
       refined_shape(true);

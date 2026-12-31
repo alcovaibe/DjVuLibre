@@ -68,7 +68,9 @@
 #include "GThreads.h"
 #include "GRect.h"
 #include "GBitmap.h"
+#include <functional>
 #include <string.h>
+#include <type_traits>
 
 
 #ifdef HAVE_NAMESPACES
@@ -159,8 +161,20 @@ int append_entry(Array &entries, const Entry &entry, bool valid, const char *why
   if (!valid)
     G_THROW(why);
   const int index = entries.size();
-  entries.touch(index);
-  entries[index] = entry;
+  const auto store = [&](const Entry &value) {
+    entries.touch(index);
+    entries[index] = value;
+  };
+  // touch can relocate an entry supplied by get_blit or get_shape.
+  // Copy a small blit unconditionally. Only retain an extra bitmap
+  // reference for a shape in this array. std::less also orders pointers
+  // to unrelated objects, such as a caller's local shape.
+  const std::less<const Entry *> before;
+  if (std::is_trivially_copyable<Entry>::value ||
+      (index && !before(&entry, &entries[0]) && !before(&entries[index-1], &entry)))
+    store(Entry(entry));
+  else
+    store(entry);
   return index;
 }
 } // namespace
