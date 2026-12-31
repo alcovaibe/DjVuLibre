@@ -206,6 +206,101 @@ void editor_includes()
         "unlink shared annotations and retain every unrelated byte");
 }
 
+void batch_removal(bool remove_unref, bool rename=false)
+{
+  GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
+  for (int i = 0; i != 4; ++i)
+    {
+      GP<DataPool> data = page();
+      editor->insert_page(data, GURL::UTF8("memory://doc/p" + GUTF8String(i) + ".djvu"));
+    }
+  editor->create_shared_anno_file();
+  const auto directory = editor->get_djvm_dir();
+  const auto shared = directory->get_shared_anno_file();
+  check(!!shared, "shared annotation before batch removal");
+  if (rename)
+    {
+      const auto shared_id = shared->get_load_name();
+      editor->set_file_name(shared_id, "renamed.djvi");
+      editor->set_page_name(0, "first.djvu");
+      check(directory->name_to_file("renamed.djvi") == shared &&
+            directory->id_to_file(shared_id) == shared &&
+            directory->name_to_file("first.djvu") == directory->id_to_file("p0.djvu"),
+            "save names must not replace the original component IDs");
+    }
+
+  GList<int> pages;
+  pages.append(50);
+  editor->remove_pages(pages, remove_unref);
+  check(directory->get_pages_num() == 4, "skip a selection beyond the last page");
+  pages.append(2);
+  pages.append(0);
+  pages.append(2);
+  editor->remove_pages(pages, remove_unref);
+  check(directory->get_pages_num() == 2 && editor->page_to_id(0) == "p1.djvu" &&
+        editor->page_to_id(1) == "p3.djvu", "resolve unsorted duplicate pages before removal");
+  check(directory->get_shared_anno_file() == shared &&
+        editor->get_djvu_file(0)->get_chunk_name(1) == "INCL" &&
+        editor->get_djvu_file(1)->get_chunk_name(1) == "INCL",
+        "retain both surviving references to shared annotations");
+
+  pages.empty();
+  pages.append(1);
+  pages.append(0);
+  editor->remove_pages(pages, remove_unref);
+  check(!directory->get_pages_num() &&
+        directory->get_files_num() == (remove_unref ? 0 : 1) &&
+        (!!directory->get_shared_anno_file() == !remove_unref),
+        "only the final parent may retire the shared annotation");
+}
+
+void renamed_page_ids()
+{
+  const auto editor = DjVuDocEditor::create_wait();
+  for (int i = 0; i != 2; ++i)
+    {
+      auto data = page();
+      editor->insert_page(data, GURL::UTF8("memory://doc/p" + GUTF8String(i) + ".djvu"));
+    }
+  editor->create_shared_anno_file();
+  const auto directory = editor->get_djvm_dir();
+  const auto shared = directory->get_shared_anno_file();
+  const auto first = editor->get_djvu_file(0);
+  const auto second = editor->get_djvu_file(1);
+  editor->set_page_name(0, "renamed.djvu");
+  editor->set_page_name(1, "p0.djvu");
+  check(first != second && second->get_url().fname() == editor->page_to_id(0),
+        "cached save name can coincide with another load ID");
+  GList<int> pages;
+  pages.append(0);
+  editor->remove_pages(pages);
+  check(directory->get_pages_num() == 1 && editor->page_to_id(0) == "p1.djvu" &&
+        directory->get_shared_anno_file() == shared && second->get_chunk_name(1) == "INCL",
+        "retain the other parent when a save name matches a load ID");
+}
+
+void linked_page_removal()
+{
+  GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
+  for (int i = 0; i != 3; ++i)
+    {
+      GP<DataPool> data = page();
+      editor->insert_page(data, GURL::UTF8("memory://doc/p" + GUTF8String(i) + ".djvu"));
+    }
+  editor->create_shared_anno_file();
+  const auto parent = editor->get_djvu_file(1);
+  parent->insert_file(editor->page_to_id(0), 1);
+  check(parent->get_chunks_number() == 3, "one page also includes another page");
+  GList<int> pages;
+  pages.append(0);
+  pages.append(2);
+  editor->remove_pages(pages);
+  check(editor->get_pages_num() == 1 && editor->page_to_id(0) == "p1.djvu" &&
+        parent->get_chunks_number() == 2 && parent->get_chunk_name(1) == "INCL" &&
+        editor->get_djvm_dir()->get_shared_anno_file(),
+        "unlink a removed page but retain the surviving page's annotation");
+}
+
 void malformed_include()
 {
 #ifdef UNIX
@@ -516,6 +611,12 @@ int main()
     deferred_components();
     editor_includes();
     malformed_include();
+    batch_removal(true);
+    batch_removal(false);
+    batch_removal(true, true);
+    batch_removal(false, true);
+    renamed_page_ids();
+    linked_page_removal();
     GP<ThumbnailDocument> thumbnails = new ThumbnailDocument;
     thumbnails->exercise();
     thumbnail_groups();

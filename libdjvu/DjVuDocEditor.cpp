@@ -235,6 +235,16 @@ DjVuDocEditor::init(const GURL &url)
    unfile_thumbnails();
 }
 
+// Document URLs normally contain the stable load ID. A cached file can
+// also have an updated save name after set_file_name(). Use the document's
+// ID-first lookup order and keep the cache keyed by load ID.
+static GP<DjVmDir::File>
+editor_record(const DjVmDir &directory, const GUTF8String &key)
+{
+  const auto file = directory.id_to_file(key);
+  return file ? file : directory.name_to_file(key);
+}
+
 GP<DataPool>
 DjVuDocEditor::request_data(const DjVuPort * source, const GURL & url)
 {
@@ -247,7 +257,7 @@ DjVuDocEditor::request_data(const DjVuPort * source, const GURL & url)
      return doc_pool;
 
       // Now see if we have any file matching the url
-   const GP<DjVmDir::File> frec(djvm_dir->name_to_file(url.fname()));
+   const GP<DjVmDir::File> frec(editor_record(*djvm_dir, url.fname()));
    if (frec)
    {
       GCriticalSectionLock lock(&files_lock);
@@ -327,7 +337,7 @@ DjVuDocEditor::url_to_file(const GURL & url, bool dont_create) const
       // and either still active or left because it has been modified)
    GP<DjVmDir::File> frec;
    if((const DjVmDir *)djvm_dir)
-     frec=djvm_dir->name_to_file(url.fname());
+     frec=editor_record(*djvm_dir, url.fname());
    if (frec)
    {
       GCriticalSectionLock lock(&(const_cast<DjVuDocEditor *>(this)->files_lock));
@@ -919,37 +929,61 @@ DjVuDocEditor::insert_page(GP<DataPool> & _file_pool,
    cache_inserted_pool(files_map, files_lock, id, file_pool);
 }
 
-// Build the reverse include graph once per URL. Multiple parents of
-// the same dependency are recorded even if it has already been visited.
+static GP<DjVmDir::File>
+included_record(const DjVmDir &directory, const GP<DjVuFile> &file)
+{
+  if (!file)
+    G_THROW( ERR_MSG("DjVuDocEditor.no_file") );
+  const auto key = file->get_url().fname();
+  const auto record = editor_record(directory, key);
+  if (!record)
+    G_THROW( ERR_MSG("DjVuDocEditor.no_file") "\t" + key );
+  return record;
+}
+
+typedef GMap<GUTF8String, void *> FileSet;
+
+template<class Key>
+static bool
+already_visited(GMap<Key, void *> &visited, const Key &key)
+{
+  if (visited.contains(key))
+    return true;
+  visited[key]=0;
+  return false;
+}
+
+// Record every incoming edge, including later visits to a shared file.
+// For a flat page-to-leaf graph, removing pages only subtracts those
+// edges. Nested includes or a page used as an include need a fresh walk.
+template<class Seen>
 static void
 collect_parents(DjVmDir &directory, const GP<DjVuFile> &file,
-                GMap<GUTF8String, void *> &ref_map, GMap<GURL, void *> &visit_map)
+                FileSet &refs, Seen seen, bool &flat,
+                const GUTF8String *parent=0, GP<DjVmDir::File> record=nullptr)
 {
-   const GURL url=file->get_url();
-   const GUTF8String id(directory.name_to_file(url.fname())->get_load_name());
-   if (!visit_map.contains(url))
-   {
-      visit_map[url]=0;
+  if (!file)
+    G_THROW( ERR_MSG("DjVuDocEditor.no_file") );
+  if (!record)
+    record=included_record(directory, file);
+  const GUTF8String id=record->get_load_name();
+  if (parent)
+    {
+      void *&entry=refs[id];
+      if (!entry)
+        entry=new FileSet;
+      (*static_cast<FileSet *>(entry))[*parent]=0;
+      if (record->is_page())
+        flat=false;
+    }
+  if (seen(id, *file))
+    return;
 
-      GPList<DjVuFile> files_list=file->get_included_files(false);
-      for(GPosition pos=files_list;pos;++pos)
-      {
-         GP<DjVuFile> child_file=files_list[pos];
-            // First: add the current file to the list of parents for
-            // the child being processed
-         GURL child_url=child_file->get_url();
-         const GUTF8String child_id(
-           directory.name_to_file(child_url.fname())->get_load_name());
-         GMap<GUTF8String, void *> * parents=0;
-         if (ref_map.contains(child_id))
-            parents=(GMap<GUTF8String, void *> *) ref_map[child_id];
-         else
-            ref_map[child_id]=parents=new GMap<GUTF8String, void *>();
-         (*parents)[id]=0;
-            // Second: go recursively
-         collect_parents(directory, child_file, ref_map, visit_map);
-      }
-   }
+  const GPList<DjVuFile> children=file->get_included_files(false);
+  if (parent && !children.isempty())
+    flat=false;
+  for (GPosition pos=children; pos; ++pos)
+    collect_parents(directory, children[pos], refs, seen, flat, &id);
 }
 
 void
@@ -961,13 +995,15 @@ DjVuDocEditor::generate_ref_map(const GP<DjVuFile> & file,
       // for file with ID 'id' iterate map obtained as
       // *((GMap<GUTF8String, void *> *) ref_map[id])
 {
-   collect_parents(*djvm_dir, file, ref_map, visit_map);
+   bool flat=true;
+   collect_parents(*djvm_dir, file, ref_map, [&](const GUTF8String &, const DjVuFile &child) {
+     return already_visited(visit_map, child.get_url());
+   }, flat);
 }
 
 namespace {
 // The legacy reference map stores one heap-allocated parent set per
 // child. Release any remaining sets even when a nested edit throws.
-typedef GMap<GUTF8String, void *> FileSet;
 struct IncludeParents
 {
   FileSet entries;
@@ -992,10 +1028,35 @@ struct FileRemoval
 };
 }
 
+// Keep the reference sets alive only for the edits that can use them.
+// A renamed page may have the same URL as another page's load ID.
+// Resolve roots by page index and track the graph by stable IDs.
+template<class Edit>
+static void
+with_include_parents(DjVuDocument &document, DjVmDir &directory, Edit edit)
+{
+  IncludeParents refs;
+  bool flat=true;
+  {
+    FileSet visited;
+    const auto seen=[&](const GUTF8String &id, const DjVuFile &) {
+      return already_visited(visited, id);
+    };
+    const int count=directory.get_pages_num();
+    for (int page=0; page<count; ++page)
+      collect_parents(directory, document.get_djvu_file(page), refs.entries, seen,
+                      flat, nullptr, directory.page_to_file(page));
+  }
+  edit(refs.entries, flat);
+}
+
 static void
 unlink_parents(DjVuDocument &document, const GUTF8String &id, FileSet &refs)
 {
-  FileSet *parents=static_cast<FileSet *>(refs[id]);
+  GPosition entry=refs.contains(id);
+  if (!entry)
+    return;
+  FileSet *parents=static_cast<FileSet *>(refs[entry]);
   if (!parents)
     return;
   for (GPosition pos=*parents; pos; ++pos)
@@ -1006,7 +1067,7 @@ unlink_parents(DjVuDocument &document, const GUTF8String &id, FileSet &refs)
         parent->unlink_file(id);
     }
   delete parents;
-  refs.del(id);
+  refs.del(entry);
 }
 
 // Only the last parent can retire a shared include. Finish removing the
@@ -1025,11 +1086,10 @@ remove_component(const FileRemoval &edit, const GUTF8String &id,
           GPList<DjVuFile> children=file->get_included_files(false);
           for (GPosition pos=children; pos; ++pos)
             {
-              const GP<DjVuFile> child=children[pos];
-              const GURL url=child->get_url();
-              const GUTF8String child_id(
-                edit.directory->name_to_file(url.fname())->get_load_name());
-              FileSet *parents=static_cast<FileSet *>(refs[child_id]);
+              const auto child=included_record(*edit.directory, children[pos]);
+              const GUTF8String child_id=child->get_load_name();
+              const GPosition entry=refs.contains(child_id);
+              FileSet *parents=entry ? static_cast<FileSet *>(refs[entry]) : 0;
               if (parents)
                 parents->del(id);
               if (remove_unref && (!parents || !parents->size()))
@@ -1069,12 +1129,9 @@ DjVuDocEditor::remove_file(const GUTF8String &id, bool remove_unref)
   if (!djvm_dir->id_to_file(id))
     G_THROW( ERR_MSG("DjVuDocEditor.no_file") "\t"+id);
 
-  IncludeParents refs;
-  GMap<GURL, void *> visited;
-  const int count=djvm_dir->get_pages_num();
-  for (int page=0; page<count; ++page)
-    generate_ref_map(get_djvu_file(page), refs.entries, visited);
-  remove_file(id, remove_unref, refs.entries);
+  with_include_parents(*this, *djvm_dir, [&](FileSet &refs, bool) {
+    remove_file(id, remove_unref, refs);
+  });
 }
 
 void
@@ -1106,17 +1163,27 @@ page_ids(DjVmDir &directory, const GList<int> &pages)
   return ids;
 }
 
+template<class Remove>
 static void
 remove_selected_pages(DjVuDocEditor &editor, DjVmDir &directory,
-                      const GList<int> &pages, bool remove_unref)
+                      const GList<int> &pages, bool remove_unref, Remove remove)
 {
   const GList<GUTF8String> ids=page_ids(directory, pages);
-  for (GPosition pos=ids; pos; ++pos)
-    {
-      const GP<DjVmDir::File> file=directory.id_to_file(ids[pos]);
-      if (file)
-        editor.remove_page(file->get_page_num(), remove_unref);
-    }
+  GPosition pos=ids;
+  if (!pos)
+    return;
+  with_include_parents(editor, directory, [&](FileSet &refs, bool flat) {
+    remove(ids[pos], refs);
+    ++pos;
+    if (flat)
+      for (; pos; ++pos)
+        if (directory.id_to_file(ids[pos]))
+          remove(ids[pos], refs);
+  });
+  // For a nested graph, rebuild after each edit as reachability can change.
+  for (; pos; ++pos)
+    if (directory.id_to_file(ids[pos]))
+      editor.remove_file(ids[pos], remove_unref);
 }
 
 void
@@ -1126,7 +1193,8 @@ DjVuDocEditor::remove_pages(const GList<int> &page_list, bool remove_unref)
   DEBUG_MAKE_INDENT(3);
   const GP<DjVmDir> directory=get_djvm_dir();
   if (directory)
-    remove_selected_pages(*this, *directory, page_list, remove_unref);
+    remove_selected_pages(*this, *directory, page_list, remove_unref,
+      [&](const GUTF8String &id, FileSet &refs) { remove_file(id, remove_unref, refs); });
 }
 
 // The insertion position is measured after erasing the original record.
@@ -1155,7 +1223,7 @@ move_component(DjVuDocument &document, const GP<DjVmDir> &directory,
   for (GPosition pos=children; pos; ++pos)
     {
       const GUTF8String name(children[pos]->get_url().fname());
-      const GP<DjVmDir::File> child=directory->name_to_file(name);
+      const GP<DjVmDir::File> child=editor_record(*directory, name);
       if (child && directory->get_file_pos(child)>file_pos)
         move_component(document, directory, child->get_load_name(), file_pos, visited);
     }
