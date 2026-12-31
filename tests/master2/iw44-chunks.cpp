@@ -175,6 +175,65 @@ GP<ByteStream> encode(IW44Image::ImageType type)
   return file;
 }
 
+void reopen(const GP<ByteStream> &file, IW44Image &decoder)
+{
+  file->seek(0);
+  decoder.decode_iff(*IFFByteStream::create(file));
+}
+
+void reuse_decoder(const GP<ByteStream> &rgb, const GP<ByteStream> &gray)
+{
+  GP<IW44Image> image = IW44Image::create_decode(IW44Image::COLOR);
+  GP<IW44Image> reference = IW44Image::create_decode(IW44Image::COLOR);
+  reopen(gray, *reference);
+  reopen(rgb, *image);
+  const unsigned int color_bytes = image->get_memory_usage();
+  reopen(gray, *image);
+  check(image->get_memory_usage() == reference->get_memory_usage() &&
+        image->get_percent_memory() == reference->get_percent_memory(),
+        "A grayscale session must release both old chroma maps");
+  GP<GPixmap> pixels = image->get_pixmap(), expected = reference->get_pixmap();
+  for (int y = 0; y < 13; ++y)
+    check(!std::memcmp((*pixels)[y], (*expected)[y], 19 * sizeof(GPixel)),
+          "Grayscale pixels on a reused color decoder");
+  reopen(rgb, *image);
+  check(image->get_memory_usage() == color_bytes && !image->get_serial(),
+        "Color sessions can restart after grayscale");
+}
+
+// Simulate an I/O failure after all maps have been allocated and the
+// arithmetic decoder starts reading its payload.
+class InterruptedChunk : public ByteStream::Wrapper
+{
+public:
+  explicit InterruptedChunk(const GP<ByteStream> &data) : Wrapper(data) {}
+  size_t read(void *buffer, size_t count) override
+  {
+    if (count && tell() == 9)
+      G_THROW("Interrupted IW44 payload");
+    return Wrapper::read(buffer, count);
+  }
+};
+
+void retry_first_chunk(IW44Image::ImageType type)
+{
+  GP<IW44Image> image = IW44Image::create_decode(type);
+  const unsigned int empty = image->get_memory_usage();
+  unsigned char header[] = {0, 0, 1, 2, 0, 4, 0, 5, 0};
+  if (type == IW44Image::GRAY)
+    header[2] |= 0x80;
+  GP<ByteStream> data = ByteStream::create(header, sizeof(header));
+  GP<ByteStream> interrupted = new InterruptedChunk(data);
+  expect_error([&] { image->decode_chunk(interrupted); }, "Interrupted IW44 payload");
+  check(!image->get_serial() && !image->get_width() && !image->get_height() &&
+        image->get_memory_usage() == empty, "Incomplete first chunk retained planes");
+  data->seek(0);
+  check(image->decode_chunk(data) == 0 && image->get_serial() == 1 &&
+        image->get_width() == 4 && image->get_height() == 5,
+        "Retry after interrupted IW44 payload");
+  image->close_codec();
+}
+
 void decode(const GP<ByteStream> &file, IW44Image::ImageType type, bool color)
 {
   GP<IW44Image> image = IW44Image::create_decode(type);
@@ -229,6 +288,9 @@ int main()
     headers(IW44Image::GRAY);
     headers(IW44Image::COLOR);
     GP<ByteStream> gray = encode(IW44Image::GRAY), rgb = encode(IW44Image::COLOR);
+    reuse_decoder(rgb, gray);
+    retry_first_chunk(IW44Image::GRAY);
+    retry_first_chunk(IW44Image::COLOR);
     decode(gray, IW44Image::GRAY, false);
     decode(gray, IW44Image::COLOR, false);
     decode(rgb, IW44Image::COLOR, true);

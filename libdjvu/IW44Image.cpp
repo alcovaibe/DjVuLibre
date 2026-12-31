@@ -1271,18 +1271,59 @@ namespace {
 using WaveletMap = IW44Image::Map;
 using WaveletCodec = IW44Image::Codec;
 
-// Views of the original members, borrowed for a single call. Allocation
-// updates the owner immediately, including when a later allocation fails.
+// A borrowed pair of slots in the decoder or a pending first chunk.
 struct DecodePlane
 {
   WaveletMap *&map;
   WaveletCodec *&codec;
+
+  void discard_map()
+  {
+    assert(!codec);
+    delete map;
+    map = nullptr;
+  }
+
+  void open(int w, int h)
+  {
+    assert(!map && !codec);
+    map = new WaveletMap(w, h);
+    codec = new WaveletCodec::Decode(*map);
+  }
 };
 
 struct ChromaPlanes
 {
   DecodePlane cb, cr;
   int &delay, &half;
+};
+
+// The first payload can fail even after every map and codec was created.
+// Keep these allocations local until the whole first chunk succeeds.
+class PendingPlane
+{
+  WaveletMap *map = nullptr;
+  WaveletCodec *codec = nullptr;
+public:
+  PendingPlane() = default;
+  PendingPlane(const PendingPlane &) = delete;
+  PendingPlane &operator=(const PendingPlane &) = delete;
+  ~PendingPlane()
+  {
+    delete codec;
+    delete map;
+  }
+
+  DecodePlane view() { return {map, codec}; }
+
+  void publish(DecodePlane target)
+  {
+    assert(!target.map && !target.codec);
+    target.map = map;
+    target.codec = codec;
+    map = nullptr;
+    codec = nullptr;
+  }
 };
 
 void open_planes(const GP<ByteStream> &input, DecodePlane y, ChromaPlanes *color)
@@ -1307,35 +1348,17 @@ void open_planes(const GP<ByteStream> &input, DecodePlane y, ChromaPlanes *color
       color->delay = gray ? -1 : (size.crcbdelay & 0x7f);
       color->half = version.minor >= 2 && !(size.crcbdelay & 0x80);
     }
-  assert(!y.map && !y.codec);
-  y.map = new WaveletMap(w, h);
-  y.codec = new WaveletCodec::Decode(*y.map);
+  y.open(w, h);
   if (color && !gray)
     {
-      color->cb.map = new WaveletMap(w, h);
-      color->cr.map = new WaveletMap(w, h);
-      color->cb.codec = new WaveletCodec::Decode(*color->cb.map);
-      color->cr.codec = new WaveletCodec::Decode(*color->cr.map);
+      color->cb.open(w, h);
+      color->cr.open(w, h);
     }
 }
 
-int decode_wavelet_chunk(const GP<ByteStream> &input, int &serial, int &slice,
-                         DecodePlane y, ChromaPlanes *color = nullptr)
+void decode_slices(const GP<ByteStream> &input, int &slice, int end,
+                   DecodePlane y, ChromaPlanes *color)
 {
-  if (!y.codec)
-    {
-      slice = serial = 0;
-      delete y.map;
-      y.map = nullptr;
-    }
-  IW44Image::PrimaryHeader header;
-  header.decode(input);
-  if (header.serial != serial)
-    G_THROW(color ? ERR_MSG("IW44Image.wrong_serial2") : ERR_MSG("IW44Image.wrong_serial"));
-  const int end = slice + header.slices;
-  if (serial == 0)
-    open_planes(input, y, color);
-
   assert(y.map && y.codec);
   GP<ZPCodec> coder = ZPCodec::create(input, false, true);
   ZPCodec &zp = *coder;
@@ -1350,6 +1373,52 @@ int decode_wavelet_chunk(const GP<ByteStream> &input, int &serial, int &slice,
         }
       ++slice;
     }
+}
+
+void decode_first_chunk(const GP<ByteStream> &input, int &slice, int end,
+                        DecodePlane y, ChromaPlanes *color)
+{
+  PendingPlane luma, cb, cr;
+  int delay = 0, half = 0, decoded = 0;
+  ChromaPlanes chroma = {cb.view(), cr.view(), delay, half};
+  ChromaPlanes *planes = color ? &chroma : nullptr;
+  open_planes(input, luma.view(), planes);
+  decode_slices(input, decoded, end, luma.view(), planes);
+  if (color)
+    {
+      color->delay = delay;
+      color->half = half;
+      cb.publish(color->cb);
+      cr.publish(color->cr);
+    }
+  luma.publish(y);
+  slice = decoded;
+}
+
+int decode_wavelet_chunk(const GP<ByteStream> &input, int &serial, int &slice,
+                         DecodePlane y, ChromaPlanes *color = nullptr)
+{
+  if (!y.codec)
+    {
+      // close_codec keeps maps for rendering. Retire all of them before
+      // allocating the next image, even if it is grayscale.
+      slice = serial = 0;
+      y.discard_map();
+      if (color)
+        {
+          color->cb.discard_map();
+          color->cr.discard_map();
+        }
+    }
+  IW44Image::PrimaryHeader header;
+  header.decode(input);
+  if (header.serial != serial)
+    G_THROW(color ? ERR_MSG("IW44Image.wrong_serial2") : ERR_MSG("IW44Image.wrong_serial"));
+  const int end = slice + header.slices;
+  if (serial == 0)
+    decode_first_chunk(input, slice, end, y, color);
+  else
+    decode_slices(input, slice, end, y, color);
   ++serial;
   return end;
 }
