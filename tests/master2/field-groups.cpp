@@ -5,6 +5,7 @@
 #include "DjVmDir.h"
 #include "DataPool.h"
 #include "ByteStream.h"
+#include "IFFByteStream.h"
 #include "ZPCodec.h"
 #include "JB2Image.h"
 #include "GBitmap.h"
@@ -15,6 +16,7 @@
 #include "DjVuFile.h"
 #include "DjVuInfo.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void check(bool ok, const char *why)
@@ -246,6 +248,57 @@ static void page_files(const char *path)
   puts("PASS page file state and public dimensions");
 }
 
+#ifdef UNIX
+static void single_page_editor()
+{
+  char pattern[] = "editor-source-XXXXXX";
+  check(mkdtemp(pattern), "Create single-page source directory");
+  const GURL::Filename::UTF8 root(pattern);
+  const GURL::UTF8 page("one.djvu", root);
+  {
+    const auto out = IFFByteStream::create(ByteStream::create(page, "wb"));
+    out->put_chunk("FORM:DJVU", true);
+    out->put_chunk("INFO");
+    const auto info = DjVuInfo::create();
+    info->width = 13;
+    info->height = 17;
+    info->encode(*out->get_bytestream());
+    out->close_chunk();
+    out->close_chunk();
+  }
+  {
+    const auto converted = DjVuDocEditor::create_wait(page);
+    check(converted->is_init_ok() && converted->get_doc_url() == page &&
+          converted->get_orig_doc_type() == DjVuDocument::SINGLE_PAGE &&
+          converted->get_save_doc_type() == DjVuDocument::SINGLE_PAGE &&
+          converted->is_bundled() && converted->get_pages_num() == 1,
+          "Single-page editing uses a bundle without changing the source identity");
+    const auto data = converted->request_data(0, page);
+    GUTF8String id;
+    check(data && IFFByteStream::create(data->get_stream())->get_chunk(id) && id == "FORM:DJVM",
+          "The source URL serves the converted stream after initialization");
+  }
+  check(!root.cleardir() && !root.deletefile(), "Remove single-page source directory");
+}
+#endif
+
+static void editor_sources(const char *path)
+{
+  const auto empty = DjVuDocEditor::create_wait();
+  check(empty->is_init_ok() && !empty->get_pages_num() &&
+        empty->get_orig_doc_type() == DjVuDocument::UNKNOWN_TYPE && !empty->can_be_saved(),
+        "A new editor has no source document");
+  const GURL::Filename::UTF8 bundle(path);
+  const auto loaded = DjVuDocEditor::create_wait(bundle);
+  check(loaded->is_init_ok() && loaded->get_doc_url() == bundle &&
+        loaded->get_orig_doc_type() == DjVuDocument::BUNDLED && loaded->get_pages_num() == 2,
+        "Remember the original bundle");
+#ifdef UNIX
+  single_page_editor();
+#endif
+  puts("PASS editor source types and document URLs");
+}
+
 static void partial_import(const char *path)
 {
   const auto editor = DjVuDocEditor::create_wait();
@@ -399,6 +452,7 @@ int main(int argc, char **argv)
           document(argv[1]);
           page_files(argv[1]);
           editor_roundtrip(argv[1]);
+          editor_sources(argv[1]);
           partial_import(argv[1]);
           import_bundle(argv[1]);
         }

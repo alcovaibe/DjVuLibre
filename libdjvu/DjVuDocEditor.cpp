@@ -192,6 +192,40 @@ empty_document(GURL &name)
   return DataPool::create(stream);
 }
 
+// The base document requests its bytes through the editor. Publish the
+// initialized flag first, after setting up the source URL and pool.
+static void
+attach_editor(DjVuDocEditor &editor, const GURL &url, bool &initialized)
+{
+  initialized=true;
+  editor.DjVuDocument::init(url, &editor);
+}
+
+// Keep the original document and its port routes alive until the editable
+// directory and thumbnails have both been imported. A converted pool answers
+// requests for the original URL without rewriting the source on disk.
+template<class Finish>
+static void
+read_editor_source(DjVuDocEditor &editor, const GURL &url, GP<DataPool> &pool,
+                   int &type, int &pages, Finish finish)
+{
+  const auto source=DjVuDocument::create_wait(url, &editor);
+  if (!source->is_init_ok())
+    G_THROW( ERR_MSG("DjVuDocEditor.open_fail") "\t" +url.get_string());
+
+  type=source->get_doc_type();
+  pages=source->get_pages_num();
+  if (type==DjVuDocument::OLD_BUNDLED || type==DjVuDocument::OLD_INDEXED ||
+      type==DjVuDocument::SINGLE_PAGE)
+    {
+      const auto bytes=ByteStream::create();
+      source->write(bytes, true);
+      bytes->seek(0);
+      pool=DataPool::create(bytes);
+    }
+  finish();
+}
+
 void
 DjVuDocEditor::init(void)
 {
@@ -206,9 +240,7 @@ DjVuDocEditor::init(void)
    orig_doc_type=UNKNOWN_TYPE;
    orig_doc_pages=0;
 
-   initialized=true;
-
-   DjVuDocument::init(doc_url, this);
+   attach_editor(*this, doc_url, initialized);
 }
 
 void
@@ -221,36 +253,14 @@ DjVuDocEditor::init(const GURL &url)
    if (initialized)
      G_THROW( ERR_MSG("DjVuDocEditor.init") );
 
-      // First - create a temporary DjVuDocument and check its type
    doc_pool=DataPool::create(url);
    doc_url=url;
-   const GP<DjVuDocument> tmp_doc(DjVuDocument::create_wait(doc_url,this));
-   if (!tmp_doc->is_init_ok())
-      G_THROW( ERR_MSG("DjVuDocEditor.open_fail") "\t" +url.get_string());
-
-   orig_doc_type=tmp_doc->get_doc_type();
-   orig_doc_pages=tmp_doc->get_pages_num();
-   if (orig_doc_type==OLD_BUNDLED ||
-       orig_doc_type==OLD_INDEXED ||
-       orig_doc_type==SINGLE_PAGE)
-   {
-     // Suxx. I need to convert it now.
-     GP<ByteStream> gstr = ByteStream::create();  // Convert in memory.
-     tmp_doc->write(gstr, true);  // Force DJVM format
-     gstr->seek(0);                     
-     doc_pool=DataPool::create(gstr);
-   }
-
-      // OK. Now doc_pool contains data of the document in one of the
-      // new formats. It will be a lot easier to insert/delete pages now.
-      // 'doc_url' below of course doesn't refer to the file with the converted
-      // data, but we will take care of it by redirecting the request_data().
-   initialized=true;
-   DjVuDocument::init(doc_url, this);
-
-   GCriticalSectionLock lock(&thumb_lock);
-   import_thumbnails(*this, thumb_map);
-   unfile_thumbnails();
+   read_editor_source(*this, doc_url, doc_pool, orig_doc_type, orig_doc_pages, [&] {
+     attach_editor(*this, doc_url, initialized);
+     GCriticalSectionLock lock(&thumb_lock);
+     import_thumbnails(*this, thumb_map);
+     unfile_thumbnails();
+   });
 }
 
 // Document URLs normally contain the stable load ID. A cached file can
