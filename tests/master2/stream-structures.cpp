@@ -299,7 +299,7 @@ static void descriptors()
 #endif
 }
 
-static void directory(bool legacy, bool bundled)
+static void directory(bool legacy, bool bundled, bool bom)
 {
   GP<ByteStream> stream = ByteStream::create();
   stream->write8((bundled ? 128 : 0) | (legacy ? 0 : 1));
@@ -320,8 +320,11 @@ static void directory(bool legacy, bool bundled)
       }
     body->write8(0);
     body->write8(legacy ? 7 : 0xc1);
-    const char names[] = "dict\0page\0leaf.djvu\0Title";
+    const char names[] = "dict\0page\0leaf.djvu";
     body->writall(names, sizeof(names));
+    if (bom)
+      body->writall("\357\273\277", 3);
+    body->writall("Title", sizeof("Title"));
   }
   stream->seek(0);
   GP<DjVmDir> dir = DjVmDir::create();
@@ -391,8 +394,11 @@ int main(int argc, char **argv)
           stream_factories();
           descriptors();
           for (int format = 0; format < 4; ++format)
-            directory(format & 1, format & 2);
-          puts("PASS DIRM versions 0 and 1, bundled and indirect");
+            {
+              directory(format & 1, format & 2, false);
+              directory(format & 1, format & 2, true);
+            }
+          puts("PASS DIRM versions 0 and 1, bundled and indirect, plain and BOM titles");
           selection(false);
           selection(true);
           puts("PASS single and multi-line OCR with and without paragraphs");

@@ -25,8 +25,12 @@ def tool(prefix, name, *args, cwd=None):
                           stdout=subprocess.PIPE, check=True, timeout=90).stdout
 
 
-def compare_bytes(prefixes, path, *options):
+def compare_bytes(prefixes, path, *options, utf8=False):
     old, new = (tool(p, "djvutoxml", *options, path) for p in prefixes)
+    if utf8 and path.name == "djvu2spec.djvu" and old != new:
+        text = old.decode("utf-8", "replace")
+        require(text.count("\ufffd") == 43, "Unexpected legacy OCR input")
+        old = text.encode("utf-8")
     require(old == new, f"Changed XML for {path.name} {options}")
     return new
 
@@ -100,6 +104,8 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--utf8", action="store_true",
+                        help="expect repaired legacy OCR in djvu2spec, validate every XML document")
     args = parser.parse_args()
     prefixes = args.baseline.resolve(), args.candidate.resolve()
     require(prefixes[0] != prefixes[1] and args.runs > 0, "Use distinct prefixes and positive runs")
@@ -107,15 +113,14 @@ def main():
     files = sorted(docs.glob("*.djvu"))
     pages = 0
     for doc in files:
-        # djvu2spec carries legacy OCR bytes outside UTF-8. Compare its
-        # exact output too, without silently changing the original encoding.
-        data = compare_bytes(prefixes, doc)
+        data = compare_bytes(prefixes, doc, utf8=args.utf8)
         count = int(tool(prefixes[0], "djvused", "-e", "n", doc))
         require(data.count(b"<OBJECT ") == count, f"Wrong page count for {doc}")
-        if doc.name != "djvu2spec.djvu":
+        if args.utf8 or doc.name != "djvu2spec.djvu":
             ET.fromstring(data)
         pages += count
-    print(f"PASS: byte-identical XML for {len(files)} documents and {pages} pages")
+    mode = "UTF-8" if args.utf8 else "byte-identical"
+    print(f"PASS: {mode} XML for {len(files)} documents and {pages} pages")
     with tempfile.TemporaryDirectory() as tmp:
         check_layers(prefixes, docs / "lizard2002.djvu", Path(tmp))
     book = docs / "djvulibre-book-ru.djvu"

@@ -61,6 +61,7 @@
 #endif
 
 #include "DjVuAnno.h"
+#include "TextCodec.h"
 #include "GContainer.h"
 #include "GException.h"
 #include "DjVuPageChunks.h"
@@ -466,7 +467,7 @@ annotation_string(const char *&start, bool compat)
       if (!*start)
         G_THROW(ByteStream::EndOfFile);
       if (*start == '\\')
-        str += annotation_escape(start, compat);
+        TextCodec::append_byte(str, annotation_escape(start, compat));
       else
         {
           int span = 1;
@@ -477,7 +478,7 @@ annotation_string(const char *&start, bool compat)
         }
     }
   ++start;
-  return str;
+  return TextCodec::unescaped(str);
 }
 
 
@@ -771,12 +772,7 @@ DjVuANT::writeMap(ByteStream &out, const GUTF8String &name, const int height) co
 GUTF8String
 DjVuANT::read_raw(ByteStream & str)
 {
-   GUTF8String raw;
-   char buffer[1024];
-   int length;
-   while((length=str.read(buffer, 1024)))
-      raw+=GUTF8String(buffer, length);
-   return raw;
+  return str.getAsUTF8();
 }
 
 void

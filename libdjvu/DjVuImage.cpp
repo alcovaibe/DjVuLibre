@@ -61,6 +61,7 @@
 #endif
 
 #include "DjVuImage.h"
+#include "UnicodeByteStream.h"
 #include "GScaler.h"
 #include "DjVuDocument.h"
 #include "DjVuPalette.h"
@@ -1560,12 +1561,12 @@ write_xml_metadata(ByteStream &out, const GP<ByteStream> &data)
   while (iff->get_chunk(id))
     {
       GP<ByteStream> chunk = iff->get_bytestream();
-      if (id == "METa")
-        out.copy(*chunk);
-      else if (id == "METz")
+      if (id == "METz") chunk = BSByteStream::create(chunk);
+      if (id == "METa" || id == "METz")
         {
-          chunk = BSByteStream::create(chunk);
-          out.copy(*chunk);
+          GP<XMLByteStream> xml = XMLByteStream::create(chunk);
+          for (GUTF8String line = xml->gets(); line.length(); line = xml->gets())
+            out.writall((const char *)line, line.length());
         }
       iff->close_chunk();
     }

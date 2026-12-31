@@ -64,6 +64,7 @@
 
 #include "DjVuDocument.h"
 #include "DjVmNav.h"
+#include "TextCodec.h"
 #include "BSByteStream.h"
 #include "GURL.h"
 #include "debug.h"
@@ -107,11 +108,20 @@ DjVmNav::create(void)
 }
 
 // Decode the input bytestream and populate this object
+static GUTF8String
+bookmark_field(ByteStream &bs, unsigned int size)
+{
+  if (!size) return GUTF8String();
+  char *bytes;
+  GPBuffer<char> storage(bytes, size);
+  if (bs.readall(bytes, size) != size) G_THROW(ByteStream::EndOfFile);
+  return TextCodec::decode(bytes, size);
+}
+
 void 
 DjVmNav::DjVuBookMark::decode(const GP<ByteStream> &gstr)
 {
-  int textsize=0, readsize=0;
-  char *buffer=0;
+  int textsize=0;
   ByteStream &bs=*gstr;
   count = bs.read8();
   displayname.empty();
@@ -122,20 +132,8 @@ DjVmNav::DjVuBookMark::decode(const GP<ByteStream> &gstr)
   count = (counthi<<8)+ count;
   textsize = bs.read16();
 #endif
-  if (textsize)
-    {
-      buffer = displayname.getbuf(textsize);
-      readsize = bs.read(buffer,textsize);
-      buffer[readsize] = 0;
-    }
-  url.empty();
-  textsize = bs.read24();
-  if (textsize)
-    {
-      buffer = url.getbuf(textsize);
-      readsize = bs.read(buffer,textsize);
-      buffer[readsize] = 0;
-    }
+  displayname = bookmark_field(bs, textsize);
+  url = bookmark_field(bs, bs.read24());
 }
 
 // Serialize this object to the output bytestream

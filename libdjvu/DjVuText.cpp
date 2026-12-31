@@ -63,8 +63,11 @@
 #include "DjVuText.h"
 #include "DecodeLimits.h"
 #include "DjVuPageChunks.h"
+#include "TextCodec.h"
 #include "debug.h"
+#include <algorithm>
 #include <ctype.h>
+#include <memory>
 
 
 
@@ -94,6 +97,58 @@ const char DjVuTXT::end_of_line      = 012;      // LF: Line Feed
 
 const int DjVuTXT::Zone::version  = 1;
 
+namespace {
+
+// Keep iteration over the linked child list in one place. Traversal order
+// matters for text normalization and for the relative offsets on disk.
+template<class Parent, class Visit>
+void visit_children(Parent &parent, Visit visit)
+{
+  for (GPosition pos=parent.children; pos; ++pos)
+    visit(parent.children[pos]);
+}
+
+DjVuTXT::Zone *append_zone(DjVuTXT::Zone &parent, const DjVuTXT::Zone &child)
+{
+  parent.children.append(child);
+  return &parent.children[parent.children.lastpos()];
+}
+
+void reset_zone(DjVuTXT::Zone &zone)
+{
+  zone.children.empty();
+  zone.rect = GRect();
+  zone.ztype = DjVuTXT::PAGE;
+  zone.text_start = zone.text_length = 0;
+}
+
+bool is_leaf(const DjVuTXT::Zone &zone)
+{
+  return zone.children.isempty();
+}
+
+// Each visit contributes either the text at this level or its descendants.
+// In both cases the output range starts at the old end of the string.
+template<class Collect>
+void append_text(DjVuTXT::Zone &zone, GUTF8String &out, Collect collect)
+{
+  const int start = out.length();
+  collect();
+  zone.text_start = start;
+  zone.text_length = out.length() - start;
+}
+
+void add_separator(DjVuTXT::Zone &zone, GUTF8String &text, char separator)
+{
+  if (text[zone.text_start+zone.text_length-1] != separator)
+    {
+      text += separator;
+      ++zone.text_length;
+    }
+}
+
+} // namespace
+
 DjVuTXT::Zone::Zone()
   : ztype(DjVuTXT::PAGE), text_start(0), text_length(0), zone_parent(0)
 {
@@ -107,8 +162,7 @@ DjVuTXT::Zone::append_child()
   empty.text_start = 0;
   empty.text_length = 0;
   empty.zone_parent=this;
-  children.append(empty);
-  return & children[children.lastpos()];
+  return append_zone(*this, empty);
 }
 
 void
@@ -116,34 +170,23 @@ DjVuTXT::Zone::cleartext()
 {
   text_start = 0;
   text_length = 0;
-  for (GPosition i=children; i; ++i)
-    children[i].cleartext();
+  visit_children(*this, [](Zone &child) { child.cleartext(); });
 }
 
 void
 DjVuTXT::Zone::normtext(const char *instr, GUTF8String &outstr)
 {
-  if (text_length == 0)
-    {
-      // Descend collecting text below
-      text_start = outstr.length();
-      for (GPosition i=children; i; ++i)
-        children[i].normtext(instr, outstr);
-      text_length = outstr.length() - text_start;
-      // Ignore empty zones
-      if (text_length == 0)
-        return;
-    }
-  else
-    {
-      // Collect text at this level
-      int new_start = outstr.length();
-      outstr = outstr + GUTF8String(instr+text_start, text_length);
-      text_start = new_start;
-      // Clear textual information on lower level nodes
-      for (GPosition i=children; i; ++i)
-        children[i].cleartext();
-    }
+  append_text(*this, outstr, [&] {
+    if (text_length == 0)
+      visit_children(*this, [&](Zone &child) { child.normtext(instr, outstr); });
+    else
+      {
+        outstr = outstr + GUTF8String(instr+text_start, text_length);
+        visit_children(*this, [](Zone &child) { child.cleartext(); });
+      }
+  });
+  if (!text_length)
+    return;
   // Determine standard separator
   char sep;
   switch (ztype)
@@ -161,25 +204,32 @@ DjVuTXT::Zone::normtext(const char *instr, GUTF8String &outstr)
     default:
       return;
     }
-  // Add separator if not present yet.
-  if (outstr[text_start+text_length-1] != sep)
-    {
-      outstr = outstr + GUTF8String(&sep, 1);
-      text_length += 1;
-    }
+  add_separator(*this, outstr, sep);
 }
 
 unsigned int 
 DjVuTXT::Zone::memuse() const
 {
   int memuse = sizeof(*this);
-  for (GPosition i=children; i; ++i)
-    memuse += children[i].memuse();
+  visit_children(*this, [&](const Zone &child) { memuse += child.memuse(); });
   return memuse;
 }
 
 
 #ifndef NEED_DECODER_ONLY
+// Conversion can increase a gap between adjacent words. Never truncate the
+// signed relative offset or the byte count when explicitly re-encoding.
+static void
+write_zone_range(ByteStream &bs, const DjVuTXT::Zone &zone, int start)
+{
+  if (start < -0x8000 || start > 0x7fff ||
+      zone.text_length < 0 || zone.text_length > 0xffffff)
+    G_THROW( ERR_MSG("DjVuText.corrupt_text") );
+  bs.write16(0x8000+start);
+  bs.write24(zone.text_length);
+  bs.write24(zone.children.size());
+}
+
 void 
 DjVuTXT::Zone::encode(
   const GP<ByteStream> &gbs, const Zone * parent, const Zone * prev) const
@@ -225,19 +275,12 @@ DjVuTXT::Zone::encode(
   bs.write16(0x8000+y);
   bs.write16(0x8000+width);
   bs.write16(0x8000+height);
-  // Encode text info
-  bs.write16(0x8000+start);
-  bs.write24(text_length);
-  // Encode number of children
-  bs.write24(children.size());
-  
-  const Zone * prev_child=0;
-  // Encode all children
-  for (GPosition i=children; i; ++i)
-  {
-    children[i].encode(gbs, this, prev_child);
-    prev_child=&children[i];
-  }
+  write_zone_range(bs, *this, start);
+  const Zone *prev_child = 0;
+  visit_children(*this, [&](const Zone &child) {
+    child.encode(gbs, this, prev_child);
+    prev_child = &child;
+  });
 }
 #endif
 
@@ -304,13 +347,13 @@ DjVuTXT::Zone::decode(const GP<ByteStream> &gbs, int maxtext,
                       const Zone *parent, const Zone *prev)
 {
   unsigned int remaining = DJVU_MAX_TEXT_ZONES - 1;
-  children.empty();
+  reset_zone(*this);
   G_TRY
     {
       decode_text_zone(*this, gbs, maxtext, parent, prev, remaining);
     }
   G_CATCH_ALL
-    children.empty();
+    reset_zone(*this);
     G_RETHROW;
   G_ENDCATCH
 }
@@ -333,18 +376,124 @@ DjVuTXT::has_valid_zones() const
   return true;
 }
 
+namespace {
+
+// TXTa and TXTz store a byte count and zone offsets in the original
+// encoding. All relative offsets must be resolved before they are moved.
+struct Boundary
+{
+  DjVuTXT::Zone *zone;
+  unsigned int offset;
+  bool end;
+};
+
+unsigned int zone_count(DjVuTXT::Zone &zone)
+{
+  unsigned int count = 1;
+  visit_children(zone, [&](DjVuTXT::Zone &child) { count += zone_count(child); });
+  return count;
+}
+
+void collect_boundaries(DjVuTXT::Zone &zone, Boundary *&bounds)
+{
+  const unsigned int start = zone.text_start;
+  *bounds++ = {&zone, start, false};
+  *bounds++ = {&zone, start + zone.text_length, true};
+  visit_children(zone, [&](DjVuTXT::Zone &child) { collect_boundaries(child, bounds); });
+}
+
+void move_boundary(const Boundary &bound, unsigned int start, unsigned int end)
+{
+  if (!bound.end)
+    bound.zone->text_start = start;
+  else if (bound.zone->text_length)
+    bound.zone->text_length = end - bound.zone->text_start;
+}
+
+// The XML importer and older writers count a trailing C terminator in
+// the payload and the page zone. Drop exactly that byte in byte strings.
+// A final zero byte may be significant in a wide character.
+unsigned int ocr_size(const char *data, unsigned int size)
+{
+  if (!size || data[size-1]) return size;
+  TextCodec::Encoding type = GStringRep::XUTF8;
+  TextCodec::mark(reinterpret_cast<const unsigned char *>(data), size, type, true);
+  return type == GStringRep::XUTF8 ? size-1 : size;
+}
+
+// Keep two entries per zone only when conversion is needed. A zone may
+// overlap another or precede a sibling in the byte stream. A boundary
+// inside a character expands outwards, preserving empty zones as empty.
+GUTF8String convert_ocr(const char *data, unsigned int size, DjVuTXT::Zone &root)
+{
+  if (TextCodec::is_plain_utf8(data, size))
+    return GUTF8String(data, size);
+  size = ocr_size(data, size);
+  std::unique_ptr<Boundary[]> bounds(new Boundary[2 * zone_count(root)]);
+  Boundary *next = bounds.get();
+  Boundary *limit = next;
+  collect_boundaries(root, limit);
+  std::sort(next, limit, [](const Boundary &a, const Boundary &b) {
+    return a.offset < b.offset;
+  });
+  GUTF8String text = TextCodec::decode(data, size,
+    [&](unsigned int from, unsigned int to, unsigned int start, unsigned int end) {
+      while (next != limit && next->offset < to)
+        {
+          // All positions in the discarded BOM map to the first byte.
+          move_boundary(*next, start, next->offset <= from ? start : end);
+          ++next;
+        }
+    });
+  // End of input, including a chunk that was only a signature.
+  const unsigned int length = text.length();
+  for (; next != limit; ++next)
+    move_boundary(*next, length, length);
+  return text;
+}
+
+// The version byte and the zone tree are binary, regardless of the text
+// encoding. Keep the payload outside a GUTF8String until it is validated.
+template<class ReadZones>
+GUTF8String read_ocr(ByteStream &bs, DjVuTXT::Zone &root, int version, ReadZones read_zones)
+{
+  const unsigned int size = bs.read24();
+  std::unique_ptr<char[]> bytes(new char[size]);
+  if (!size || bs.readall(bytes.get(), size) != size)
+    G_THROW( ERR_MSG("DjVuText.corrupt_chunk") );
+  unsigned char v;
+  if (!bs.read(&v, 1))
+    {
+      reset_zone(root);
+      return TextCodec::decode(bytes.get(), ocr_size(bytes.get(), size));
+    }
+  if (v != version)
+    G_THROW( ERR_MSG("DjVuText.bad_version") "\t" + GUTF8String(v) );
+  read_zones(size);
+  return convert_ocr(bytes.get(), size, root);
+}
+
+#ifndef NEED_DECODER_ONLY
+void write_ocr(ByteStream &bs, const GUTF8String &text)
+{
+  if (!text)
+    G_THROW( ERR_MSG("DjVuText.no_text") );
+  const unsigned int size = text.length();
+  if (size > 0xffffffu)
+    G_THROW( ERR_MSG("DjVuText.corrupt_chunk") );
+  bs.write24(size);
+  bs.writall((const char *)text, size);
+}
+#endif
+
+} // namespace
 
 #ifndef NEED_DECODER_ONLY
 void 
 DjVuTXT::encode(const GP<ByteStream> &gbs) const
 {
   ByteStream &bs=*gbs;
-  if (! textUTF8 )
-    G_THROW( ERR_MSG("DjVuText.no_text") );
-  // Encode text
-  int textsize = textUTF8.length();
-  bs.write24( textsize );
-  bs.writall( (void*)(const char*)textUTF8, textsize );
+  write_ocr(bs, textUTF8);
   // Encode zones
   if (has_valid_zones())
   {
@@ -357,23 +506,8 @@ DjVuTXT::encode(const GP<ByteStream> &gbs) const
 void 
 DjVuTXT::decode(const GP<ByteStream> &gbs)
 {
-  ByteStream &bs=*gbs;
-  // Read text
-  textUTF8.empty();
-  int textsize = bs.read24();
-  char *buffer = textUTF8.getbuf(textsize);
-  int readsize = bs.read(buffer,textsize);
-  if (readsize < textsize || textsize <= 0)
-    G_THROW( ERR_MSG("DjVuText.corrupt_chunk") );
-  buffer[readsize] = 0;
-  // Try reading zones
-  unsigned char version;
-  if ( bs.read( (void*) &version, 1 ) == 1) 
-  {
-    if (version != Zone::version)
-      G_THROW( ERR_MSG("DjVuText.bad_version") "\t" + GUTF8String(version) );
-    page_zone.decode(gbs, textsize);
-  }
+  textUTF8 = read_ocr(*gbs, page_zone, Zone::version,
+                     [&](int size) { page_zone.decode(gbs, size); });
 }
 
 GP<DjVuTXT> 
@@ -399,8 +533,8 @@ void
 DjVuTXT::Zone::get_text_with_rect(const GRect &box, 
                                   int &string_start, int &string_end) const
 {
-  GPosition pos=children;
-  if(pos?box.contains(rect):intersects_zone(box,rect))
+  const bool leaf = is_leaf(*this);
+  if(leaf?intersects_zone(box,rect):box.contains(rect))
   {
     const int text_end=text_start+text_length;
     if(string_start == string_end)
@@ -414,12 +548,11 @@ DjVuTXT::Zone::get_text_with_rect(const GRect &box,
       if(text_start < string_start)
         string_start=text_start;
     }
-  }else if(pos&&intersects_zone(box,rect))
+  }else if(!leaf&&intersects_zone(box,rect))
   {
-    do
-    {
-      children[pos].get_text_with_rect(box,string_start,string_end);
-    } while(++pos);
+    visit_children(*this, [&](const Zone &child) {
+      child.get_text_with_rect(box,string_start,string_end);
+    });
   }
 }
 
@@ -436,7 +569,7 @@ collect_range(const DjVuTXT::Zone &zone, int start, int end,
       const bool overlap = zone.text_start >= start ? zone.text_start < end : limit > start;
       if (!overlap)
         return;
-      if (zone.children.size())
+      if (!is_leaf(zone))
         {
           for (GPosition pos=zone.children; pos; ++pos)
             collect_range(zone.children[pos], start, end, result);
@@ -480,7 +613,7 @@ line_box(const DjVuTXT::Zone &zone, int padding)
 static void
 collect_boxes(const DjVuTXT::Zone &zone, GList<GRect> &boxes, const int *padding)
 {
-  if (zone.children.isempty())
+  if (is_leaf(zone))
     boxes.append(padding ? line_box(zone, *padding) : zone.rect);
   else
     for (GPosition pos=zone.children; pos; ++pos)
@@ -655,7 +788,7 @@ DjVuTXT::find_text_in_rect(GRect target_rect, GUTF8String &text) const
 unsigned int 
 DjVuTXT::get_memory_usage() const
 {
-  return sizeof(*this) + textUTF8.length() + page_zone.memuse() - sizeof(page_zone); 
+  return sizeof(*this) + textUTF8.length() + page_zone.memuse() - sizeof(page_zone);
 }
 
 

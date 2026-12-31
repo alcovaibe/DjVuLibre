@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Text and annotation conventions shared by the library and command line tools.
 #include "config.h"
+#include "BSByteStream.h"
 #include "ByteStream.h"
 #include "DjVuAnno.h"
 #include "DjVuDocument.h"
 #include "DjVuImage.h"
 #include "DjVuInfo.h"
+#include "DjVuText.h"
 #include "DjVuToPS.h"
 #include "IFFByteStream.h"
 #include "DjVuMessageLite.h"
@@ -65,6 +67,143 @@ void unicode()
   const uint32_t words[] = {0xe9, 'B'};
   check(GUTF8String::create(words, sizeof(words), GUTF8String("uCs4")) == "\xc3\xa9" "B",
         "named UCS-4 encoding");
+}
+
+// The zone coordinates in the file describe the original bytes, including
+// any signature. Replace a same-size placeholder so NULs survive encoding.
+GP<ByteStream> ocr_chunk(const char *data, int size, int bom, int unit, bool compressed)
+{
+  GP<DjVuTXT> page = DjVuTXT::create();
+  page->textUTF8 = std::string(size, 'x').c_str();
+  DjVuTXT::Zone &root = page->page_zone;
+  root.rect = GRect(0, 0, 100, 10);
+  root.text_length = size;
+  const int bounds[] = {bom, bom + unit, size - unit, size};
+  for (int i=0; i<3; ++i)
+    {
+      DjVuTXT::Zone *word = root.append_child();
+      word->ztype = DjVuTXT::WORD;
+      word->rect = GRect(i*20, 0, 10, 10);
+      word->text_start = bounds[i];
+      word->text_length = bounds[i+1] - bounds[i];
+    }
+  // An empty, out-of-order annotation shares its start with the second word.
+  DjVuTXT::Zone *empty = root.append_child();
+  empty->ztype = DjVuTXT::WORD;
+  empty->rect = GRect(60, 0, 10, 10);
+  empty->text_start = bounds[1];
+  GP<ByteStream> body = ByteStream::create();
+  page->encode(body);
+  body->seek(3);
+  body->writall(data, size);
+  body->seek(0);
+  GP<ByteStream> chunks = ByteStream::create();
+  GP<IFFByteStream> iff = IFFByteStream::create(chunks);
+  iff->put_chunk(compressed ? "TXTz" : "TXTa");
+  {
+    GP<ByteStream> out = compressed ? BSByteStream::create(iff->get_bytestream(), 50)
+                                    : iff->get_bytestream();
+    out->copy(*body);
+  }
+  iff->close_chunk();
+  chunks->seek(0);
+  return chunks;
+}
+
+void check_ocr(const DjVuTXT &page, const char *middle)
+{
+  const int width = std::strlen(middle);
+  const DjVuTXT::Zone &root = page.page_zone;
+  check(page.textUTF8 == GUTF8String("A") + middle + "B" &&
+        root.text_start == 0 && root.text_length == width + 2 && root.children.size() == 4,
+        "decoded OCR page covers the UTF-8 bytes");
+  const int starts[] = {0, 1, 1 + width, 1};
+  const int lengths[] = {1, width, 1, 0};
+  int i = 0;
+  for (GPosition pos=root.children; pos; ++pos, ++i)
+    {
+      const DjVuTXT::Zone &word = root.children[pos];
+      check(word.text_start == starts[i] && word.text_length == lengths[i] &&
+            word.get_parent() == &root && word.rect == GRect(i*20, 0, 10, 10),
+            "OCR word boundaries, parent and geometry");
+    }
+  GUTF8String selection;
+  page.find_text_with_rect(GRect(22, 2, 4, 4), selection);
+  check(selection == middle, "selected OCR text after conversion");
+}
+
+template<size_t N>
+void ocr_case(const char (&bytes)[N], int bom, int unit, const char *middle)
+{
+  for (int compressed=0; compressed<2; ++compressed)
+    {
+      GP<DjVuText> text = DjVuText::create();
+      text->decode(ocr_chunk(bytes, N-1, bom, unit, compressed));
+      check_ocr(*text->txt, middle);
+      GP<ByteStream> utf8 = ByteStream::create();
+      text->encode(utf8);
+      utf8->seek(0);
+      GP<DjVuText> copy = DjVuText::create();
+      copy->decode(utf8);
+      check_ocr(*copy->txt, middle);
+    }
+}
+
+void ocr_encodings()
+{
+  const char *face = "\xf0\x9f\x98\x80";
+  ocr_case("A\xf0\x9f\x98\x80" "B", 0, 1, face);
+  ocr_case("\xef\xbb\xbf" "A\xf0\x9f\x98\x80" "B", 3, 1, face);
+  ocr_case("\xff\xfe" "A\0\x3d\xd8\0\xde" "B\0", 2, 2, face);
+  ocr_case("\xfe\xff\0A\xd8\x3d\xde\0\0B", 2, 2, face);
+  ocr_case("\xff\xfe\0\0" "A\0\0\0\0\xf6\x01\0B\0\0\0", 4, 4, face);
+  ocr_case("\0\0\xfe\xff\0\0\0A\0\x01\xf6\0\0\0\0B", 4, 4, face);
+  ocr_case("\0\0\xff\xfe\0\0A\0\x01\0\0\xf6\0\0B\0", 4, 4, face);
+  ocr_case("\xfe\xff\0\0\0A\0\0\xf6\0\0\x01\0B\0\0", 4, 4, face);
+  const char *replacement = "\xef\xbf\xbd";
+  ocr_case("A\xff" "B", 0, 1, replacement);
+  ocr_case("A\0B", 0, 1, replacement);
+  ocr_case("\xff\xfe" "A\0\0\xd8" "B\0", 2, 2, replacement);
+}
+
+template<size_t N>
+void plain_ocr(DjVuTXT &page, const char (&bytes)[N], const char *expected)
+{
+  GP<ByteStream> body = ByteStream::create();
+  body->write24(N-1);
+  body->writall(bytes, N-1);
+  body->seek(0);
+  page.decode(body);
+  check(page.textUTF8 == expected && !page.has_valid_zones() &&
+        page.page_zone.children.isempty(), "unzoned OCR and stale zone removal");
+}
+
+void ocr_ranges()
+{
+  GP<DjVuText> text = DjVuText::create();
+  text->decode(ocr_chunk("ABC", 3, 0, 1, false));
+  plain_ocr(*text->txt, "\xff\xfe" "A\0B\0", "AB");
+  plain_ocr(*text->txt, "A\0B\0", "A\xef\xbf\xbd" "B");
+  plain_ocr(*text->txt, "\xef\xbb\xbf" "A\0", "A");
+  plain_ocr(*text->txt, "\xef\xbb\xbf", "");
+  plain_ocr(*text->txt, "\xfe\xff\0A\0", "A\xef\xbf\xbd");
+  plain_ocr(*text->txt, "A\xe2\x82", "A\xef\xbf\xbd");
+
+  // The first word can be represented in the original file but not after
+  // replacement triples the byte count in the preceding unzoned gap.
+  std::string gap(11000, static_cast<char>(0xff));
+  gap += "ABC";
+  text = DjVuText::create();
+  text->decode(ocr_chunk(gap.data(), gap.size(), 11000, 1, false));
+  const GList<DjVuTXT::Zone> &words = text->txt->page_zone.children;
+  check(words[words].text_start == 33000, "wide OCR gap after conversion");
+  bool rejected = false;
+  G_TRY {
+    text->txt->encode(ByteStream::create());
+  } G_CATCH(ex) {
+    rejected = !!std::strstr(ex.get_cause(), "DjVuText.corrupt_text");
+  } G_ENDCATCH;
+  check(rejected, "refuse to truncate a signed OCR zone offset");
 }
 
 int read_char(miniexp_io_t *io)
@@ -325,6 +464,8 @@ int main()
   G_TRY {
     string_ranges();
     unicode();
+    ocr_encodings();
+    ocr_ranges();
     expressions();
     message_fields();
     catalogue_entries();

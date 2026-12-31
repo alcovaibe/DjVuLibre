@@ -61,6 +61,7 @@
 #endif
 
 #include "DjVmDir.h"
+#include "TextCodec.h"
 #include "BSByteStream.h"
 #include "GURL.h"
 #include "debug.h"
@@ -306,7 +307,11 @@ public:
     else
       name = id;
     if (has_title)
-      take(title);
+      {
+        take(title);
+        // Keep component IDs and file names byte-exact for lookup.
+        title = TextCodec::decode((const char *)title, title.length());
+      }
     else
       title = id;
   }
