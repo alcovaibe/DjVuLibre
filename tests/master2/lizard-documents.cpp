@@ -187,7 +187,7 @@ void editor_includes()
   GP<DataPool> pool = DataPool::create(bytes);
   GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
   const GURL::UTF8 name("memory://doc/page.djvu");
-  editor->insert_page(pool, name, 0);
+  editor->insert_page(pool, name);
   GP<DjVuFile> file = editor->get_djvu_file(0);
   check(file && file->get_chunks_number() == 3 && file->get_chunk_name(0) == "INFO" &&
         file->get_chunk_name(1) == "ONE1" && file->get_chunk_name(2) == "TWO2",
@@ -256,7 +256,7 @@ void thumbnail_groups()
   for (int i = 0; i < 4; ++i)
     {
       GP<DataPool> data = page();
-      editor->insert_page(data, GURL::UTF8("memory://doc/p" + GUTF8String(i) + ".djvu"), i);
+      editor->insert_page(data, GURL::UTF8("memory://doc/p" + GUTF8String(i) + ".djvu"), -3);
     }
   editor->generate_thumbnails(32);
   check(editor->get_thumbnails_num() == 4, "generate four thumbnails");

@@ -912,7 +912,8 @@ DjVuDocEditor::insert_page(GP<DataPool> & _file_pool,
       // Add it into the directory
    const GP<DjVmDir::File> frec(DjVmDir::File::create(
      id, id, id, DjVmDir::File::PAGE));
-   int pos=dir->get_page_pos(page_num);
+   // A negative page number means append, never an index into the page array.
+   const int pos=page_num<0 ? -1 : dir->get_page_pos(page_num);
    dir->insert_file(frec, pos);
 
    cache_inserted_pool(files_map, files_lock, id, file_pool);
