@@ -357,6 +357,68 @@ void message_fields()
   check(rejected, "mismatched closing tag");
 }
 
+void wide_segments()
+{
+  // A right angle with determinant 2^32 must not become a straight line.
+  const int x[] = {0, 65536, 65536}, y[] = {0, 0, 65536};
+  check(GMapPoly::create(x, y, 3, true)->get_points_num() == 3,
+        "Large non-parallel polygon edges");
+
+  const int large_x[] = {-65536, 65536, 65536, -65536};
+  const int large_y[] = {-65536, -65536, 65536, 65536};
+  const auto box = GMapPoly::create(large_x, large_y, 4);
+  check(box->is_point_inside(0, 0) && box->is_point_inside(-65536, 17) &&
+        !box->is_point_inside(0, 65537) &&
+        box->does_side_cross_rect(GRect(-10, -65537, 20, 2), 0) &&
+        !box->does_side_cross_rect(GRect(-10, -2, 20, 4), 0),
+        "Wide polygon crossing and hit testing");
+
+  // Test simplification without computing an int-sized bounding box.
+  const int diagonal[] = {INT_MIN, INT_MAX, INT_MIN + 1};
+  const int reverse[] = {INT_MAX, INT_MIN, INT_MAX - 1};
+  check(GMapPoly::create(diagonal, reverse, 3, true)->get_points_num() == 2,
+        "Parallel edges across the signed coordinate range");
+  const int turn[] = {INT_MAX, INT_MIN, INT_MIN + 1};
+  check(GMapPoly::create(diagonal, turn, 3, true)->get_points_num() == 3,
+        "Unequal products across the signed coordinate range");
+}
+
+void polygon_edits()
+{
+  // A repeated closing vertex removes the first entry. The resulting
+  // rotation is visible both through the getters and in serialized text.
+  const int x[] = {0, 0, 2, 4, 4, 0, 0}, y[] = {0, 0, 0, 0, 5, 5, 0};
+  GP<GMapPoly> closed = GMapPoly::create(x, y, 7);
+  check(closed->get_points_num() == 4 && closed->get_sides_num() == 4 &&
+        std::strstr(closed->print(), "(poly 4 0 4 5 0 5 0 0)"),
+        "Closed polygon keeps its original wrap order");
+
+  GP<GMapPoly> line = GMapPoly::create(x+3, y+3, 3, true);
+  check(line->get_bound_rect() == GRect(0, 0, 5, 6), "Original polygon bounds");
+  line->add_vertex(-1, 0);
+  check(line->get_xmin() == -1, "Appending a vertex updates cached bounds");
+
+  GP<GMapPoly> edit = GMapPoly::create();
+  check(edit->get_bound_rect() == GRect(0, 0, 0, 0), "Empty polygon bounds");
+  edit->add_vertex(0, 0);
+  for (int i = 1; i <= 1024; ++i)
+    {
+      edit->add_vertex(i, 0);
+      edit->add_vertex(i, 0);
+    }
+  edit->add_vertex(5, 0);
+  edit->add_vertex(5, 5);
+  check(edit->get_xmax() == 1025, "Unoptimized polygon bounds");
+  edit->optimize_data();
+  check(edit->get_points_num() == 3 && edit->get_sides_num() == 2 &&
+        edit->get_x(1) == 5 && edit->get_y(1) == 0 &&
+        edit->get_bound_rect() == GRect(0, 0, 6, 6),
+        "Simplify open path in order and refresh its bounds");
+  edit->close_poly();
+  check(edit->get_sides_num() == 3 && edit->is_point_inside(4, 1),
+        "Closing an incrementally built polygon");
+}
+
 void annotation_geometry()
 {
   const int xx[] = {0, 10, 0}, yy[] = {0, 0, 10};
@@ -563,6 +625,8 @@ int main()
     mixed_elements();
     links();
     annotation_geometry();
+    wide_segments();
+    polygon_edits();
     annotation_fields();
     invalid_annotation_options();
     polygon_map();

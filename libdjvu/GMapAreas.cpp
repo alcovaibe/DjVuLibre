@@ -66,6 +66,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -488,8 +489,8 @@ GMapPoly::does_side_cross_rect(const GRect & grect, int side)
    int y1=yy[side], y2=yy[(side+1)%points];
    int xmin=x1<x2 ? x1 : x2;
    int ymin=y1<y2 ? y1 : y2;
-   int xmax=x1+x2-xmin;
-   int ymax=y1+y2-ymin;
+   int xmax=x1<x2 ? x2 : x1;
+   int ymax=y1<y2 ? y2 : y1;
 
    if (xmax<grect.xmin || xmin>grect.xmax ||
        ymax<grect.ymin || ymin>grect.ymax)
@@ -503,41 +504,60 @@ GMapPoly::does_side_cross_rect(const GRect & grect, int side)
 			   x1, y1, x2, y2);
 }
 
+// Return the sign of a*b - c*d. Each factor is the difference of two
+// int coordinates. Products of magnitudes fit uint64_t, but their signed
+// difference need not fit int64_t.
+static int
+compare_products(int64_t a, int64_t b, int64_t c, int64_t d)
+{
+  const auto magnitude = [](int64_t n) -> uint64_t { return n < 0 ? -n : n; };
+  const uint64_t left = magnitude(a) * magnitude(b);
+  const uint64_t right = magnitude(c) * magnitude(d);
+  const bool left_negative = left && ((a < 0) != (b < 0));
+  const bool right_negative = right && ((c < 0) != (d < 0));
+  if (left_negative != right_negative)
+    return left_negative ? -1 : 1;
+  const int order = (left > right) - (left < right);
+  return left_negative ? -order : order;
+}
+
+static int
+side_of_edge(int x, int y, int x1, int y1, int x2, int y2)
+{
+  return compare_products(int64_t(x)-x1, int64_t(y2)-y1,
+                          int64_t(y)-y1, int64_t(x2)-x1);
+}
+
 bool
 GMapPoly::is_projection_on_segment(int x, int y, int x1, int y1, int x2, int y2)
 {
-   int res1=(x-x1)*(x2-x1)+(y-y1)*(y2-y1);
-   int res2=(x-x2)*(x2-x1)+(y-y2)*(y2-y1);
-   return sign(res1)*sign(res2)<=0;
+  const int64_t dx = int64_t(x2)-x1, dy = int64_t(y2)-y1;
+  const int first = compare_products(int64_t(x)-x1, dx, int64_t(y1)-y, dy);
+  const int last = compare_products(int64_t(x)-x2, dx, int64_t(y2)-y, dy);
+  return first * last <= 0;
 }
 
 bool
 GMapPoly::do_segments_intersect(int x11, int y11, int x12, int y12,
-				int x21, int y21, int x22, int y22)
+                                int x21, int y21, int x22, int y22)
 {
-   int res11=(x11-x21)*(y22-y21)-(y11-y21)*(x22-x21);
-   int res12=(x12-x21)*(y22-y21)-(y12-y21)*(x22-x21);
-   int res21=(x21-x11)*(y12-y11)-(y21-y11)*(x12-x11);
-   int res22=(x22-x11)*(y12-y11)-(y22-y11)*(x12-x11);
-   if (!res11 && !res12)
-   {
-      // Segments are on the same line
-      return
-	 is_projection_on_segment(x11, y11, x21, y21, x22, y22) ||
-	 is_projection_on_segment(x12, y12, x21, y21, x22, y22) ||
-	 is_projection_on_segment(x21, y21, x11, y11, x12, y12) ||
-	 is_projection_on_segment(x22, y22, x11, y11, x12, y12);
-   }
-   int sign1=sign(res11)*sign(res12);
-   int sign2=sign(res21)*sign(res22);
-   return sign1<=0 && sign2<=0;
+  const int first = side_of_edge(x11, y11, x21, y21, x22, y22);
+  const int last = side_of_edge(x12, y12, x21, y21, x22, y22);
+  if (!first && !last)
+    return is_projection_on_segment(x11, y11, x21, y21, x22, y22) ||
+           is_projection_on_segment(x12, y12, x21, y21, x22, y22) ||
+           is_projection_on_segment(x21, y21, x11, y11, x12, y12) ||
+           is_projection_on_segment(x22, y22, x11, y11, x12, y12);
+  return first * last <= 0 && side_of_edge(x21, y21, x11, y11, x12, y12) *
+                              side_of_edge(x22, y22, x11, y11, x12, y12) <= 0;
 }
 
 bool
 GMapPoly::are_segments_parallel(int x11, int y11, int x12, int y12,
-				int x21, int y21, int x22, int y22)
+                               int x21, int y21, int x22, int y22)
 {
-   return (x12-x11)*(y22-y21)-(y12-y11)*(x22-x21)==0;
+  return compare_products(int64_t(x12)-x11, int64_t(y22)-y21,
+                          int64_t(y12)-y11, int64_t(x22)-x21) == 0;
 }
 
 char const * const
@@ -558,82 +578,102 @@ GMapPoly::check_data(void)
   return "";
 }
 
+// Skip redundant vertices by writing each retained prefix in place.
+// A span of one compares two points. A span of two compares two edges.
+// The final vertex is handled separately because a repeated closing
+// point removes the *first* vertex, rotating the serialized polygon.
+template<class Copy, class Redundant>
+static int
+compact_vertices(int count, bool open, int span, Copy copy, Redundant redundant)
+{
+  int start = 0;
+  if (count > span + 1)
+    {
+      int next = span;
+      for (int read = span; read < count - 1; ++read)
+        {
+          if (redundant(next - span, next - 1, read))
+            --next;
+          if (next != read)
+            copy(next, read);
+          ++next;
+        }
+      if (next != count - 1)
+        copy(next, count - 1);
+      start = next - span;
+      count = next + 1;
+    }
+
+  // Keep the original wraparound rule at the seam. An open path can
+  // drop a repeated endpoint but never joins its last edge to its first.
+  for (int i = start; i < count - open; ++i)
+    while ((!open || span == 1 || i + span < count) &&
+           redundant(i, (i+1) % count, (i+span) % count))
+      {
+        for (int k = (i+1) % count; k < count - 1; ++k)
+          copy(k, k+1);
+        if (!--count)
+          return 0;
+      }
+  return count;
+}
+
 void
 GMapPoly::optimize_data(void)
 {
-  // Removing segments of length zero
-  int i;
-  for(i=0;i<sides;i++)
+  const auto copy = [this](int dest, int source) {
+    xx[dest] = xx[source];
+    yy[dest] = yy[source];
+  };
+  const int distinct = compact_vertices(points, open, 1, copy, [this](int a, int, int b) {
+    return xx[a] == xx[b] && yy[a] == yy[b];
+  });
+  const int kept = compact_vertices(distinct, open, 2, copy, [this](int a, int b, int c) {
+    return are_segments_parallel(xx[a], yy[a], xx[b], yy[b], xx[b], yy[b], xx[c], yy[c]);
+  });
+  if (kept != points)
     {
-      while(xx[i]==xx[(i+1)%points] && yy[i]==yy[(i+1)%points])
-	{
-	  for(int k=(i+1)%points;k<points-1;k++)
-	    {
-	      xx[k]=xx[k+1]; yy[k]=yy[k+1];
-	    }
-	  points--; sides--;
-	  if (!points) return;
-	}
-    }
-  // Concatenating consequitive parallel segments
-  for(i=0;i<sides;i++)
-    {
-      while(((open && i+1<sides) || !open) &&
-	    are_segments_parallel(xx[i], yy[i],
-				  xx[(i+1)%points], yy[(i+1)%points],
-				  xx[(i+1)%points], yy[(i+1)%points],
-				  xx[(i+2)%points], yy[(i+2)%points]))
-	{
-	  for(int k=(i+1)%points;k<points-1;k++)
-	    {
-	      xx[k]=xx[k+1]; yy[k]=yy[k+1];
-	    }
-	  points--; sides--;
-	  if (!points) return;
-	}
+      points = kept;
+      sides = points - (open && points > 0);
+      clear_bounds();
     }
 }
 
 bool
 GMapPoly::gma_is_point_inside(const int xin, const int yin) const
 {
-   if (open)
-     return false;
+  if (open)
+    return false;
+  int intersections = 0;
+  for (int i = 0; i < points; ++i)
+    {
+      const int before = yy[i];
+      if (before == yin)
+        continue;
+      const int start = i;
+      while (yy[(i+1)%points] == yin)
+        ++i;
+      if (start != i)
+        {
+          // A run of vertices lies on the horizontal ray.
+          const int a = xx[(start+1)%points], b = xx[i%points];
+          if ((a <= xin && xin <= b) || (b <= xin && xin <= a))
+            return true;
+        }
+      const int after = yy[(i+1)%points];
+      if ((before < yin) == (after < yin))
+        continue;
 
-   int xfar=get_xmax()+(get_xmax()-get_xmin());
-
-   int intersections=0;
-   for(int i=0;i<points;i++)
-   {
-      int res1=yy[i]-yin;
-      if (!res1) continue;
-      int res2, isaved=i;
-      while(!(res2=yy[(i+1)%points]-yin)) i++;
-      if (isaved!=i)
-      {
-	 // Some points fell exactly on the line
-	 if ((xx[(isaved+1)%points]-xin)*
-	     (xx[i%points]-xin)<=0)
-	 {
-	    // Test point is exactly on the boundary
-	    return true;
-	 }
-      }
-      if ((res1<0 && res2>0) || (res1>0 && res2<0))
-      {
-	 int x1=xx[i%points], y1=yy[i%points];
-	 int x2=xx[(i+1)%points], y2=yy[(i+1)%points];
-	 int _res1=(xin-x1)*(y2-y1)-(yin-y1)*(x2-x1);
-	 int _res2=(xfar-x1)*(y2-y1)-(yin-y1)*(x2-x1);
-	 if (!_res1 || !_res2)
-	 {
-	    // The point is on this boundary
-	    return true;
-	 }
-	 if (sign(_res1)*sign(_res2)<0) intersections++;
-      }
-   }
-   return (intersections % 2)!=0;
+      // For a crossing edge a point strictly to its right has the sign
+      // of the vertical step. No far endpoint needs to be constructed.
+      const int side = side_of_edge(xin, yin, xx[i%points], yy[i%points],
+                                    xx[(i+1)%points], after);
+      if (!side)
+        return true;
+      if ((side < 0) != (after < yy[i%points]))
+        ++intersections;
+    }
+  return (intersections % 2) != 0;
 }
 
 // Keep private operations out of LLVM-MinGW's automatic DLL exports.
@@ -643,6 +683,8 @@ __attribute__((always_inline))
 inline int
 GMapPoly::Axis::minimum(int count) const
 {
+  if (!count)
+    return 0;
   int low = values[0];
   for (int i = 1; i < count; ++i)
     if (values[i] < low)
@@ -656,11 +698,13 @@ __attribute__((always_inline))
 inline int
 GMapPoly::Axis::upper_bound(int count) const
 {
+  if (!count)
+    return 0;
   int high = values[0];
   for (int i = 1; i < count; ++i)
     if (values[i] > high)
       high = values[i];
-  return high + 1;
+  return high == INT_MAX ? INT_MAX : high + 1;
 }
 
 inline void
@@ -744,17 +788,18 @@ GMapPoly::GMapPoly(const int * _xx, const int * _yy, int _points, bool _open) :
    require_valid_area(check_data());
 }
 
-int      
+int
 GMapPoly::add_vertex(int x, int y)
 {
-    points++;
-    sides=points-(open!=0);
-
-    xx.resize(points-1); yy.resize(points-1);
-    xx[points-1] = x;
-    yy[points-1] = y;
-
-    return points;
+  // Commit the count only when both coordinate arrays have grown.
+  xx.resize(points);
+  yy.resize(points);
+  xx[points] = x;
+  yy[points] = y;
+  ++points;
+  sides = points - open;
+  clear_bounds();
+  return points;
 }
 
 void
@@ -1007,7 +1052,8 @@ GMapRect::gma_is_point_inside(const int x, const int y) const
 GP<GMapArea>
 GMapRect::get_copy(void) const { return new GMapRect(*this); }
 
-GMapPoly::GMapPoly(void) : points(0), sides(0) {}
+// Incremental construction leaves the path open until close_poly().
+GMapPoly::GMapPoly(void) : open(true), points(0), sides(0) {}
 
 void
 GMapPoly::move_vertex(int i, int x, int y)
