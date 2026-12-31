@@ -66,6 +66,9 @@
 #include "TextCodec.h"
 #include "debug.h"
 #include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstring>
 #include <ctype.h>
 #include <memory>
 
@@ -127,24 +130,81 @@ bool is_leaf(const DjVuTXT::Zone &zone)
   return zone.children.isempty();
 }
 
-// Each visit contributes either the text at this level or its descendants.
-// In both cases the output range starts at the old end of the string.
-template<class Collect>
-void append_text(DjVuTXT::Zone &zone, GUTF8String &out, Collect collect)
+char zone_separator(DjVuTXT::ZoneType type)
 {
-  const int start = out.length();
-  collect();
-  zone.text_start = start;
-  zone.text_length = out.length() - start;
+  switch (type)
+    {
+    case DjVuTXT::COLUMN: return DjVuTXT::end_of_column;
+    case DjVuTXT::REGION: return DjVuTXT::end_of_region;
+    case DjVuTXT::PARAGRAPH: return DjVuTXT::end_of_paragraph;
+    case DjVuTXT::LINE: return DjVuTXT::end_of_line;
+    case DjVuTXT::WORD: return ' ';
+    default: return 0;
+    }
 }
 
-void add_separator(DjVuTXT::Zone &zone, GUTF8String &text, char separator)
+// Measure and emit with the same traversal. Only the second pass changes
+// offsets. A separator depends on the last byte actually contributed by
+// this subtree, including any separator added by the final child.
+struct NormalText
 {
-  if (text[zone.text_start+zone.text_length-1] != separator)
+  char *data;
+  int used;
+  char last;
+
+  void append(const char *text, int count)
+  {
+    if (!count)
+      return;
+    if (count > INT_MAX - used)
+      G_THROW( ERR_MSG("DjVuText.corrupt_text") );
+    if (data)
+      std::memcpy(data + used, text, count);
+    used += count;
+    last = text[count-1];
+  }
+};
+
+template<class Clear>
+void normalize_zone(DjVuTXT::Zone &zone, const char *input, NormalText &out, Clear clear)
+{
+  const int start = out.used;
+  if (!zone.text_length)
+    visit_children(zone, [&](DjVuTXT::Zone &child) { normalize_zone(child, input, out, clear); });
+  else
     {
-      text += separator;
-      ++zone.text_length;
+      const char *text = input + zone.text_start;
+      // Match the legacy substring constructor for a negative length.
+      const int limit = zone.text_length < 0 ? INT_MAX : zone.text_length;
+      int count = 0;
+      while (count < limit && text[count])
+        ++count;
+      out.append(text, count);
+      if (out.data)
+        visit_children(zone, clear);
     }
+  const char separator = zone_separator(zone.ztype);
+  if (out.used != start && separator && out.last != separator)
+    out.append(&separator, 1);
+  if (out.data)
+    {
+      zone.text_start = start;
+      zone.text_length = out.used - start;
+    }
+}
+
+template<class Clear>
+void normalize_zones(DjVuTXT::Zone &root, const char *input, GUTF8String &output, Clear clear)
+{
+  const int prefix = output.length();
+  NormalText size = {0, prefix, 0};
+  normalize_zone(root, input, size, clear);
+  // An empty tree still needs its offsets updated.
+  char empty;
+  GUTF8String result = output;
+  NormalText text = {size.used ? result.getbuf(size.used) : &empty, prefix, 0};
+  normalize_zone(root, input, text, clear);
+  output = result;
 }
 
 } // namespace
@@ -176,35 +236,7 @@ DjVuTXT::Zone::cleartext()
 void
 DjVuTXT::Zone::normtext(const char *instr, GUTF8String &outstr)
 {
-  append_text(*this, outstr, [&] {
-    if (text_length == 0)
-      visit_children(*this, [&](Zone &child) { child.normtext(instr, outstr); });
-    else
-      {
-        outstr = outstr + GUTF8String(instr+text_start, text_length);
-        visit_children(*this, [](Zone &child) { child.cleartext(); });
-      }
-  });
-  if (!text_length)
-    return;
-  // Determine standard separator
-  char sep;
-  switch (ztype)
-    {
-    case COLUMN:
-      sep = end_of_column; break;
-    case REGION:
-      sep = end_of_region; break;
-    case PARAGRAPH: 
-      sep = end_of_paragraph; break;
-    case LINE:
-      sep = end_of_line; break;
-    case WORD:
-      sep = ' '; break;
-    default:
-      return;
-    }
-  add_separator(*this, outstr, sep);
+  normalize_zones(*this, instr, outstr, [](Zone &child) { child.cleartext(); });
 }
 
 unsigned int 
@@ -510,10 +542,27 @@ DjVuTXT::decode(const GP<ByteStream> &gbs)
                      [&](int size) { page_zone.decode(gbs, size); });
 }
 
-GP<DjVuTXT> 
+// Keep the original value copy (including its DLL constructor). The
+// non-owning links in the copied list still point into the source tree.
+template<class SetParent>
+static void
+relink_children(DjVuTXT::Zone &parent, SetParent set_parent)
+{
+  visit_children(parent, [&](DjVuTXT::Zone &child) {
+    set_parent(child, &parent);
+    relink_children(child, set_parent);
+  });
+}
+
+GP<DjVuTXT>
 DjVuTXT::copy(void) const
 {
-  return new DjVuTXT(*this);
+  GP<DjVuTXT> result = new DjVuTXT(*this);
+  result->page_zone.zone_parent = nullptr;
+  relink_children(result->page_zone, [](Zone &child, const Zone *parent) {
+    child.zone_parent = parent;
+  });
+  return result;
 }
 
 
@@ -827,16 +876,7 @@ DjVuText::copy(void) const
    return text;
 }
 
-static GUTF8String
-indent ( int spaces)
-{
-  GUTF8String ret;
-  for( int i = 0 ; i < spaces ; i++ )
-    ret += ' ';
-  return ret;
-}
-
-static const char *tags[8]=
+static const char *const tags[] =
 { 0,
   "HIDDENTEXT",
   "PAGECOLUMN",
@@ -845,85 +885,37 @@ static const char *tags[8]=
   "LINE",
   "WORD",
   "CHARACTER" };
-static const int tags_size=sizeof(tags)/sizeof(const char *);
 
+// Keep characters inline and indent only the opening tag of a word.
+// At most 14 spaces, a ten-byte tag name and four signed coordinates
+// fit here without allocating intermediate strings or a format buffer.
 static GUTF8String
-start_tag(const DjVuTXT::ZoneType zone)
+start_tag(int layer, const GRect *bounds = 0, int height = 0)
 {
-  GUTF8String retval;
-  if((tags_size > (int)zone)&&((int)zone > 0))
-  {
-    switch (zone)
-    {
-      case DjVuTXT::CHARACTER:
-        retval="<"+GUTF8String(tags[zone])+">";
-        break;
-      case DjVuTXT::WORD:
-        retval=indent(2*(int)zone+2)+"<"+tags[zone]+">";
-        break;
-      default:
-        retval=indent(2*(int)zone+2)+"<"+tags[zone]+">\n";
-        break;
-    }
-  }
-  return retval;
+  if (layer < DjVuTXT::PAGE || layer > DjVuTXT::CHARACTER)
+    return GUTF8String();
+  const int spaces = layer == DjVuTXT::CHARACTER ? 0 : 2*layer + 2;
+  const char *newline = layer < DjVuTXT::WORD ? "\n" : "";
+  char tag[128];
+  if (bounds)
+    std::snprintf(tag, sizeof(tag), "%*s<%s coords=\"%d,%lld,%d,%lld\">%s",
+                  spaces, "", tags[layer], bounds->xmin, height-1LL-bounds->ymin,
+                  bounds->xmax, height-1LL-bounds->ymax, newline);
+  else
+    std::snprintf(tag, sizeof(tag), "%*s<%s>%s", spaces, "", tags[layer], newline);
+  return GUTF8String(tag);
 }
 
 static GUTF8String
-start_tag(const DjVuTXT::ZoneType zone, const GUTF8String &attributes)
+end_tag(int layer)
 {
-  GUTF8String retval;
-  if((tags_size > (int)zone)&&((int)zone > 0))
-  {
-    switch (zone)
-    {
-      case DjVuTXT::CHARACTER:
-        retval="<"+GUTF8String(tags[zone])+" "+attributes+">";
-        break;
-      case DjVuTXT::WORD:
-        retval=indent(2*(int)zone+2)+"<"+tags[zone]+" "+attributes+">";
-        break;
-      default:
-        retval=indent(2*(int)zone+2)+"<"+tags[zone]+" "+attributes+">\n";
-        break;
-    }
-  }
-  return retval;
-}
-
-static inline GUTF8String
-start_tag(const int layer)
-{
-  return start_tag((const DjVuTXT::ZoneType)layer);
-}
-
-
-static GUTF8String
-end_tag(const DjVuTXT::ZoneType zone)
-{
-  GUTF8String retval;
-  if((tags_size > (int)zone)&&((int)zone >= 0))
-  {
-    switch (zone)
-    {
-      case DjVuTXT::CHARACTER:
-        retval="</"+GUTF8String(tags[zone])+">";
-        break;
-      case DjVuTXT::WORD:
-        retval="</"+GUTF8String(tags[zone])+">\n";
-        break;
-      default:
-        retval=indent(2*(int)zone+2)+"</"+tags[zone]+">\n";
-        break;
-    }
-  }
-  return retval;
-}
-
-static inline GUTF8String
-end_tag(const int layer)
-{
-  return end_tag((const DjVuTXT::ZoneType)layer);
+  if (layer < DjVuTXT::PAGE || layer > DjVuTXT::CHARACTER)
+    return GUTF8String();
+  const int spaces = layer < DjVuTXT::WORD ? 2*layer + 2 : 0;
+  const char *newline = layer == DjVuTXT::CHARACTER ? "" : "\n";
+  char tag[64];
+  std::snprintf(tag, sizeof(tag), "%*s</%s>%s", spaces, "", tags[layer], newline);
+  return GUTF8String(tag);
 }
 
 static GUTF8String
@@ -997,20 +989,11 @@ writeText( ByteStream & str_out,
             const DjVuTXT::Zone &zone,
             const int WindowHeight )
 {
-//  DEBUG_MSG( "--zonetype=" << zone.ztype << "\n" );
-
-  const GUTF8String xindent(indent( 2 * zone.ztype + 2 ));
-  GPosition pos=zone.children;
-  // Build attribute string
-  if( ! pos )
+  if (is_leaf(zone))
   {
-    GUTF8String coords;
-    coords.format("coords=\"%d,%d,%d,%d\"",
-      zone.rect.xmin, WindowHeight - 1 - zone.rect.ymin,
-      zone.rect.xmax, WindowHeight - 1 - zone.rect.ymax);
     const int start=zone.text_start;
     const int end=textUTF8.firstEndSpace(start,zone.text_length);
-    str_out.writestring(start_tag(zone.ztype,coords));
+    str_out.writestring(start_tag(zone.ztype, &zone.rect, WindowHeight));
     str_out.writestring(escapeXMLText(textUTF8.substr(start,end-start)));
     str_out.writestring(end_tag(zone.ztype));
   } else

@@ -8,6 +8,7 @@
 #include "IFFByteStream.h"
 #include "ddjvuapi.h"
 #include "miniexp.h"
+#include <climits>
 #include <cstdio>
 #include <cstring>
 
@@ -245,6 +246,138 @@ void text_selection(bool vertical)
         "selection outside text resets the result");
 }
 
+void normalized_text()
+{
+  GP<DjVuTXT> page = DjVuTXT::create();
+  page->textUTF8 = "A \303\251Z";
+  auto &root = page->page_zone;
+  auto *column = root.append_child();
+  column->ztype = DjVuTXT::COLUMN;
+  auto *region = column->append_child();
+  region->ztype = DjVuTXT::REGION;
+  auto *paragraph = region->append_child();
+  paragraph->ztype = DjVuTXT::PARAGRAPH;
+  auto *line = paragraph->append_child();
+  line->ztype = DjVuTXT::LINE;
+  auto *first = line->append_child();
+  first->ztype = DjVuTXT::WORD;
+  first->text_start = 2;
+  first->text_length = 2;
+  auto *hidden = first->append_child();
+  hidden->ztype = DjVuTXT::CHARACTER;
+  hidden->text_start = 4;
+  hidden->text_length = 1;
+  auto *second = line->append_child();
+  second->ztype = DjVuTXT::WORD;
+  second->text_length = 2;
+  auto *empty = line->append_child();
+  empty->ztype = DjVuTXT::WORD;
+
+  page->normalize_text();
+  check(page->textUTF8 == "\303\251 A \n\037\035\013" &&
+        root.text_start == 0 && root.text_length == 9 &&
+        column->text_length == 9 && region->text_length == 8 &&
+        paragraph->text_length == 7 && line->text_length == 6,
+        "reorder UTF-8 bytes and append separators once per level");
+  check(first->text_start == 0 && first->text_length == 3 &&
+        second->text_start == 3 && second->text_length == 2 &&
+        empty->text_start == 5 && !empty->text_length &&
+        !hidden->text_start && !hidden->text_length,
+        "word byte ranges, empty zones and descendants of an explicit range");
+  page->normalize_text();
+  check(page->textUTF8 == "\303\251 A \n\037\035\013" && !column->text_length &&
+        !line->text_length && !second->text_start,
+        "a normalized page supplies its own text on the next pass");
+
+  root.text_start = 3;
+  root.text_length = -1;
+  page->normalize_text();
+  check(page->textUTF8 == "A \n\037\035\013" && !root.text_start && root.text_length == 6,
+        "negative length takes the rest of the source");
+  page->textUTF8 = "";
+  root.text_start = 0;
+  root.text_length = 0;
+  page->normalize_text();
+  check(!page->textUTF8.length() && !root.text_length && !empty->text_start,
+        "an empty tree produces no separators");
+}
+
+void copied_text()
+{
+  GP<DjVuText> source = DjVuText::create();
+  source->txt = DjVuTXT::create();
+  source->txt->textUTF8 = "XY";
+  auto &root = source->txt->page_zone;
+  root.rect = GRect(0,0,100,100);
+  root.text_length = 2;
+  auto *line = root.append_child();
+  line->ztype = DjVuTXT::LINE;
+  line->rect = GRect(0,10,90,20);
+  line->text_length = 2;
+  for (int i = 0; i != 2; ++i)
+    {
+      auto *word = line->append_child();
+      word->ztype = DjVuTXT::WORD;
+      word->rect = GRect(10*i,15,8,7);
+      word->text_start = i;
+      word->text_length = 1;
+    }
+
+  const auto copy = source->copy();
+  const auto &new_root = copy->txt->page_zone;
+  const auto &new_line = new_root.children[new_root.children.firstpos()];
+  check(!new_root.get_parent() && new_line.get_parent() == &new_root,
+        "copied line belongs to the new page");
+  check(new_line.children.size() == 2, "copy includes all words");
+  for (GPosition pos = new_line.children; pos; ++pos)
+    check(new_line.children[pos].get_parent() == &new_line,
+          "copied word belongs to the new line");
+  line->rect = GRect(0,0,20,90);
+  source = 0;
+  GUTF8String text;
+  const auto boxes = copy->txt->find_text_with_rect(GRect(11,16,2,2), text, 0);
+  check(text == "Y" && boxes.size() == 1 && boxes[boxes] == GRect(10,10,8,20),
+        "copied selection uses its own line after releasing the source");
+}
+
+void text_xml()
+{
+  GP<DjVuTXT> page = DjVuTXT::create();
+  check(page->get_xmlText(100) == "    <HIDDENTEXT>\n    </HIDDENTEXT>\n",
+        "empty hidden text");
+  page->textUTF8 = "A&\1B";
+  auto &root = page->page_zone;
+  root.rect = GRect(0,0,100,100);
+  root.text_length = 4;
+  auto *word = root.append_child();
+  word->ztype = DjVuTXT::WORD;
+  word->text_length = 4;
+  word->rect = GRect(-2,3,7,9);
+  auto *letter = root.append_child();
+  letter->ztype = DjVuTXT::CHARACTER;
+  letter->text_start = 3;
+  letter->text_length = 1;
+  letter->rect = GRect(3,4,8,2);
+  auto *line = root.append_child();
+  line->ztype = DjVuTXT::LINE;
+  line->text_length = 1;
+  line->rect = letter->rect;
+  check(page->get_xmlText(100) ==
+        "    <HIDDENTEXT>\n      <PAGECOLUMN>\n        <REGION>\n"
+        "          <PARAGRAPH>\n            <LINE>\n"
+        "              <WORD coords=\"-2,96,5,87\">A&amp; B</WORD>\n"
+        "              <WORD><CHARACTER coords=\"3,95,11,93\">B</CHARACTER></WORD>\n"
+        "            </LINE>\n            <LINE coords=\"3,95,11,93\">\n"
+        "A            </LINE>\n          </PARAGRAPH>\n        </REGION>\n"
+        "      </PAGECOLUMN>\n    </HIDDENTEXT>\n",
+        "mixed OCR levels preserve whitespace, escaping and signed coordinates");
+  check(page->textUTF8 == "A&\1B", "XML export leaves OCR bytes untouched");
+  word->rect = GRect(INT_MIN,INT_MIN,10,9);
+  check(std::strstr(page->get_xmlText(INT_MAX),
+        "coords=\"-2147483648,4294967294,-2147483638,4294967285\""),
+        "flipped XML coordinates use wide subtraction");
+}
+
 void selection_order()
 {
   GP<DjVuTXT> page = DjVuTXT::create();
@@ -341,6 +474,9 @@ int main()
     mixed_page(true);
     text_selection(false);
     text_selection(true);
+    normalized_text();
+    copied_text();
+    text_xml();
     selection_order();
     duplicate_text(false);
     duplicate_text(true);
