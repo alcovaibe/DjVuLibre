@@ -266,6 +266,35 @@ void expressions()
         "read the expression after a malformed string");
 }
 
+void xml_index_access()
+{
+  const auto root = lt_XMLTags::create("root");
+  const auto first = lt_XMLTags::create("item id='a'");
+  root->addtag(first);
+  const GUTF8String name("item");
+  const GPosition position = root->contains(name);
+  check(position, "XML position for existing child");
+  const auto &children = (*root)[position];
+  const auto snapshot = root->get_Tags("item");
+  check(&children == &(*root)[name] && &children == &root->get_allTags()[position],
+        "XML index by name and position shares the original list");
+  root->addtag(lt_XMLTags::create("item id='b'"));
+  check(children.size() == 2 && children[children.firstpos()] == first && snapshot.size() == 1,
+        "XML borrowed list tracks appends while snapshot stays unchanged");
+#if GCONTAINER_BOUNDS_CHECK
+  bool rejected = false;
+  try { (void)(*root)[GUTF8String("missing")]; }
+  catch (const GException &ex) {
+    rejected = std::strstr(ex.get_cause(), "GContainer.cannot_add") != nullptr;
+  }
+  check(rejected && !root->contains("missing"), "XML missing key throws without insertion");
+  rejected = false;
+  try { (void)(*root)[GPosition()]; }
+  catch (const GException &) { rejected = true; }
+  check(rejected, "XML invalid child position");
+#endif
+}
+
 void mixed_xml_content()
 {
   const char xml[] = "<p>A<i/>B<b/>C<i/>D</p>";
@@ -331,6 +360,38 @@ void catalogue_entries()
   check(messages.LookUp(ERR_MSG("title") "\titem") == "9 & item",
         "escaped value and message number survive XML serialization");
   check(messages.LookUp(ERR_MSG("plain")) == "A & B", "catalogue text without a value attribute");
+}
+
+void catalogue_retry()
+{
+  struct CatalogueProbe : DjVuMessageLite
+  {
+    static int pending() { return getByteStream().size(); }
+  };
+  auto first = ByteStream::create();
+  const char broken[] = "<ROOT><CHILD></ROOT>";
+  first->writall(broken, sizeof(broken)-1);
+  first->seek(0);
+  const char last[] = "<ROOT><BODY><MESSAGE name=\"retry\" value=\"last\"/></BODY></ROOT>";
+  DjVuMessageLite::AddByteStreamLater(first);
+  DjVuMessageLite::AddByteStreamLater(ByteStream::create(last, sizeof(last)-1));
+  bool failed = false;
+  G_TRY {
+    DjVuMessageLite::create_lite();
+  } G_CATCH(ex) {
+    failed = std::strstr(ex.get_cause(), "XMLTags.unmatched_end") != nullptr;
+  } G_ENDCATCH;
+  check(failed && CatalogueProbe::pending() == 2, "Keep failed catalogue and its successor");
+
+  const char repaired[] = "<ROOT><BODY><MESSAGE name=\"retry\" value=\"first\"/>"
+                          "<MESSAGE name=\"repair\" value=\"loaded\"/></BODY></ROOT>";
+  first->seek(0);
+  first->writall(repaired, sizeof(repaired)-1);
+  first->seek(0);
+  const auto &messages = DjVuMessageLite::create_lite();
+  check(!CatalogueProbe::pending() &&
+        messages.LookUp("\n" ERR_MSG("repair") "\n\n" ERR_MSG("retry") "\n") ==
+        "\nloaded\n\nlast\n", "Retry catalogues in order and preserve line breaks");
 }
 
 void message_fields()
@@ -621,6 +682,8 @@ int main()
     expressions();
     message_fields();
     catalogue_entries();
+    catalogue_retry();
+    xml_index_access();
     mixed_xml_content();
     mixed_elements();
     links();

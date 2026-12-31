@@ -201,7 +201,9 @@ def check_layout(baseline, build):
     )}
     # Palette ownership now instantiates the map traits from a header.
     # Factory only dispatches constructors and has no instances in an image.
+    # ChildIndex is a temporary view. Check its layout separately below.
     helpers = {"Class DJVU::IW44Image::Factory",
+               "Class DJVU::xml_tags_detail::ChildIndex",
                "Class DJVU::GCont::NormTraits<DJVU::GCont::MapNode<int, int> >"}
     tables, classes = layout(baseline, "c++98")
     added = (storage | helpers) - {entry[0] for entry in classes}
@@ -318,6 +320,15 @@ void append(DjVuANT &annotation, GMapArea *area)
   GP<GMapArea> entry;
   entry = area;
   annotation.map_areas.append(entry);
+}
+"""),
+            ("XMLTags", """
+using Index = xml_tags_detail::ChildIndex;
+static_assert(sizeof(Index) == sizeof(void *), "Child index owns extra storage");
+static_assert(alignof(Index) == alignof(void *), "Child index alignment");
+const GPList<lt_XMLTags> &by_name(const lt_XMLTags &tags, const GUTF8String &key)
+{
+  return tags[tags.contains(key)];
 }
 """),
             ("DjVuMessageLite", """

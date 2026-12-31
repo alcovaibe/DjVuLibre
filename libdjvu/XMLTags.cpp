@@ -328,20 +328,13 @@ lt_XMLTags::init(XMLByteStream &xmlbs)
   read_elements(xmlbs, *this, name, args);
 }
 
-// A lookup never creates an index entry. Internal traversals borrow the
-// existing list, whereas get_Tags returns an independent snapshot.
-static const GPList<lt_XMLTags> *
-find_children(const lt_XMLTags &parent, const GUTF8String &name)
-{
-  const auto &index = parent.get_allTags();
-  const GPosition pos = index.contains(name);
-  return pos ? &index[pos] : nullptr;
-}
-
+// Public callers get a snapshot. Internal traversal borrows the same
+// named list for the duration of the parent's lifetime.
 GPList<lt_XMLTags>
 lt_XMLTags::get_Tags(char const tagname[]) const
 {
-  if (const auto *children = find_children(*this, tagname))
+  const xml_tags_detail::ChildIndex index(*this);
+  if (const auto *children = index.find(tagname))
     return *children;
   return GPList<lt_XMLTags>();
 }
@@ -374,7 +367,8 @@ index_parents(const GPList<lt_XMLTags> &list, const GUTF8String &tagname,
       const GP<lt_XMLTags> &parent = list[pos];
       if (!parent)
         continue;
-      if (const auto *children = find_children(*parent, tagname))
+      const xml_tags_detail::ChildIndex tags(*parent);
+      if (const auto *children = tags.find(tagname))
         index_children(*children, attribute, index);
     }
 }

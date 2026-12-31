@@ -171,6 +171,33 @@ lt_XMLTags::create(XMLByteStream &xmlbs)
 }
 
 namespace xml_tags_detail {
+// A read-only view over the parent's original child lists. A required lookup
+// keeps the container's checks for both names and positions. An optional
+// lookup skips missing names without inserting an empty list.
+class ChildIndex
+{
+  const GMap<GUTF8String,GPList<lt_XMLTags> > &index;
+public:
+  explicit ChildIndex(const lt_XMLTags &parent) : index(parent.get_allTags()) {}
+
+  GPosition position(const GUTF8String &name) const
+  {
+    return index.contains(name);
+  }
+
+  template<class Key>
+  const GPList<lt_XMLTags> &at(const Key &key) const
+  {
+    return index[key];
+  }
+
+  const GPList<lt_XMLTags> *find(const GUTF8String &name) const
+  {
+    const GPosition pos = position(name);
+    return pos ? &at(pos) : nullptr;
+  }
+};
+
 // A child appears in both document order and the list for its name.
 inline void append_child(GList<lt_XMLContents> &content,
                          GMap<GUTF8String,GPList<lt_XMLTags> > &index,
@@ -230,19 +257,19 @@ lt_XMLTags::get_allTags(void) const { return allTags; }
 inline GPosition
 lt_XMLTags::contains(GUTF8String name) const
 {
-  return allTags.contains(name);
+  return xml_tags_detail::ChildIndex(*this).position(name);
 }
 
 inline const GPList<lt_XMLTags> &
 lt_XMLTags::operator [] (const GUTF8String name) const
 {
-  return allTags[name];
+  return xml_tags_detail::ChildIndex(*this).at(name);
 }
 
 inline const GPList<lt_XMLTags> &
 lt_XMLTags::operator [] (const GPosition &pos) const
 {
-  return allTags[pos];
+  return xml_tags_detail::ChildIndex(*this).at(pos);
 }
 
 

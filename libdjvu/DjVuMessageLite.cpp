@@ -128,40 +128,33 @@ static const char bodystring[]="BODY";
 static const char messagestring[]="MESSAGE";
 
 namespace {
-struct PendingCatalogues
-{
-  GPList<ByteStream> &streams;
-
-  void defer(const GP<ByteStream> &stream)
-  {
-    streams.append(stream);
-  }
-
-  // Keep the head pending until its entries have been loaded. The
-  // next iteration also sees any streams queued during the callback.
-  template<class Load>
-  void drain(Load load)
-  {
-    while (GPosition pos = streams.firstpos())
-      {
-        load(streams[pos]);
-        streams.del(pos);
-      }
-  }
-};
-
-PendingCatalogues &pending_catalogues()
+// The protected accessor and the deferred loader share one FIFO.
+// An explicit argument enqueues a stream, even if its GP is empty.
+GPList<ByteStream> &pending_catalogues(const GP<ByteStream> *addition = nullptr)
 {
   static GPList<ByteStream> streams;
-  static PendingCatalogues queue{streams};
-  return queue;
+  if (addition)
+    streams.append(*addition);
+  return streams;
+}
+
+// Remove the head only after successful parsing. Fetch the next head
+// afresh so that streams queued during the callback are included.
+template<class Load>
+void load_pending_catalogues(GPList<ByteStream> &streams, Load load)
+{
+  while (GPosition pos = streams.firstpos())
+    {
+      load(streams[pos]);
+      streams.del(pos);
+    }
 }
 }
 
 GPList<ByteStream> &
 DjVuMessageLite::getByteStream(void)
 {
-  return pending_catalogues().streams;
+  return pending_catalogues();
 }
 
 GP<DjVuMessageLite> &
@@ -178,7 +171,7 @@ DjVuMessageLite::getDjVuMessageLite(void)
 void
 DjVuMessageLite::AddByteStreamLater(const GP<ByteStream> &bs)
 {
-  pending_catalogues().defer(bs);
+  pending_catalogues(&bs);
 }
 
 const DjVuMessageLite &
@@ -187,7 +180,7 @@ DjVuMessageLite::create_lite(void)
   GP<DjVuMessageLite> &message = getDjVuMessageLite();
   if (!message)
     message = new DjVuMessageLite;
-  pending_catalogues().drain([&](const GP<ByteStream> &stream) {
+  load_pending_catalogues(getByteStream(), [&](const GP<ByteStream> &stream) {
     message->AddByteStream(stream);
   });
   return *message;
