@@ -5,6 +5,7 @@
 #include "ByteStream.h"
 #include "DjVuImage.h"
 #include <string.h>
+#include <thread>
 
 static GP<ByteStream>
 xml(const char *text)
@@ -15,9 +16,9 @@ xml(const char *text)
 static GP<ByteStream>
 recognize(void *arg, const GUTF8String &value, const GP<DjVuImage> &image)
 {
+  if (!arg || !image)
+    G_THROW("Missing OCR context or input image");
   ++*static_cast<int *>(arg);
-  if (!image)
-    G_THROW("Missing OCR input image");
   if (value == "empty")
     return ByteStream::create();
   if (value != "yes")
@@ -45,17 +46,59 @@ static const char retain_text[] =
   "<PARAM name=\"OCR\" value=\"empty\"/>"
   "</OBJECT></BODY></DjVuXML>";
 
+struct CallbackState
+{
+  int first_calls;
+  int next_calls;
+};
+
+static GP<ByteStream>
+change_callback(void *arg, const GUTF8String &value, const GP<DjVuImage> &image)
+{
+  if (!arg || !image || value != "empty")
+    G_THROW("Unexpected initial OCR request");
+  CallbackState &state=*static_cast<CallbackState *>(arg);
+  ++state.first_calls;
+  // A reentrant lock would allow a same-thread update even if the parser
+  // accidentally held its registry lock while calling us.
+  std::thread replace(lt_XMLParser::setOCRcallback,&state.next_calls,recognize);
+  replace.join();
+  return 0;
+}
+
+static void
+check_callback_updates(GURL &discard, CallbackState &state)
+{
+  // Both old and new sessions should observe the current callback and context.
+  GP<lt_XMLParser> before=lt_XMLParser::create();
+  lt_XMLParser::setOCRcallback(&state,change_callback);
+  GP<lt_XMLParser> after=lt_XMLParser::create();
+  before->parse(xml(retain_text),&discard);
+  after->parse(*lt_XMLTags::create(xml(replace_text)),&discard);
+  if (state.first_calls != 1 || state.next_calls != 1)
+    G_THROW("OCR replacement was not shared between parsers");
+  lt_XMLParser::setOCRcallback(0,0);
+  before->parse(xml(replace_text),&discard);
+  after->parse(xml(retain_text),&discard);
+  if (state.first_calls != 1 || state.next_calls != 1)
+    G_THROW("OCR ran after callback removal");
+  before->empty();
+  after->empty();
+}
+
 int
 main(int argc, char **argv)
 {
   if (argc != 4)
     return 2;
   int calls=0;
+  CallbackState state={0,0};
   G_TRY
     {
       GURL replace=GURL::Filename::UTF8(argv[1]);
       GURL retain=GURL::Filename::UTF8(argv[2]);
       GURL discard=GURL::Filename::UTF8(argv[3]);
+      check_callback_updates(discard,state);
       GP<lt_XMLParser> parser=lt_XMLParser::create();
       lt_XMLParser::setOCRcallback(&calls,recognize);
       parser->parse(xml(first),&discard);

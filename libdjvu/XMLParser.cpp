@@ -136,17 +136,40 @@ private:
   XMLImportSession session;
 };
 
-static GP<ByteStream>
-OCRcallback(
-  void * const xarg,
-  lt_XMLParser::mapOCRcallback * const xcallback,
-  const GUTF8String &value=GUTF8String(),
-  const GP<DjVuImage> &image=0 );
-
-static inline GP<ByteStream>
-OCRcallback(const GUTF8String &value, const GP<DjVuImage> &image)
+namespace {
+// Registration is shared across all XML sessions. Copy the pair together,
+// then release the lock before creating the image or calling client code.
+struct OCRHandler
 {
-  return OCRcallback(0,0,value,image);
+  void *arg;
+  lt_XMLParser::mapOCRcallback *callback;
+};
+
+struct OCRRegistry
+{
+  GCriticalSection lock;
+  OCRHandler handler={nullptr,nullptr};
+};
+
+OCRRegistry &ocr_registry()
+{
+  static OCRRegistry registry;
+  return registry;
+}
+
+void set_ocr_handler(void *arg, lt_XMLParser::mapOCRcallback *callback)
+{
+  OCRRegistry &registry=ocr_registry();
+  GCriticalSectionLock lock(&registry.lock);
+  registry.handler={arg,callback};
+}
+
+OCRHandler current_ocr_handler()
+{
+  OCRRegistry &registry=ocr_registry();
+  GCriticalSectionLock lock(&registry.lock);
+  return registry.handler;
+}
 }
 
 lt_XMLParser::lt_XMLParser() {}
@@ -782,7 +805,10 @@ ocr_text_tags(const GUTF8String &value, const GP<DjVuFile> &file)
 {
   if (!value.length() || value.downcase() == "false")
     return 0;
-  const GP<ByteStream> bs=OCRcallback(value,DjVuImage::create(file));
+  const OCRHandler handler=current_ocr_handler();
+  if (!handler.callback)
+    return 0;
+  const GP<ByteStream> bs=handler.callback(handler.arg,value,DjVuImage::create(file));
   if (bs && bs->size())
     return lt_XMLTags::create(bs);
   return 0;
@@ -915,34 +941,12 @@ lt_XMLParser::Impl::parse(const lt_XMLTags &tags, GURL *pdjvufile)
   import_objects(session,tags,pdjvufile);
 }
 
-static GP<ByteStream>
-OCRcallback(
-  void * const xarg,
-  lt_XMLParser::mapOCRcallback * const xcallback,
-  const GUTF8String &value,
-  const GP<DjVuImage> &image )
-{
-  GP<ByteStream> retval;
-  static void *arg=0;
-  static lt_XMLParser::mapOCRcallback *callback=0;
-  if(image)
-  {
-    if(callback)
-      retval=callback(arg,value,image);
-  }else
-  {
-    arg=xarg;
-    callback=xcallback;
-  }
-  return retval;
-}
-
 void
 lt_XMLParser::setOCRcallback(
   void * const arg,
   mapOCRcallback * const callback)
 {
-  ::OCRcallback(arg,callback);
+  set_ocr_handler(arg,callback);
 }
 
 

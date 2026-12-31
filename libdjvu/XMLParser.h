@@ -105,7 +105,10 @@ public:
   /// erase.
   virtual void empty(void) = 0;
 
-  // helper function for args
+  /** Set the OCR callback for all parsers, including existing instances.
+      A null callback disables OCR. A callback can replace itself. Changes
+      do not wait for outstanding OCR requests. The caller must keep the
+      callback and its argument valid until those requests have finished. */
   static void setOCRcallback(
     void * const arg,mapOCRcallback * const );
 };
