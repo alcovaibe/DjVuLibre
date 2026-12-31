@@ -333,7 +333,6 @@ private:
     GArray<JB2Shape> shapes;
     GTArray<LibRect> boxes;
     int size() const { return shapes.size(); }
-    void reset() { shapes.empty(); }
     int append(const JB2Shape &shape, int inherited);
   } local;
   void get_bounding_box(int shapeno, LibRect &dest);

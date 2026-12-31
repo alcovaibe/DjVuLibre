@@ -589,6 +589,82 @@ void shared_dictionary()
         "Inherited and local shape samples");
 }
 
+void reset_dictionary()
+{
+  // Decoding caches the ink bounds, including the blank left and bottom
+  // margins of this glyph. A new glyph can reuse its index after init().
+  JB2Shape glyph = {};
+  glyph.parent = -1;
+  glyph.bits = GBitmap::create(6, 8);
+  for (int y = 1; y < 5; ++y)
+    for (int x = 2; x < 7; ++x)
+      (*glyph.bits)[y][x] = 1;
+  GP<JB2Dict> initial = JB2Dict::create();
+  initial->add_shape(glyph);
+  GP<ByteStream> dictionary = ByteStream::create();
+  initial->encode(dictionary);
+  dictionary->seek(0);
+  GP<JB2Dict> reused = JB2Dict::create();
+  reused->decode(dictionary);
+  reused->init();
+
+  glyph.bits = GBitmap::create(4, 5);
+  glyph.bits->fill(1);
+  GP<JB2Dict> fresh = JB2Dict::create();
+  fresh->add_shape(glyph);
+  check(reused->add_shape(glyph) == 0, "Reset JB2 dictionary numbering");
+  GP<JB2Image> page = JB2Image::create();
+  page->set_dimension(40, 20);
+  page->set_inherited_dict(fresh);
+  page->add_blit({9, 7, 0});
+  GP<ByteStream> data = ByteStream::create();
+  page->encode(data);
+  data->seek(0);
+  GP<JB2Image> decoded = JB2Image::create();
+  decoded->decode(data, inherited_dictionary, &reused);
+  check(decoded->get_blit_count() == 1 && decoded->get_blit(0)->left == 9 &&
+        decoded->get_blit(0)->bottom == 7, "Reset JB2 dictionary ink bounds");
+}
+
+void refined_shape(bool shared)
+{
+  GP<JB2Image> page = JB2Image::create();
+  page->set_dimension(24, 16);
+  JB2Shape shape = {};
+  shape.parent = -1;
+  shape.bits = GBitmap::create(6, 7);
+  for (int y = 0; y < 6; ++y)
+    for (int x = 0; x < 7; ++x)
+      (*shape.bits)[y][x] = x == y || x == 6-y;
+  if (shared)
+    shape.bits->share();
+  page->add_shape(shape);
+  shape.parent = 0;
+  shape.bits = GBitmap::create(*shape.bits);
+  (*shape.bits)[2][3] = 1;
+  page->add_shape(shape);
+  page->add_blit({2, 3, 0});
+  page->add_blit({11, 4, 1});
+  GP<ByteStream> data = ByteStream::create();
+  page->encode(data);
+  // Encoded by 19e08e1 with both shared and unshared parent bitmaps.
+  check_stream(data, "\x85\xad\x5a\x51\x11\x59\xf2\xbf\x0f\x36"
+                     "\x4b\x62\xef\x3e\x4c\xfd\x49\x07\x8d", "JB2 refinement bytes");
+  data->seek(0);
+  GP<JB2Image> decoded = JB2Image::create();
+  decoded->decode(data);
+  check(decoded->get_shape_count() == 2 && decoded->get_shape(1).parent == 0,
+        "JB2 refinement parent");
+  for (int n = 0; n < 2; ++n)
+    {
+      const GBitmap &expected = *page->get_shape(n).bits;
+      const GBitmap &actual = *decoded->get_shape(n).bits;
+      check(actual.columns() == 7 && actual.rows() == 6, "JB2 refinement dimensions");
+      for (int y = 0; y < 6; ++y)
+        check(!std::memcmp(expected[y], actual[y], 7), "JB2 refinement pixels");
+    }
+}
+
 void jb2(bool inset)
 {
   GP<JB2Image> image = JB2Image::create();
@@ -720,6 +796,9 @@ int main()
       jb2(true);
       jb2_storage();
       shared_dictionary();
+      refined_shape(false);
+      refined_shape(true);
+      reset_dictionary();
       iw44_reference();
       iw44(5, 3);
       iw44(32, 32);

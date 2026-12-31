@@ -88,15 +88,16 @@ JB2Dict::JB2Dict()
 {
 }
 
-void
-JB2Dict::init()
+namespace {
+// A cached box is meaningful only for the decoded shape at the same
+// index. Retire both arrays together before reusing a dictionary.
+template<class Storage>
+void clear_local_shapes(Storage &local)
 {
-  inherited_shapes = 0;
-  inherited_dict = 0;
-  local.reset();
+  local.shapes.empty();
+  local.boxes.empty();
 }
 
-namespace {
 // An inherited prefix can itself contain another dictionary. Keep the
 // local array's const qualification when resolving either accessor.
 template<class Shapes>
@@ -120,6 +121,14 @@ void visit_bitmaps(const JB2Dict &dict, int first, Visit visit)
     visit(dict.get_shape(i).bits);
 }
 } // namespace
+
+void
+JB2Dict::init()
+{
+  inherited_shapes = 0;
+  inherited_dict = 0;
+  clear_local_shapes(local);
+}
 
 JB2Shape &
 JB2Dict::get_shape(const int shapeno)
@@ -912,18 +921,27 @@ JB2Dict::JB2Codec::code_relative_mark_size(GBitmap &bm, int cw, int ch, int bord
 
 
 
-// CODE BITMAP DIRECTLY
-
-void 
-JB2Dict::JB2Codec::code_bitmap_directly (GBitmap &bm)
+// A shared parent needs an independent border before cross coding.
+// GBitmap::init locks the source while copying. Finish the copy before
+// acquiring the target lock and keep that lock until the last row is used.
+template<class Code>
+static void
+with_coding_bitmap(GBitmap &target, GP<GBitmap> *parent, Code code)
 {
-  // Make sure bitmap will not be disturbed
-  GMonitorLock lock(bm.monitor());
-  // ensure borders are adequate
-  bm.minborder(3);
-  // initialize row pointers
-  int dy = bm.rows() - 1;
-  code_bitmap_directly(bm,bm.columns(),dy,bm[dy+2],bm[dy+1],bm[dy]);
+  if (parent && (*parent)->monitor())
+    *parent = GBitmap::create(**parent, 0);
+  GMonitorLock lock(target.monitor());
+  code(target.columns(), target.rows());
+}
+
+void
+JB2Dict::JB2Codec::code_bitmap_directly(GBitmap &bm)
+{
+  with_coding_bitmap(bm, nullptr, [this, &bm](int width, int height) {
+    bm.minborder(3);
+    const int dy = height - 1;
+    code_bitmap_directly(bm, width, dy, bm[dy+2], bm[dy+1], bm[dy]);
+  });
 }
 
 void 
@@ -971,39 +989,25 @@ JB2Dict::JB2Codec::code_bitmap_directly(
 void 
 JB2Dict::JB2Codec::code_bitmap_by_cross_coding (GBitmap &bm, GP<GBitmap> &cbm, const int libno)
 {
-  // Make sure bitmaps will not be disturbed
-  GP<GBitmap> copycbm=GBitmap::create();
-  if (cbm->monitor())
-    {
-      // Perform a copy when the bitmap is explicitely shared
-      GMonitorLock lock2(cbm->monitor());
-      copycbm->init(*cbm);
-      cbm = copycbm;
-    }
-  GMonitorLock lock1(bm.monitor());
-  // Center bitmaps
-  const int cw = cbm->columns();
-  const int dw = bm.columns();
-  const int dh = bm.rows();
-  const LibRect &l = library().bounds(libno);
-  const int xd2c = (dw/2 - dw + 1) - ((l.right - l.left + 1)/2 - l.right);
-  const int yd2c = (dh/2 - dh + 1) - ((l.top - l.bottom + 1)/2 - l.top);
-  // Corrupted files might lead to 
-  if (xd2c < -15 || xd2c > 15 || yd2c < -15 || yd2c > 15)
-    G_THROW( ERR_MSG("JB2Image.bad_number") );
-  // Ensure borders are adequate
-  bm.minborder(2);
-  cbm->minborder(2-xd2c);
-  cbm->minborder(2+dw+xd2c-cw);
-  // Initialize row pointers
-  const int dy = dh - 1;
-  const int cy = dy + yd2c;
+  with_coding_bitmap(bm, &cbm, [this, &bm, &cbm, libno](int dw, int dh) {
+    const int cw = cbm->columns();
+    const LibRect &l = library().bounds(libno);
+    const int xd2c = (dw/2 - dw + 1) - ((l.right - l.left + 1)/2 - l.right);
+    const int yd2c = (dh/2 - dh + 1) - ((l.top - l.bottom + 1)/2 - l.top);
+    if (xd2c < -15 || xd2c > 15 || yd2c < -15 || yd2c > 15)
+      G_THROW( ERR_MSG("JB2Image.bad_number") );
+    bm.minborder(2);
+    cbm->minborder(2-xd2c);
+    cbm->minborder(2+dw+xd2c-cw);
+    const int dy = dh - 1;
+    const int cy = dy + yd2c;
 #ifndef NDEBUG
-  bm.check_border();
-  cbm->check_border();
+    bm.check_border();
+    cbm->check_border();
 #endif
-  code_bitmap_by_cross_coding (bm,*cbm, xd2c, dw, dy, cy, bm[dy+1], bm[dy],
-    (*cbm)[cy+1] + xd2c, (*cbm)[cy  ] + xd2c, (*cbm)[cy-1] + xd2c);
+    code_bitmap_by_cross_coding(bm, *cbm, xd2c, dw, dy, cy, bm[dy+1], bm[dy],
+      (*cbm)[cy+1] + xd2c, (*cbm)[cy] + xd2c, (*cbm)[cy-1] + xd2c);
+  });
 }
 
 void 
@@ -1048,6 +1052,19 @@ JB2Dict::JB2Codec::code_bitmap_by_cross_coding (GBitmap &bm, GBitmap &cbm,
 
 
 
+
+// Dictionaries and pages use the same record order. The concrete
+// record coder supplies the different START_OF_DATA payloads.
+template<class Emit>
+static void
+write_jb2_header(const JB2Dict &dict, Emit emit)
+{
+  if (dict.get_inherited_shape_count() > 0)
+    emit(REQUIRED_DICT_OR_RESET);
+  emit(START_OF_DATA);
+  if (!!dict.comment)
+    emit(PRESERVED_COMMENT);
+}
 
 // CODE JB2DICT RECORD
 
@@ -1178,16 +1195,10 @@ JB2Dict::JB2Codec::code(const GP<JB2Dict> &gjim)
       int firstshape = jim.get_inherited_shape_count();
       int nshape = jim.get_shape_count();
       init_library(jim);
-      // Code headers.
-      int rectype = REQUIRED_DICT_OR_RESET;
-      if (jim.get_inherited_shape_count() > 0)
-        code_record(rectype, gjim, 0);
-      rectype = START_OF_DATA;
-      code_record(rectype, gjim, 0);
-      // Code Comment.
-      rectype = PRESERVED_COMMENT;
-      if (!! jim.comment)
-        code_record(rectype, gjim, 0);
+      write_jb2_header(jim, [this, &gjim](int type) {
+        code_record(type, gjim, 0);
+      });
+      int rectype;
       // Encode every shape
       int shapeno;
       DJVU_PROGRESS_TASK(jb2code,"jb2 encode", nshape-firstshape);
@@ -1427,16 +1438,10 @@ JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
       init_library(jim);
       const int nblit = jim.get_blit_count();
       library().prepare_local(jim.get_inherited_shape_count(), jim.get_shape_count());
-      // Code headers.
-      int rectype = REQUIRED_DICT_OR_RESET;
-      if (jim.get_inherited_shape_count() > 0)
-        code_record(rectype, gjim, 0, 0);
-      rectype = START_OF_DATA;
-      code_record(rectype, gjim, 0, 0);
-      // Code Comment.
-      rectype = PRESERVED_COMMENT;
-      if (!! jim.comment)
-        code_record(rectype, gjim, 0, 0);
+      write_jb2_header(jim, [this, &gjim](int type) {
+        code_record(type, gjim, 0, 0);
+      });
+      int rectype;
       // Encode every blit
       int blitno;
       DJVU_PROGRESS_TASK(jb2code,"jb2 encode", nblit);
