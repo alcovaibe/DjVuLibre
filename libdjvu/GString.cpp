@@ -162,32 +162,49 @@ GStringRep::UTF8::create(const char *s)
   return dummy.strdup(s);
 }
 
+// Keep the operand types explicit so that string values bind to their
+// managed representation instead of converting to a raw byte pointer.
+// This also avoids adding a representation accessor to the exported class.
+static GP<GStringRep>
+utf8_concat(const GP<GStringRep> &left, const GP<GStringRep> &right)
+{
+  return GStringRep::UTF8().concat(left,right);
+}
+
+static GP<GStringRep>
+utf8_concat(const GP<GStringRep> &left, const char *right)
+{
+  return GStringRep::UTF8().concat(left,right);
+}
+
+static GP<GStringRep>
+utf8_concat(const char *left, const char *right)
+{
+  return GStringRep::UTF8().concat(left,right);
+}
+
 GP<GStringRep> 
 GStringRep::UTF8::create(const GP<GStringRep> &s1,const GP<GStringRep> &s2)
 {
-  GStringRep::UTF8 dummy;
-  return dummy.concat(s1,s2);
+  return utf8_concat(s1,s2);
 }
 
 GP<GStringRep> 
 GStringRep::UTF8::create( const GP<GStringRep> &s1,const char *s2)
 {
-  GStringRep::UTF8 dummy;
-  return dummy.concat(s1,s2);
+  return utf8_concat(s1,s2);
 }
 
 GP<GStringRep> 
 GStringRep::UTF8::create( const char *s1, const GP<GStringRep> &s2)
 {
-  GStringRep::UTF8 dummy;
-  return dummy.concat(s1,s2);
+  return GStringRep::UTF8().concat(s1,s2);
 }
 
 GP<GStringRep> 
 GStringRep::UTF8::create( const char *s1,const char *s2)
 { 
-  GStringRep::UTF8 dummy;
-  return dummy.concat(s1,s2);
+  return utf8_concat(s1,s2);
 }
 
 GP<GStringRep> 
@@ -237,11 +254,16 @@ GStringRep::UTF8::toThis(
 static GP<GStringRep>
 format_string(const GStringRep &target, const char *fmt, va_list args);
 
-GP<GStringRep> 
+static GP<GStringRep>
+format_utf8(const char *fmt, va_list args)
+{
+  return format_string(GStringRep::UTF8(), fmt, args);
+}
+
+GP<GStringRep>
 GStringRep::UTF8::create(const char fmt[],va_list& args)
-{ 
-  GStringRep::UTF8 target;
-  return format_string(target, fmt, args);
+{
+  return format_utf8(fmt, args);
 }
 
 #if !HAS_WCHAR
@@ -1565,7 +1587,7 @@ GUTF8String::format(const char fmt[], ... )
 {
   va_list args;
   va_start(args, fmt);
-  return init(GStringRep::UTF8::create(fmt,args));
+  return init(format_utf8(fmt,args));
 }
 
 GP<GStringRep>
@@ -2400,26 +2422,42 @@ GStringRep::UTF16toUCS4(
 }
 
 
-//bcr
+// String values use any negative length as "to the end". The underlying
+// substr operation also supports negative offsets relative to the end.
+template<class Unit>
+static GP<GStringRep>
+utf8_slice(const Unit *data, unsigned int length, int from = 0)
+{
+  return GStringRep::UTF8().substr(data,from,length > INT_MAX ? -1 : int(length));
+}
+
+static GP<GStringRep>
+utf8_buffer(const GP<GStringRep> &rep, int size)
+{
+  if (rep)
+    return rep->getbuf(size);
+  return size > 0 ? GStringRep::UTF8::create(size) : GP<GStringRep>();
+}
 
 GUTF8String&
 GUTF8String::operator+= (char ch)
 {
-  return init(
-    GStringRep::UTF8::create((const char*)*this,
-    GStringRep::UTF8::create(&ch,0,1)));
+  // Preserve the byte-string semantics (including NUL) without allocating
+  // a separate one-character representation.
+  const char bytes[] = {ch, 0};
+  return init(utf8_concat((const char *)*this,bytes));
 }
 
 GUTF8String&
 GUTF8String::operator+= (const char *str)
 {
-  return init(GStringRep::UTF8::create(*this,str));
+  return init(utf8_concat(*this,str));
 }
 
 GUTF8String&
 GUTF8String::operator+= (const GBaseString &str)
 {
-  return init(GStringRep::UTF8::create(*this,str));
+  return init(utf8_concat(*this,str));
 }
 
 GUTF8String
@@ -2428,38 +2466,32 @@ GUTF8String::substr(int from, int len) const
 
 GUTF8String
 GUTF8String::operator+(const GBaseString &s2) const
-{ return GStringRep::UTF8::create(*this,s2); }
+{
+  return utf8_concat(*this,s2);
+}
 
 GUTF8String
 GUTF8String::operator+(const GUTF8String &s2) const
-{ return GStringRep::UTF8::create(*this,s2); }
+{ return utf8_concat(*this,s2); }
 
 GUTF8String
-GUTF8String::operator+(const char    *s2) const
-{ return GStringRep::UTF8::create(*this,s2); }
+GUTF8String::operator+(const char *s2) const
+{ return utf8_concat(*this,s2); }
 
 char *
 GUTF8String::getbuf(int n)
 {
-  if(has_representation())
-    init((*this)->getbuf(n));
-  else if(n>0)
-    init(GStringRep::UTF8::create(n));
-  else
-    init(0);
+  init(utf8_buffer(*this,n));
   return writable_data();
 }
 
-void 
+void
 GUTF8String::setat(const int n, const char ch)
 {
-  if((!n)&&(!has_representation()))
-  {
-    init(GStringRep::UTF8::create(&ch,0,1));
-  }else
-  {
+  if (!n && !has_representation())
+    *this = ch;
+  else
     init((*this)->setat(CheckSubscript(n),ch));
-  }
 }
 
 GP<GStringRep>
@@ -2469,7 +2501,7 @@ GStringRep::UTF8ToNative( const char *s, const EscapeMode escape )
 }
 
 GUTF8String::GUTF8String(const char dat)
-{ init(GStringRep::UTF8::create(&dat,0,1)); }
+: GUTF8String(&dat,1) {}
 
 GUTF8String::GUTF8String(const GUTF8String &fmt, va_list &args)
 { 
@@ -2480,43 +2512,43 @@ GUTF8String::GUTF8String(const GUTF8String &fmt, va_list &args)
 }
 
 GUTF8String::GUTF8String(const char *str)
-{ init(GStringRep::UTF8::create(str)); }
+: GUTF8String(str,UINT_MAX) {}
 
 GUTF8String::GUTF8String(const unsigned char *str)
-{ init(GStringRep::UTF8::create((const char *)str)); }
+: GUTF8String((const char *)str) {}
 
 GUTF8String::GUTF8String(const uint16_t *str)
-{ init(GStringRep::UTF8::create(str,0,-1)); }
+: GUTF8String(str,UINT_MAX) {}
 
 GUTF8String::GUTF8String(const uint32_t *str)
-{ init(GStringRep::UTF8::create(str,0,-1)); }
+: GUTF8String(str,UINT_MAX) {}
 
 GUTF8String::GUTF8String(const char *dat, unsigned int len)
-{ init(GStringRep::UTF8::create(dat,0,((int)len<0)?(-1):(int)len)); }
+{ init(utf8_slice(dat,len)); }
 
 GUTF8String::GUTF8String(const uint16_t *dat, unsigned int len)
-{ init(GStringRep::UTF8::create(dat,0,((int)len<0)?(-1):(int)len)); }
+{ init(utf8_slice(dat,len)); }
 
 GUTF8String::GUTF8String(const uint32_t *dat, unsigned int len)
-{ init(GStringRep::UTF8::create(dat,0,((int)len<0)?(-1):(int)len)); }
+{ init(utf8_slice(dat,len)); }
 
 GUTF8String::GUTF8String(const GBaseString &gs, int from, int len)
-{ init(GStringRep::UTF8::create(gs,from,((int)len<0)?(-1):(int)len)); }
+{ init(utf8_slice((const char *)gs,len,from)); }
 
 GUTF8String::GUTF8String(const int number)
-{ init(GStringRep::UTF8::create_format("%d",number)); }
+{ format("%d",number); }
 
 GUTF8String::GUTF8String(const double number)
-{ init(GStringRep::UTF8::create_format("%f",number)); }
+{ format("%f",number); }
 
 GUTF8String& GUTF8String::operator= (const char str)
-{ return init(GStringRep::UTF8::create(&str,0,1)); }
+{ return init(utf8_slice(&str,1)); }
 
 GUTF8String& GUTF8String::operator= (const char *str)
-{ return init(GStringRep::UTF8::create(str)); }
+{ return init(utf8_slice(str,UINT_MAX)); }
 
 GUTF8String GBaseString::operator+(const GUTF8String &s2) const
-{ return GStringRep::UTF8::create(*this,s2); }
+{ return utf8_concat(*this,s2); }
 
 #if HAS_WCHAR
 GUTF8String
@@ -2535,7 +2567,7 @@ GUTF8String::operator+(const GNativeString &s2) const
   GP<GStringRep> g = s2;
   if (s2.has_representation())
     g = s2->toUTF8(true);
-  return GStringRep::UTF8::create(*this,g);
+  return utf8_concat(*this,g);
 }
 
 GUTF8String

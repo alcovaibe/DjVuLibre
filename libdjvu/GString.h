@@ -343,6 +343,11 @@ protected:
 
   virtual GP<Unicode> get_remainder( void ) const;
 
+  // An empty decoded block can still own an unfinished character.
+  // Ask the representation itself, without assuming its concrete type.
+  friend GP<Unicode> decoder_remainder(const GP<GStringRep> &rep)
+  { return rep ? rep->get_remainder() : GP<Unicode>(); }
+
 public:
   /* Returns a copy of this string with characters used in XML with
       '<'  to "&lt;", '>'  to "&gt;",  '&' to "&amp;" '\'' to
@@ -429,9 +434,7 @@ public:
   int ncopy(wchar_t * const buf, const int buflen) const override;
 #endif
 private:
-  // Keep the decoder state private to UTF-8 strings. The virtual call
-  // must still reach a Unicode representation with an unfinished unit.
-  friend class GUTF8String;
+  // Earlier inline callers may import this member from a Windows DLL.
   static GP<Unicode> remainder_of(const GStringRep &rep)
   { return rep.get_remainder(); }
 
@@ -1149,10 +1152,7 @@ GUTF8String::toEscaped( const bool tosevenbit ) const
 inline GP<GStringRep::Unicode> 
 GUTF8String::get_remainder(void) const
 {
-  GP<GStringRep::Unicode> retval;
-  if(has_representation())
-    retval=GStringRep::UTF8::remainder_of(**this);
-  return retval;
+  return decoder_remainder(static_cast<const GP<GStringRep> &>(*this));
 }
 
 inline

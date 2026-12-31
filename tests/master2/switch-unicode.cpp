@@ -81,6 +81,49 @@ static void check_marks()
                "interior U+FEFF is text");
 }
 
+static void check_saved_decoder()
+{
+  // The mark and high surrogate produce no text, but the next block still
+  // needs both the byte order and the unfinished scalar.
+  const unsigned char first[] = {0xfe, 0xff, 0xd8, 0x3d};
+  const unsigned char last[] = {0xde, 0, 0, '!'};
+  GUTF8String partial = GUTF8String::create(first, sizeof(first), GStringRep::XUTF8);
+  require_text(!partial.length() && partial.get_remainder(), "empty decoder state");
+  GUTF8String copy(partial), assigned;
+  assigned = copy;
+  partial = "plain";
+  copy.empty();
+  require_text(!copy.get_remainder() && !partial.get_remainder(),
+               "ordinary strings have no decoder state");
+  const GP<GStringRep::Unicode> saved = assigned.get_remainder();
+  assigned.empty();
+  require_text(GUTF8String::create(last, sizeof(last), saved) ==
+               "\xf0\x9f\x98\x80!", "resume after releasing the partial string");
+}
+
+static void check_utf8_values()
+{
+  const uint16_t u16[] = {'A', 0x42f, 'B', 0};
+  const uint32_t u32[] = {'A', 0x42f, 'B', 0};
+  const unsigned char bytes[] = "A\xd0\xaf" "B";
+  const GUTF8String full(bytes);
+  const GUTF8String head("A\xd0\xaf");
+  require_text(GUTF8String(u16) == full && GUTF8String(u32) == full &&
+               GUTF8String(u16, 2) == head && GUTF8String(u32, 2) == head,
+               "bounded and terminated UTF-16 and UTF-32 input");
+  require_text(GUTF8String((const char *)full, ~0u) == full &&
+               GUTF8String(full, 1, -2) == "\xd0\xaf" "B",
+               "negative string lengths select the remaining bytes");
+  GUTF8String value('A');
+  value += value;
+  value += (const char *)value + 1;
+  value += '\0';
+  value += '!';
+  require_text(value == "AAA!" && value.length() == 4, "aliased and single byte appends");
+  require_text(GUTF8String(-42) == "-42" && GUTF8String(0.5) == "0.500000",
+               "numeric UTF-8 constructors");
+}
+
 static void check_invalid()
 {
   const char *bad[] = {"\x80","\xc0\x80","\xe0\x80\x80","\xed\xa0\x80",
@@ -280,6 +323,8 @@ main()
   G_TRY
     {
       check_marks();
+      check_saved_decoder();
+      check_utf8_values();
       check_invalid();
       check_named();
       check_xml_text();
