@@ -1712,7 +1712,8 @@ pname_fputs(miniexp_io_t *io, const char *s)
     {
       size_t nm = l + x + 256;
       char *nb = new char[nm+1];
-      memcpy(nb, b, l);
+      if (l)
+        memcpy(nb, b, l);
       delete [] b;
       b = nb;
       m = nm;
@@ -1757,7 +1758,8 @@ grow(char* &s, size_t &l, size_t &m)
 {
   int nm = ((m<256)?256:m) + ((m>32000)?32000:m);
   char *ns = new char[nm+1];
-  memcpy(ns, s, l);
+  if (l)
+    memcpy(ns, s, l);
   delete [] s;
   m = nm;
   s = ns;

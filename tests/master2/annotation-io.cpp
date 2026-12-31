@@ -11,6 +11,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace {
 void check(bool ok, const char *why)
@@ -92,6 +93,22 @@ void polygon_coordinates()
   check(poly->get_xmax() == 49 && poly->get_ymax() == 48 &&
         copy->get_xmin() == -4 && copy->get_ymin() == 2 &&
         copy->get_xmax() == 6 && copy->get_ymax() == 7, "Independent polygon copy");
+}
+
+// Exercise both initial allocation and growth in the MiniExp reader and printer.
+void long_annotation()
+{
+  const std::string source = "(metadata (Title \"" + std::string(800, 'x') + "\"))";
+  GP<ByteStream> page = ByteStream::create();
+  {
+    GP<IFFByteStream> iff = IFFByteStream::create(page);
+    chunk(*iff, "ANTa", source.c_str());
+  }
+  page->seek(0);
+  minivar_t data = ddjvu_get_anno_from_ByteStream(page);
+  minivar_t printed = miniexp_pname(data, 0);
+  const char *result = miniexp_to_str(printed);
+  check(result && "(" + source + ")" == result, "Long metadata read and print");
 }
 
 void wide_annotation(const char *id)
@@ -468,6 +485,7 @@ int main()
     annotation_syntax();
     polygon_coordinates();
     annotation_copy();
+    long_annotation();
     wide_annotation("ANTa");
     wide_annotation("ANTz");
     mixed_page(false);
