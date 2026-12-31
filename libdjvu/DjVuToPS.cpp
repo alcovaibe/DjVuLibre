@@ -2078,7 +2078,7 @@ print(ByteStream &str,
 
 // Range syntax is one-based. Convert to zero-based page indices here,
 // including the explicit blank page (0) used by booklet printing.
-static void
+static int
 append_page_range(int doc_pages, GUTF8String &page_range, GList<int> &pages_todo)
 {
   if (!page_range.length())
@@ -2088,6 +2088,7 @@ append_page_range(int doc_pages, GUTF8String &page_range, GList<int> &pages_todo
     [&pages_todo](int page) { pages_todo.append(page - 1); });
   if (error)
     G_THROW(ERR_MSG("DjVuToPS.bad_range") + GUTF8String("\t") + GUTF8String(error));
+  return pages_todo.size();
 }
 
 void
@@ -2321,19 +2322,22 @@ process_single_page(ByteStream &str,
 }
 
 
-struct pdata {
+namespace {
+
+struct BookletSide
+{
   int page1, page2;
   int smax, spos;
   int offset;
 };
 
-void 
-DjVuToPS::
-process_double_page(ByteStream &str, 
-                    GP<DjVuDocument> doc,
-                    void *v, int cnt, int todo)
+// process_double_page has an opaque argument in the existing library ABI.
+// Read it here, in the same scope that builds the sides for each sheet.
+template<class Print>
+void write_booklet_side(ByteStream &str, DjVuToPS::Options &options,
+                        const void *side, int cnt, int todo, Print print)
 {
-  const pdata *inf = (const pdata*)v;
+  const BookletSide *inf = static_cast<const BookletSide *>(side);
   int off = abs(inf->offset);
   write(str,
         "%%%%Page: (%d,%d) %d\n"
@@ -2366,7 +2370,7 @@ process_double_page(ByteStream &str,
         " 0 ph 2 div w add m1 add translate 270 rotate\n"
         " 0 0 w pw rectclip end\n");
   if (inf->page1 >= 0)
-    process_single_page(str, doc, inf->page1, cnt*2, todo*2, +1);
+    print(inf->page1, cnt*2, todo*2, +1);
   write(str,
         "grestore\n"
         "%% -- second page\n"
@@ -2374,7 +2378,7 @@ process_double_page(ByteStream &str,
         " 0 ph 2 div m2 add translate 270 rotate\n"
         " 0 0 w pw rectclip end\n");
   if (inf->page2 >= 0)
-    process_single_page(str, doc, inf->page2, cnt*2+1, todo*2, -1);
+    print(inf->page2, cnt*2+1, todo*2, -1);
   write(str,
         "grestore\n"
         "grestore\n"
@@ -2412,45 +2416,69 @@ booklet_order(GList<int>& pages, int smax)
 }
 
 
-namespace {
-// Own the print order and its cursor together. Rebuilding the list
-// for booklet printing invalidates all existing positions.
-class PrintPages
+int eps_page(const GList<int> &pages)
 {
-  GList<int> pages;
-  GPosition position;
-public:
-  PrintPages(int count, GUTF8String &range)
-  {
-    append_page_range(count, range, pages);
-    position = pages;
-  }
-  int size() const { return pages.size(); }
-  int eps_page()
-  {
-    if (size() != 1)
-      G_THROW(ERR_MSG("DjVuToPS.only_one_page"));
-    return next();
-  }
-  void booklet(int max_sheets)
-  {
-    booklet_order(pages, max_sheets * 4);
-    position = pages;
-  }
-  bool more() const { return !!position; }
-  int next()
-  {
-    const int page = pages[position];
-    ++position;
-    return page;
-  }
-  void next_side(pdata &side, int offset)
-  {
-    side.page1 = next();
-    side.page2 = next();
-    side.offset = offset;
-  }
-};
+  if (pages.size() != 1)
+    G_THROW(ERR_MSG("DjVuToPS.only_one_page"));
+  return pages[pages];
+}
+
+template<class Print>
+void print_in_order(const GList<int> &pages, Print print)
+{
+  int index = 0;
+  for (GPosition pos=pages; pos; ++pos)
+    print(pages[pos], index++);
+}
+
+BookletSide next_side(const GList<int> &pages, GPosition &pos, int maximum,
+                      int depth, int offset)
+{
+  const int left = pages[pos];
+  ++pos;
+  const int right = pages[pos];
+  ++pos;
+  return {left, right, maximum, depth, offset};
+}
+
+// Reordering pads each sheet to four pages and invalidates the old cursor.
+// Always consume both sides, even if the caller prints only one of them.
+template<class Print>
+void print_booklet(GList<int> &pages, DjVuToPS::Options &options, int sheets, Print print)
+{
+  typedef DjVuToPS::Options Options;
+  int maximum = (options.get_bookletmax()+3)/4;
+  if (!maximum)
+    maximum = sheets;
+  booklet_order(pages, maximum*4);
+  int index = 0;
+  int depth = maximum;
+  GPosition pos = pages;
+  while (pos)
+    {
+      const int offset = options.get_bookletalign();
+      --depth;
+      BookletSide front = next_side(pages, pos, maximum, depth, offset);
+      if (options.get_bookletmode() != Options::VERSO)
+        print(&front, index++);
+      BookletSide back = next_side(pages, pos, maximum, depth, -offset);
+      if (options.get_bookletmode() != Options::RECTO)
+        print(&back, index++);
+      --sheets;
+      if (!depth)
+        depth = maximum < sheets ? maximum : sheets;
+    }
+}
+
+} // namespace
+
+void
+DjVuToPS::
+process_double_page(ByteStream &str, GP<DjVuDocument> doc, void *side, int cnt, int todo)
+{
+  write_booklet_side(str, options, side, cnt, todo, [&](int page, int index, int total, int align) {
+    process_single_page(str, doc, page, index, total, align);
+  });
 }
 
 // EPS requires actual page dimensions. An explicit blank page is valid
@@ -2477,63 +2505,33 @@ print(ByteStream &str,
 {
   DEBUG_MSG("DjVuToPS::print(): Printing DjVu document\n");
   DEBUG_MAKE_INDENT(3);
-  PrintPages pages(doc->get_pages_num(), page_range);
-  const int todo = pages.size();
-  if (options.get_format()==Options::EPS)
+  GList<int> pages;
+  const int count = append_page_range(doc->get_pages_num(), page_range, pages);
+  if (options.get_format() == Options::EPS)
     {
-      /* Encapsulated Postscript mode */
-      const int page_num = pages.eps_page();
-      GP<DjVuImage> dimg = decode_page(doc,page_num,0,todo);
+      const int page = eps_page(pages);
+      GP<DjVuImage> dimg = decode_page(doc, page, 0, count);
       GRect bbox = eps_bounds(dimg);
       store_doc_prolog(str, 1, dimg->get_dpi(), &bbox);
       store_doc_setup(str);
-      process_single_page(str, doc, page_num, 0, todo, 0);
+      process_single_page(str, doc, page, 0, count, 0);
+      return;
     }
-  else if (options.get_bookletmode()==Options::OFF)
-    {
-      /* Normal mode */
-      int cnt = 0;
-      store_doc_prolog(str, todo, 0, 0);
-      store_doc_setup(str);
-      while (pages.more())
-        process_single_page(str,doc,pages.next(),cnt++,todo,0);
-      store_doc_trailer(str);
-    }
+
+  const bool booklet = options.get_bookletmode() != Options::OFF;
+  const int sheets = (count + 3) / 4;
+  const int sides = options.get_bookletmode() == Options::RECTOVERSO ? 2*sheets : sheets;
+  store_doc_prolog(str, booklet ? sides : count, 0, 0);
+  store_doc_setup(str);
+  if (booklet)
+    print_booklet(pages, options, sheets, [&](void *side, int index) {
+      process_double_page(str, doc, side, index, sides);
+    });
   else
-    {
-      /* Booklet mode */
-      int sheets_left = (todo+3)/4;
-      int sides_todo = sheets_left;
-      if (options.get_bookletmode() == Options::RECTOVERSO)
-        sides_todo *= 2;
-      int sheets_max = (options.get_bookletmax()+3)/4;
-      if (! sheets_max)
-        sheets_max = sheets_left;
-      // -- reorder pages
-      pages.booklet(sheets_max);
-      // -- print
-      int sides = 0;
-      int sheetpos = sheets_max;
-      store_doc_prolog(str, sides_todo, 0, 0);
-      store_doc_setup(str);
-      while (pages.more())
-        {
-          pdata inf;
-          inf.smax = sheets_max;
-          inf.spos = --sheetpos;
-          const int offset = options.get_bookletalign();
-          pages.next_side(inf, offset);
-          if (options.get_bookletmode() != Options::VERSO)
-            process_double_page(str,doc,&inf,sides++,sides_todo);
-          pages.next_side(inf, -offset);
-          if (options.get_bookletmode() != Options::RECTO)
-            process_double_page(str,doc,&inf,sides++,sides_todo);
-          sheets_left -= 1;
-          if (sheetpos <= 0)
-            sheetpos = ((sheets_max<sheets_left) ? sheets_max : sheets_left);
-        }
-      store_doc_trailer(str);
-    }
+    print_in_order(pages, [&](int page, int index) {
+      process_single_page(str, doc, page, index, count, 0);
+    });
+  store_doc_trailer(str);
 }
 
 

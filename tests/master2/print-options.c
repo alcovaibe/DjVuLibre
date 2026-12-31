@@ -95,6 +95,27 @@ static void check_rejected(ddjvu_context_t *ctx, ddjvu_document_t *doc)
     CHECK(!fclose(out));
 }
 
+static void check_output(ddjvu_context_t *ctx, ddjvu_document_t *doc,
+                         int argc, const char *const *args,
+                         size_t count, const char *const *markers)
+{
+    FILE *out = tmpfile();
+    CHECK(out);
+    ddjvu_job_t *job = ddjvu_document_print(doc, out, argc, args);
+    wait_for(ctx, doc, NULL, job);
+    ddjvu_job_release(job);
+    rewind(out);
+    char line[256];
+    size_t i = 0;
+    while (i < count && fgets(line, sizeof(line), out)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strcmp(line, markers[i]))
+            ++i;
+    }
+    CHECK(i == count && !ferror(out));
+    CHECK(!fclose(out));
+}
+
 static void check_print(ddjvu_context_t *ctx, ddjvu_document_t *doc)
 {
     static const char *args[] = {
@@ -107,21 +128,23 @@ static void check_print(ddjvu_context_t *ctx, ddjvu_document_t *doc)
         "%%LanguageLevel: 2", "%%Pages: 2", "%%BeginFeature: NumCopies 3",
         "%%Page: 2 1", "%%Page: 1 2"
     };
-    FILE *out = tmpfile();
-    CHECK(out);
-    ddjvu_job_t *job = ddjvu_document_print(doc, out, COUNT(args), args);
-    wait_for(ctx, doc, NULL, job);
-    ddjvu_job_release(job);
-    rewind(out);
-    char line[256];
-    size_t i = 0;
-    while (i < COUNT(markers) && fgets(line, sizeof(line), out)) {
-        line[strcspn(line, "\r\n")] = 0;
-        if (!strcmp(line, markers[i]))
-            ++i;
-    }
-    CHECK(i == COUNT(markers) && !ferror(out));
-    CHECK(!fclose(out));
+    check_output(ctx, doc, COUNT(args), args, COUNT(markers), markers);
+}
+
+static void check_booklet(ddjvu_context_t *ctx, ddjvu_document_t *doc)
+{
+    static const char *args[] = {
+        "page=2-1", "booklet=rectoverso", "mode=bw", "cropmarks=yes",
+        "bookletalign=4", "bookletfold=2+8"
+    };
+    /* Two pages require one blank on each side and opposite offsets. */
+    static const char *markers[] = {
+        "%%Pages: 2", "%%Page: (0,2) 0", " /w ph 12 sub 2 div def",
+        " /m1 6 def", " /m2 2 def", "% -- folding marks", "showpage",
+        "%%Page: (1,0) 1", " /w ph 12 sub 2 div def",
+        " /m1 -2 def", " /m2 -6 def", "% -- folding marks", "showpage"
+    };
+    check_output(ctx, doc, COUNT(args), args, COUNT(markers), markers);
 }
 
 enum { WIDTH = 37, HEIGHT = 49, PIXELS = WIDTH * HEIGHT };
@@ -363,6 +386,7 @@ int main(int argc, char **argv)
     wait_for(ctx, doc, NULL, ddjvu_document_job(doc));
     check_rejected(ctx, doc);
     check_print(ctx, doc);
+    check_booklet(ctx, doc);
     check_formats(ctx, doc);
     check_pageinfo_prefix(doc);
     check_fileinfo_prefix(doc);
