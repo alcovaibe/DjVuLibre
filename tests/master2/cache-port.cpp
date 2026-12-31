@@ -128,6 +128,93 @@ static void routes()
         !caster->request_data(source, url), "Drop routes and aliases on destruction");
 }
 
+static void copied_routes()
+{
+  DjVuPortcaster *caster = DjVuPort::get_portcaster();
+  GP<DjVuPort> sender = new DjVuPort;
+  GP<DjVuPort> relay = new DjVuPort;
+  GP<DjVuPort> mirror = new DjVuPort;
+  GP<DjVuMemoryPort> provider = new DjVuMemoryPort;
+  const GURL url = GURL::UTF8("memory://copy/data");
+  GP<DataPool> data = DataPool::create();
+  provider->add_data(url, data);
+  caster->add_route(sender, relay);
+  caster->add_route(relay, provider);
+  caster->copy_routes(mirror, relay);
+  caster->del_route(sender, relay);
+  check(caster->request_data(sender, url) == data, "Copy both route directions");
+  caster->del_route(mirror, provider);
+  check(!caster->request_data(sender, url) && caster->request_data(relay, url) == data,
+        "Editing the copy leaves the original routes intact");
+  caster->add_route(sender, relay);
+  GP<DjVuPort> copy = new DjVuPort(*relay);
+  caster->del_route(sender, relay);
+  check(caster->request_data(sender, url) == data, "Copy routes during construction");
+  *mirror = *copy;
+  copy = 0;
+  check(caster->request_data(sender, url) == data, "Route assignment survives destruction");
+}
+
+static void shortest_route()
+{
+  DjVuPortcaster *caster = DjVuPort::get_portcaster();
+  GP<DjVuPort> source = new DjVuPort;
+  GP<DjVuPort> first = new DjVuPort;
+  GP<DjVuPort> second = new DjVuPort;
+  GP<DjVuPort> relay = new DjVuPort;
+  GP<DjVuMemoryPort> closer = new DjVuMemoryPort;
+  GP<DjVuMemoryPort> farther = new DjVuMemoryPort;
+  const GURL url = GURL::UTF8("memory://distance/data");
+  GP<DataPool> nearby = DataPool::create();
+  closer->add_data(url, nearby);
+  farther->add_data(url, DataPool::create());
+  // First reach closer after four hops, then find a two-hop shortcut.
+  caster->add_route(source, first);
+  caster->add_route(first, second);
+  caster->add_route(second, relay);
+  caster->add_route(second, farther);
+  caster->add_route(relay, closer);
+  caster->add_route(closer, relay);
+  caster->add_route(source, relay);
+  check(caster->request_data(source, url) == nearby,
+        "A shortcut must also shorten paths to all later destinations");
+}
+
+namespace {
+class DisconnectingPort : public DjVuPort
+{
+public:
+  int calls = 0;
+  void notify_chunk_done(const DjVuPort *source, const GUTF8String &name) override
+  {
+    check(name == "INFO", "Preserve the chunk name");
+    ++calls;
+    get_portcaster()->del_route(source, this);
+  }
+};
+}
+
+static void route_snapshot()
+{
+  DjVuPortcaster *caster = DjVuPort::get_portcaster();
+  GP<DjVuMemoryPort> source = new DjVuMemoryPort;
+  GP<DisconnectingPort> receiver = new DisconnectingPort;
+  check(source->inherits("DjVuPort") && source->inherits("DjVuMemoryPort") &&
+        !source->inherits("DjVuSimplePort"), "Memory port identity");
+  caster->add_route(source, receiver);
+  caster->add_route(receiver, receiver);
+  caster->notify_chunk_done(source, "INFO");
+  caster->notify_chunk_done(source, "INFO");
+  check(receiver->calls == 1, "Deliver once across a cycle and allow disconnection");
+  caster->add_alias(receiver, "test.first");
+  caster->add_alias(receiver, "test.second");
+  check(caster->prefix_to_ports("test.").size() == 2 &&
+        caster->prefix_to_ports("").size() == 0, "One result per matching alias");
+  caster->clear_aliases(receiver);
+  check(!caster->alias_to_port("test.first") && !caster->prefix_to_ports("test.").size(),
+        "Remove all names for a port");
+}
+
 static void drain_messages(DjVuErrorList &messages, DjVuPort &source)
 {
   messages.notify_error(&source, "a");
@@ -241,6 +328,9 @@ int main()
       cache(20);
       cache(21);
       routes();
+      route_snapshot();
+      shortest_route();
+      copied_routes();
       port_messages();
       shared_streams();
       puts("PASS file cache eviction, callbacks and memory port routing");

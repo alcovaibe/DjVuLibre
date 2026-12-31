@@ -130,8 +130,10 @@ void set_binding(GCriticalSection &section, Map &bindings,
   bindings[key] = value;
 }
 
+void copy_links(Routes &routes, const GMap<const void *, void *> &slots,
+                DjVuPort *dst, const DjVuPort *src);
+
 // Constructors may only claim slots reserved by DjVuPort::operator new.
-// The copy constructor keeps the same lock through copying the routes.
 void activate_port(GMap<const void *, void *> &slots, DjVuPort *port)
 {
   GPosition pos = slots.contains(port);
@@ -234,12 +236,13 @@ DjVuPort::DjVuPort()
   activate_port(pcaster->cont_map, this);
 }
 
-DjVuPort::DjVuPort(const DjVuPort & port)
+DjVuPort::DjVuPort(const DjVuPort &port) : DjVuPort()
 {
+  // Registration is complete, but the caller cannot own a GP until we
+  // return. Copy the edges now. Delivery still requires a live GP.
   DjVuPortcaster *pcaster = get_portcaster();
-  GCriticalSectionLock lock(& pcaster->map_lock );
-  activate_port(pcaster->cont_map, this);
-  pcaster->copy_routes(this, &port);
+  GCriticalSectionLock lock(&pcaster->map_lock);
+  copy_links(pcaster->route_map, pcaster->cont_map, this, &port);
 }
 
 DjVuPort &
@@ -300,6 +303,68 @@ void visit_destinations(const Routes &routes, GPosition route, Visit visit)
       const Destinations &targets = *static_cast<Destinations *>(routes[route]);
       for (GPosition pos = targets; pos; ++pos)
         visit(static_cast<DjVuPort *>(targets[pos]));
+    }
+}
+
+// Called with the registry locked. Never dereference an unregistered
+// address or a slot reserved by operator new before construction.
+bool active(const GMap<const void *, void *> &slots, const DjVuPort *port)
+{
+  GPosition pos = slots.contains(port);
+  return pos && slots[pos] && port->get_count() > 0;
+}
+
+// Snapshot both directions before inserting any routes. Insertion can
+// rehash the map, and a self-route belongs to both snapshots.
+void copy_links(Routes &routes, const GMap<const void *, void *> &slots,
+                DjVuPort *dst, const DjVuPort *src)
+{
+  if (dst == src || !active(slots, src))
+    return;
+  GList<const void *> incoming;
+  Destinations outgoing;
+  for (GPosition pos = routes; pos; ++pos)
+    {
+      const DjVuPort *from = static_cast<const DjVuPort *>(routes.key(pos));
+      visit_destinations(routes, pos, [&](DjVuPort *to) {
+        if (from == src && active(slots, to))
+          outgoing.append(to);
+        if (to == src && active(slots, from))
+          incoming.append(from);
+      });
+    }
+  for (GPosition pos = incoming; pos; ++pos)
+    add_destination(routes, static_cast<const DjVuPort *>(incoming[pos]), dst);
+  for (GPosition pos = outgoing; pos; ++pos)
+    add_destination(routes, dst, static_cast<DjVuPort *>(outgoing[pos]));
+}
+
+// Breadth-first traversal visits each destination at its shortest distance.
+// The source is a receiver only if a route actually leads back to it.
+void walk_routes(const Routes &routes, Distances &seen,
+                 const DjVuPort *root, int distance, bool include_root)
+{
+  GList<const void *> pending;
+  auto enqueue = [&](const DjVuPort *port, int depth) {
+    if (!seen.contains(port))
+      {
+        seen[port] = reinterpret_cast<void *>(static_cast<size_t>(depth));
+        pending.append(port);
+      }
+  };
+  if (include_root)
+    enqueue(root, distance);
+  else
+    visit_destinations(routes, routes.contains(root), [&](DjVuPort *target) {
+      enqueue(target, target == root ? 0 : 1);
+    });
+  for (GPosition pos = pending; pos; ++pos)
+    {
+      const void *port = pending[pos];
+      const int depth = static_cast<int>(reinterpret_cast<size_t>(seen[port]));
+      visit_destinations(routes, routes.contains(port), [&](DjVuPort *target) {
+        enqueue(target, depth + 1);
+      });
     }
 }
 
@@ -493,36 +558,16 @@ DjVuPortcaster::del_route(const DjVuPort * src, DjVuPort * dst)
 
 void
 DjVuPortcaster::copy_routes(DjVuPort * dst, const DjVuPort * src)
-      // For every route src->x or x->src, it creates a new one:
-      // dst->x or x->dst respectively. It's useful when you create a copy
-      // of a port and you want the copy to stay connected.
 {
   GCriticalSectionLock lock(&map_lock);
-  
-  if (!cont_map.contains(src) || src->get_count()<=0 ||
-    !cont_map.contains(dst) || dst->get_count()<=0) return;
-  
-  for(GPosition pos=route_map;pos;++pos)
-  {
-    GList<void *> & list=*(GList<void *> *) route_map[pos];
-    if (route_map.key(pos) == src)
-      for(GPosition pos=list;pos;++pos)
-        add_route(dst, (DjVuPort *) list[pos]);
-    for(GPosition pos=list;pos;++pos)
-      if ((DjVuPort*)(list[pos]) == src)
-        add_route((DjVuPort *) route_map.key(pos), dst);
-  }
+  if (active(cont_map, dst))
+    copy_links(route_map, cont_map, dst, src);
 }
 
 void
 DjVuPortcaster::add_to_closure(Distances &set, const DjVuPort *dst, int distance)
 {
-  // compute_closure holds the lock for the entire walk.
-  set[dst] = (void *)(size_t)distance;
-  visit_destinations(route_map, route_map.contains(dst), [&](DjVuPort *target) {
-    if (!set.contains(target))
-      add_to_closure(set, target, distance + 1);
-  });
+  walk_routes(route_map, set, dst, distance, true);
 }
 
 void
@@ -530,10 +575,7 @@ DjVuPortcaster::compute_closure(const DjVuPort *src, GPList<DjVuPort> &list, boo
 {
    GCriticalSectionLock lock(&map_lock);
    Distances set;
-   visit_destinations(route_map, route_map.contains(src), [&](DjVuPort *target) {
-     add_to_closure(set, target, target == src ? 0 : 1);
-   });
-
+   walk_routes(route_map, set, src, 0, false);
    if (sorted)
      append_by_distance(*this, list, set);
    else
