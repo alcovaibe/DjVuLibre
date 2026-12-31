@@ -2,6 +2,192 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Ninth pass after 19e08e1
+
+The [baseline](https://github.com/alcovaibe/DjVuLibre/commit/19e08e1a95e5818786c937ac542553bd894645b8)
+has 27 findings from the [five quality queries](../../tests/master2/quality.qls).
+The reporting threshold is still greater than ten. The queries, input
+documents and installed headers are unchanged.
+
+Clean C++11 builds with CodeQL CLI 2.27.7 and the C++ query pack
+1.10.2 reported **27 before and 27 after**. They are the same locations
+for `cpp/architecture/classes-with-many-dependencies`. Three decreased
+and 24 held steady. The sum fell from **560 to 554** (1.1%). No location
+crossed the threshold. Neither `JB2Dict` nor its local shape storage
+exceeds ten. See [how to run the queries](#reproducing-the-third-pass)
+and [how to count dependencies](#counting-the-original-50-locations).
+
+| Class or union | Before | After | In declarations after |
+| --- | ---: | ---: | ---: |
+| `DjVmDir` | 26 | 23 | 14 |
+| `JB2Dict::JB2Codec` | 30 | 28 | 26 |
+| `DjVuDocEditor` | 50 | 49 | 29 |
+
+### Design constraints
+
+All four classes at eleven already have eleven dependencies in their
+declarations. The [previous breakdown](#what-the-metric-counts) explains
+the types. A lower count would need a separate compatibility plan for
+the virtual coordinate API and inline arrays of `GMapPoly`, direct blit
+access in `JB2Image`, the exported stream methods and child list of
+`DjVuTXT::Zone`, or the typed channel pointers and exported initializer
+of `IWPixmap::Encode`. The two classes named `Encode` in the IW44 path
+serve different purposes. The pixmap encoder owns the channel encoders.
+The code keeps their original types, object sizes and ownership.
+
+### Mandatory tests and behavior changes
+
+The following six programs run under `make check` in both Linux build
+profiles. To reproduce the before/after comparison, compile the current
+test sources with the earlier build's config.h, internal headers and
+shared library. Run each executable first with that library and then
+with the replacement selected through `LD_LIBRARY_PATH`.
+
+* [Directories](../../tests/master2/stream-structures.cpp) exercise
+  DIRM versions 0 and 1, fields split across reads, missing terminators,
+  missing IDs, duplicate entries and reuse. The reader keeps a 4 KiB
+  window and a reusable string for a field that crosses a refill. A
+  single long field can still require proportional memory. IDs and
+  names keep their original bytes. Titles use the existing text codec.
+  Optional trailing strings can be absent, while a new record still
+  needs an ID. Reading consumes trailing padding. Failure clears both
+  records and indexes so a retry starts empty. Logical and physical
+  positions agree in page-only directories. Mixed directories still
+  count intervening components. Deletion searches the local index from
+  the end so another directory's numbering of a shared file has no effect.
+* [Batch deletion](../../tests/master2/lizard-documents.cpp) resolves
+  selected page IDs before editing. A flat graph of pages including
+  only leaves needs one reverse reference map per batch. If a page
+  is itself included or an include has children, rebuild the map after
+  each deletion. Tests cover duplicates, out-of-range and unsorted
+  requests, cross-page links, and both policies for removing shared
+  annotations when the final parent disappears. A page or shared
+  annotation renamed through the editor could trigger a crash on
+  removal. Resolve document URLs by load ID first, then by save name
+  for a renamed cached file. Unknown components now raise an exception
+  when building the reference map. Read each root from the page index
+  and mark visits by stable ID. A cached page can take another page's
+  ID as its new save name without taking over that page's references.
+* [OCR and annotations](../../tests/master2/annotation-io.cpp) check
+  the parent links of copied zones after the source goes away. Keep
+  the copy constructor, then rebind every link inside the copy made
+  by `DjVuTXT::copy()` or `DjVuText::copy()`. Direct C++ value copies
+  and assignments still copy the original pointers. A
+  trial that constructed the tree from scratch lost the copy constructor
+  export on all three LLVM-MinGW targets. Normalization measures the
+  text and emits it in two passes, preserving byte offsets, separators
+  and the legacy negative length. XML uses bounded tag buffers and
+  widens the vertical coordinate calculation before subtraction. An
+  800-byte metadata value also exercises first allocation and subsequent
+  growth in both the MiniExp reader and printer. UBSan reported two
+  null sources for zero-length copies in the old code. Both paths now
+  copy only when the old buffer holds data.
+* [Polygon tests](../../tests/master2/lizard-text.cpp) check empty and
+  incrementally constructed paths, cached bounds and large coordinates.
+  Append publishes the point count once both axes have grown. In-place
+  compaction preserves rotation at the closing seam. Intersection and
+  parallelism tests compare the signs and unsigned 64-bit magnitudes
+  of products of 32-bit coordinate differences. The ray test no longer
+  constructs a distant endpoint. The exclusive upper bound saturates
+  at `INT_MAX`. This does not extend the coordinate range of scaling
+  or other transforms.
+* [JB2 round trips](../../tests/master2/codec-roundtrip.cpp) cover
+  dictionary reuse, inherited shapes and glyph refinement. Reset clears
+  local shapes and their cached ink bounds together. A common helper
+  emits the shared header sequence for dictionaries and pages. Only
+  explicitly shared reference bitmaps need a private copy. Finish that
+  copy before locking the target and keep the lock through the last row.
+* [IW44 chunks](../../tests/master2/iw44-chunks.cpp) exercise decoder
+  reuse across color and grayscale sessions and recovery after a failed
+  first chunk. Closing a codec retains the image for rendering. Starting
+  a new session retires all previous planes before allocating replacements.
+  Temporary owners publish maps and codecs only after decoding the first
+  payload. Failure leaves an empty decoder ready for a retry. The old
+  image is gone. Later chunks still update the active session in place.
+
+Five updated clients failed on the first baseline run. They exposed partial DIRM
+state, stale OCR parents, stale JB2 ink bounds, retained chroma maps and
+a wrong parallelism result. Ordinary batch deletion passed on both
+versions. Adding the rename cases exposed a sixth failure on the baseline.
+The separate [allocation test](../../tests/master2/iw44-retry.cpp)
+uses the [static build procedure](#repeating-the-checks). In 100 color
+sessions the earlier decoder left 396 allocations outstanding. The new
+decoder left zero. Grayscale stayed at zero. The test injects failures
+at four grayscale and ten color allocation sites and checks empty state
+and successful retries. It also checks each of the three encoder planes.
+
+### Time and allocation measurements
+
+Use this revision's [benchmark](../../tests/master2/architecture-cost.cpp)
+for both builds and follow the [linker instructions](#measuring-the-cost-of-each-operation).
+Each result is the median of three runs of eleven calls on one Linux
+x86-64 CPU, reversing the run order for the middle pair. Setup and the
+first warm-up are outside each timed interval. All 14 result values
+matched. The counts measure calls to the wrapped C++ allocation operators
+and cumulative requested bytes per operation. They exclude other
+allocators and do not measure peak resident memory.
+
+| Operation | Before (µs) | After (µs) | Calls before → after | Bytes before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Look up 3,072 page positions | 24,832.6 | 51.3 | 0 → 0 | 0 → 0 |
+| Decode DIRM for 4,096 records | 12,505.5 | 13,606.9 | 41,009 → 40,993 | 6,110,530 → 3,916,082 |
+| Write XML for 3,200 words | 53,261.8 | 6,179.2 | 425,121 → 19,601 | 112,347,406 → 1,260,868 |
+| Normalize 3,200 words | 4,174.2 | 61.8 | 25,918 → 2 | 21,328,894 → 6,505 |
+| Simplify a 4,100-point path | 18,058.2 | 23.7 | 0 → 0 | 0 → 0 |
+
+The DIRM case with 80-byte titles requested 36% fewer bytes but ran
+8.8% slower in this sample. GNU `size` reported a text section increase
+from 1,719,238 to 1,734,037 bytes for the Linux shared library. These
+short synthetic runs do not establish whole-document throughput.
+
+### Compatibility and verification after 19e08e1
+
+* GCC 14.2 on Linux x86-64 produced 76 full and 69 minimal PASS lines
+  on both revisions. Installed smoke tests passed 20 and 16 groups.
+  The minimal static build omits JPEG, TIFF and XML tools. The CLI
+  suite skipped two codec cases there. The document, annotation and
+  XML regressions passed. The six programs compiled with the earlier
+  headers and linked to the earlier library passed with the replacement.
+* Six sample documents covering 219 pages matched in extracted text,
+  PGM output at 128 × 128 and XML. Input checksums stayed unchanged.
+  Additional local comparisons checked 700 progressive IW44 streams
+  and 2,800 reconstructions, 256 JB2 pages, 40,000 selections, 2,000
+  OCR XML trees, 2,000 normalizations, 195,300 vertex sequences, 20,000
+  polygon cases and 128 deletion batches.
+* Linux retained the SONAME, both installed headers and every previous
+  definition. There were 2,864 dynamic and 2,867 distinct static
+  definitions before, and 2,865 and 2,868 afterwards. The only addition
+  to each set was the weak template instantiation
+  `GMapImpl<GUTF8String, void*>::get_or_create`. C++11 and C++17 probes
+  matched 76 virtual tables, 285 original class layouts and 16 storage
+  layouts. The [field check](../../tests/master2/field-layout.py) now
+  covers 231 fields in 23 types, including 21 extra fields for OCR and
+  IW44. The 68 protected paths and 38 header probes passed.
+* The [upstream API 23 comparison](cxx11.md#moving-an-application-from-upstream)
+  against 3.5.30.1 passed for 16 C layouts, 152 C and 25 C++ MiniExp
+  definitions and prelinked C11 and C++98 clients. The same 90 other
+  upstream definitions remain absent or changed in both revisions.
+  Private C++ clients still need matching headers and a rebuild.
+* LLVM-MinGW linked the DLL, 17 tools and one client per architecture
+  with XML tools and without JPEG or TIFF. The 281 distinct imports
+  resolved. Export sets matched on x86 (3,052), x64 (3,053) and ARM64
+  (3,052). All 231 fields matched on each. Cross-builds still emit
+  inline DLL import warnings and the existing MiniExp TLS diagnostic.
+  Native Windows execution and MSVC remain unverified.
+* Clang-tidy checked 80 production units, 15 changed C++ units including
+  tests, and header clients in C++11 and C++17. ShellCheck covered five
+  scripts. Lizard measured 4,400 functions with a maximum complexity of
+  15. Automake `distcheck` passed. The gzip, bzip2 and xz archives had
+  identical payloads containing 491 files including all 468 tracked files.
+* ASan and UBSan covered the entire minimal library and six clients.
+  Five passed in strict mode. The sixth, `lizard-text`, still reports
+  a signed left shift of -3 in the installed `miniexp_number` inline
+  function. A standalone C++11 UBSan check reproduced the same diagnostic
+  with both headers. The installed headers remain byte-identical.
+  With UBSan recovery enabled all six completed with that single report
+  and no ASan errors. LeakSanitizer could not suspend threads on this
+  host. The IW44 allocation test covers only its own sessions.
+
 ## Eighth pass after 2812364
 
 The [starting point](https://github.com/alcovaibe/DjVuLibre/commit/2812364a1b398bdf6ca60cd073802fa0e2dbdce3)

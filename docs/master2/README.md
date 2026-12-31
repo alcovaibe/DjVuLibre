@@ -184,6 +184,11 @@ It executes the existing native regression checks without changing the shipped l
 
 ## Local static analysis
 
+The [ninth dependency review](dependencies.md#ninth-pass-after-19e08e1)
+covers directory indexing, batch deletion, OCR, annotations, JB2 and IW44.
+It records the [regressions](dependencies.md#mandatory-tests-and-behavior-changes)
+and the [limits on changing the four classes at eleven](dependencies.md#design-constraints).
+
 The [eighth dependency review](dependencies.md#eighth-pass-after-2812364)
 tracks the 27 locations from 2812364. Eleven counts decreased, with
 all 27 still above ten. See the [benchmark instructions](dependencies.md#measuring-the-cost-of-each-operation)
