@@ -165,6 +165,12 @@ public:
       corresponding wavelet coefficient.  Argument #mask# is an optional
       bilevel image specifying the masked pixels (see \Ref{IW44Image.h}). */
   void init(const GBitmap &bm, const GP<GBitmap> mask=0);
+  struct Source
+  {
+    const GBitmap &pixels;
+    const GP<GBitmap> &mask;
+    void operator()(Encode &image) const { image.init(pixels, mask); }
+  };
   // CODER
   /** Encodes one data chunk into ByteStream #bs#.  Parameter #parms# controls
       how much data is generated.  The chunk data is written to ByteStream
@@ -206,18 +212,14 @@ public:
     CRCBfull=IW44Image::CRCBfull };
   /// Destructor
   ~Encode(void) override;
-  /** Null constructor.  Constructs an empty IWPixmap object. This object does
-      not contain anything meaningful. You must call function \Ref{init},
-      \Ref{decode_iff} or \Ref{decode_chunk} to populate the wavelet
-      coefficient data structure. */
+  /** Creates an empty image. Use the pixmap factory or decode
+      compressed input to populate the wavelet maps. */
   Encode(void);
-  /** Initializes an IWPixmap with color image #bm#.  This constructor
-      performs the wavelet decomposition of image #bm# and records the
-      corresponding wavelet coefficient.  Argument #mask# is an optional
-      bilevel image specifying the masked pixels (see \Ref{IW44Image.h}).
-      Argument #crcbmode# specifies how the chrominance information should be
-      encoded (see \Ref{CRCBMode}). */
+  struct Source;
+#if !DJVU_LEGACY_ITANIUM_X64
+  // Keep the compiler's native calling convention on other targets.
   void init(const GPixmap &bm, const GP<GBitmap> mask=0, CRCBMode crcbmode=CRCBnormal);
+#endif
   // CODER
   /** Encodes one data chunk into ByteStream #bs#.  Parameter #parms# controls
       how much data is generated.  The chunk data is written to ByteStream
@@ -1144,14 +1146,17 @@ IW44Image::create_encode(const ImageType itype)
   return Factory::empty<IWBitmap::Encode, IWPixmap::Encode>(itype);
 }
 
+// Each encoder describes the inputs needed to build its maps. Keep
+// references only for the duration of import, never in the image.
 template<class Encoder, class... Args>
 static GP<IW44Image>
 initialize_encoder(const Args &...args)
 {
   Encoder *encoder = new Encoder();
-  // Acquire the reference before init, which can throw.
+  // Acquire the reference before importing the source, which can throw.
   GP<IW44Image> owner = encoder;
-  encoder->init(args...);
+  const typename Encoder::Source source = {args...};
+  source(*encoder);
   return owner;
 }
 
@@ -1239,8 +1244,16 @@ void create_rgb_map(EncodingMap &map, const GPixmap &pm, const WaveletMask &mask
 }
 
 void prepare_pixmap(IWPixmap &image, const GPixmap &pm, GBitmap *gmask,
-                    const int &crcb_delay, const int &crcb_half)
+                    IW44Image::CRCBMode mode, int &crcb_delay, int &crcb_half)
 {
+  image.close_codec();
+  switch (mode)
+    {
+    case IW44Image::CRCBnone:   crcb_half=1; crcb_delay=-1; break;
+    case IW44Image::CRCBhalf:   crcb_half=1; crcb_delay=10; break;
+    case IW44Image::CRCBnormal: crcb_half=0; crcb_delay=10; break;
+    case IW44Image::CRCBfull:   crcb_half=0; crcb_delay= 0; break;
+    }
   EncoderState state(image);
   delete state.y;
   delete state.cb;
@@ -1465,12 +1478,36 @@ IWBitmap::Encode::encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderPar
   encode_iw44_form(*this, iff, nchunks, parms, ycodec_enc != nullptr);
 }
 
+// A source is consumed synchronously. The progressive encoder retains only
+// the resulting maps and coding parameters, never the pixmap or its mask.
+struct IWPixmap::Encode::Source
+{
+  const GPixmap &pixels;
+  const GP<GBitmap> &mask;
+  IW44Image::CRCBMode mode;
+
+#if defined(__MINGW32__) && defined(__clang__)
+  // As in IW44Image::Factory, avoid a new auto-exported private helper.
+  __attribute__((always_inline))
+#endif
+  void operator()(Encode &image) const
+  {
+    prepare_pixmap(image, pixels, mask, mode, image.crcb_delay, image.crcb_half);
+  }
+
+#if DJVU_LEGACY_ITANIUM_X64
+  // The old out-of-line initializer was exported despite its definition
+  // being private to this translation unit. Its first argument is 'this'.
+  static void init(Encode *image, const GPixmap &, GP<GBitmap>, CRCBMode)
+    __asm__("_ZN4DJVU8IWPixmap6Encode4initERKNS_7GPixmapENS_2GPINS_7GBitmapEEENS1_8CRCBModeE");
+#endif
+};
+
 GP<IW44Image>
 IW44Image::create_encode(
   const GPixmap &pm, const GP<GBitmap> gmask, CRCBMode crcbmode)
 {
-  return initialize_encoder<IWPixmap::Encode>(
-    pm, gmask, static_cast<IWPixmap::Encode::CRCBMode>(crcbmode));
+  return initialize_encoder<IWPixmap::Encode>(pm, gmask, crcbmode);
 }
 
 IWPixmap::Encode::Encode(void)
@@ -1482,20 +1519,19 @@ IWPixmap::Encode::~Encode()
   close_codec();
 }
 
+#if DJVU_LEGACY_ITANIUM_X64
 void
-IWPixmap::Encode::init(const GPixmap &pm, const GP<GBitmap> gmask, CRCBMode crcbmode)
+IWPixmap::Encode::Source::init(Encode *image, const GPixmap &pm, GP<GBitmap> mask, CRCBMode mode)
 {
-  close_codec();
-  // Handle CRCB mode
-  switch (crcbmode)
-    {
-    case CRCBnone:   crcb_half=1; crcb_delay=-1; break;
-    case CRCBhalf:   crcb_half=1; crcb_delay=10; break;
-    case CRCBnormal: crcb_half=0; crcb_delay=10; break;
-    case CRCBfull:   crcb_half=0; crcb_delay= 0; break;
-    }
-  prepare_pixmap(*this, pm, gmask, crcb_delay, crcb_half);
+  Source{pm, mask, static_cast<IW44Image::CRCBMode>(mode)}(*image);
 }
+#else
+void
+IWPixmap::Encode::init(const GPixmap &pm, const GP<GBitmap> mask, CRCBMode mode)
+{
+  Source{pm, mask, static_cast<IW44Image::CRCBMode>(mode)}(*this);
+}
+#endif
 
 void
 IWPixmap::Encode::encode_iff(IFFByteStream &iff, int nchunks, const IWEncoderParms *parms)

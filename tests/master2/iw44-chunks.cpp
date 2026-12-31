@@ -115,6 +115,37 @@ void source_planes()
     }
 }
 
+// The factory imports the pixels and padded mask before returning. Neither
+// source is part of the subsequent progressive coding session.
+void detached_pixmap()
+{
+  const int w = 9, h = 7;
+  auto pixels = GPixmap::create(h, w);
+  auto mask = GBitmap::create(h, w, 3);
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x)
+      {
+        GPixel &pixel = (*pixels)[y][x];
+        pixel.r = 25*x;
+        pixel.g = 33*y;
+        pixel.b = 8*(x+y);
+        (*mask)[y][x] = x == 3 && y == 2;
+      }
+  const auto image = IW44Image::create_encode(*pixels, mask, IW44Image::CRCBhalf);
+  const auto reference = image->get_pixmap();
+  const auto signature = chunk_signature(IW44Image::create_encode(*pixels, mask,
+                                                                  IW44Image::CRCBhalf));
+  pixels = nullptr;
+  mask = nullptr;
+  check(chunk_signature(image) == signature && !image->get_serial(),
+        "Masked encoding after both sources have been released");
+  const auto rendered = image->get_pixmap();
+  check(rendered->rows() == h && rendered->columns() == w, "Masked pixmap dimensions");
+  for (int y = 0; y < h; ++y)
+    check(!std::memcmp((*rendered)[y], (*reference)[y], w * sizeof(GPixel)),
+          "Masked pixels after closing the encoding session");
+}
+
 void headers(IW44Image::ImageType type)
 {
   const bool color = type == IW44Image::COLOR;
@@ -322,6 +353,7 @@ int main()
   G_TRY {
     empty_pixmaps();
     source_planes();
+    detached_pixmap();
     factories(IW44Image::GRAY);
     factories(IW44Image::COLOR);
     headers(IW44Image::GRAY);
