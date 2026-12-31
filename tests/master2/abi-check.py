@@ -186,6 +186,114 @@ def check_upstream(old, new, previous, current):
     check_clients(new, new, reference=pixels)
 
 
+def check_old_binary(client, old, new, methods):
+    imports = subprocess.check_output(["nm", "-DCu", client], text=True)
+    for name in methods:
+        require(name in imports, f"Missing legacy call to {name}")
+    outputs = []
+    for prefix in (old, new):
+        dirs = (str(prefix / "lib"), os.environ.get("LD_LIBRARY_PATH", ""))
+        env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, dirs)))
+        links = subprocess.check_output(["ldd", client], env=env, text=True)
+        require(f"libdjvulibre.so.21 => {prefix / 'lib/libdjvulibre.so.21'} " in links, links)
+        outputs.append(subprocess.check_output([client], env=env, timeout=30))
+    require(outputs[0] and outputs[0] == outputs[1], f"Different results for {methods}")
+
+
+def check_zone_calls(tree, build, old, new):
+    # Compile the actual declarations with their implicit this pointer.
+    with tempfile.TemporaryDirectory() as work:
+        client = Path(work) / "old-zone-io"
+        subprocess.run([*shlex.split(os.environ.get("CXX", "g++")), "-std=c++98",
+                        "-DHAVE_CONFIG_H", "-DDJVU_TEST_LEGACY_ZONE_IO",
+                        "-fno-access-control", "-I", build, "-I", tree / "libdjvu",
+                        *shlex.split(os.environ.get("CPPFLAGS", "")),
+                        ROOT / "tests/master2/zone-io.cpp", f"-L{old / 'lib'}",
+                        "-ldjvulibre", "-o", client], check=True)
+        check_old_binary(client, old, new, ("DjVuTXT::Zone::encode(", "DjVuTXT::Zone::decode("))
+        print("PASS old Zone::encode and Zone::decode calls with both libraries")
+
+
+def check_pixmap_calls(tree, build, old, new):
+    # The protected nested class had no definition in an installed header.
+    # Compile only the original declaration, never an old implementation.
+    codec = (tree / "libdjvu/IW44EncodeCodec.cpp").read_text()
+    match = re.search(r"class IWPixmap::Encode : public IWPixmap\s*\{.*?\n\};", codec, re.S)
+    require(match and "void init(" in match[0], "Expected the original pixmap encoder declaration")
+    declaration = match[0]
+    caller = r'''
+#include "config.h"
+#define IW44IMAGE_IMPLIMENTATION
+#include "IW44Image.h"
+#include "GBitmap.h"
+#include "GPixmap.h"
+#include "IFFByteStream.h"
+#include <cstdio>
+#ifdef HAVE_NAMESPACES
+namespace DJVU {
+#endif
+''' + declaration + r'''
+
+struct LegacyPixmap : IWPixmap { using Encoder = Encode; };
+#ifdef HAVE_NAMESPACES
+}
+using namespace DJVU;
+#endif
+
+int main()
+{
+    using Encoder = LegacyPixmap::Encoder;
+    GP<Encoder> image = new Encoder;
+    auto pixels = GPixmap::create(7, 9);
+    auto mask = GBitmap::create(7, 9, 3);
+    for (int y=0; y<7; ++y)
+      for (int x=0; x<9; ++x) {
+        GPixel &p = (*pixels)[y][x];
+        p.r = 25*x;
+        p.g = 33*y;
+        p.b = 8*(x+y);
+        (*mask)[y][x] = (x+y)%5 == 3;
+      }
+    const Encoder::CRCBMode modes[] = {
+        Encoder::CRCBhalf, Encoder::CRCBnone, Encoder::CRCBnormal, Encoder::CRCBfull
+    };
+    for (int masked=0; masked<=1; ++masked)
+      for (auto mode : modes) {
+        // Leave the previous session open so that init must reset all planes.
+        image->init(*pixels, masked ? mask : GP<GBitmap>(), mode);
+        if (image->get_serial() || image->get_width()!=9 || image->get_height()!=7)
+          return 1;
+        IWEncoderParms params;
+        params.slices=90;
+        auto stream = ByteStream::create();
+        image->encode_chunk(stream, params);
+        if (image->get_serial()!=1 || stream->size()<=9)
+          return 2;
+        auto rendered = image->get_pixmap();
+        if (!rendered || rendered->columns()!=9 || rendered->rows()!=7)
+          return 3;
+        std::printf("%ld\n", (long)stream->size());
+        stream->seek(0);
+        for (long i=0, end=stream->size(); i<end; ++i)
+          std::putchar(stream->read8());
+        for (int y=0; y<7; ++y)
+          std::fwrite((*rendered)[y], sizeof(GPixel), 9, stdout);
+      }
+    image->close_codec();
+    return image->get_serial()!=0;
+}
+'''
+    with tempfile.TemporaryDirectory() as work:
+        client = Path(work) / "old-pixmap"
+        subprocess.run([*shlex.split(os.environ.get("CXX", "g++")), "-std=c++11",
+                        "-DHAVE_CONFIG_H", "-I", build, "-I", tree / "libdjvu",
+                        *shlex.split(os.environ.get("CPPFLAGS", "")),
+                        f"-L{old / 'lib'}", "-x", "c++", "-", "-ldjvulibre", "-o", client],
+                       input=caller, text=True, check=True)
+        check_old_binary(client, old, new, ("IWPixmap::Encode::init(",))
+        print("PASS eight old IW44 initializer calls with matching streams and rendered pixels")
+
+
 def check_layout(baseline, build):
     """Use one GCC, one generated config and both sides of the language change."""
     names = [h.name for h in sorted((ROOT / "libdjvu").glob("*.h"))
@@ -418,6 +526,9 @@ def main():
     print(f"PASS {len(previous)} previous definitions, {len(current - previous)} additions")
     if args.layout:
         check_layout(*args.layout)
+        if not args.static:
+            check_zone_calls(*args.layout, old, new)
+            check_pixmap_calls(*args.layout, old, new)
     if not args.static:
         soname(before)
         soname(after)
