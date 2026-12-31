@@ -246,6 +246,38 @@ static void page_files(const char *path)
   puts("PASS page file state and public dimensions");
 }
 
+static void partial_import(const char *path)
+{
+  const auto editor = DjVuDocEditor::create_wait();
+  GList<GURL> sources;
+  // A regular file cannot also contain these two child paths.
+  sources.append(GURL::Filename::UTF8(GUTF8String(path) + "/first.djvu"));
+  sources.append(GURL::Filename::UTF8(path));
+  sources.append(GURL::Filename::UTF8(GUTF8String(path) + "/last.djvu"));
+  bool reported = false;
+  G_TRY {
+    editor->insert_group(sources);
+  } G_CATCH(ex) {
+    reported = strstr(ex.get_cause(), "\n\n") != 0;
+  } G_ENDCATCH;
+  check(reported && editor->get_pages_num() == 2,
+        "Report both failed imports and retain the intervening bundle");
+
+  const auto id = editor->page_to_id(0);
+  const auto first = editor->get_djvu_file(0);
+  const auto original = first->get_url();
+  editor->set_file_name(id, "new-page.djvu");
+  check(first->get_url().fname() == "new-page.djvu" && editor->get_djvu_file(0) == first &&
+        editor->request_data(0, original) == first->get_init_data_pool() &&
+        editor->request_data(0, first->get_url()) == first->get_init_data_pool(),
+        "Resolve both the load ID and save name to the active component");
+  editor->remove_thumbnails();
+  check(editor->get_thumbnails_size() == -1 && editor->generate_thumbnails(96, 1) == 2 &&
+        editor->get_thumbnails_num() == 1 && editor->get_thumbnails_size() == 96,
+        "Find the first stored thumbnail when the leading page has none");
+  puts("PASS partial import, renamed file cache and sparse thumbnails");
+}
+
 static void import_bundle(const char *path)
 {
   GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
@@ -367,6 +399,7 @@ int main(int argc, char **argv)
           document(argv[1]);
           page_files(argv[1]);
           editor_roundtrip(argv[1]);
+          partial_import(argv[1]);
           import_bundle(argv[1]);
         }
       sparse_write();

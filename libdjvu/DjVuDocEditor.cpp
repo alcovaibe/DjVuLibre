@@ -128,6 +128,16 @@ cache_inserted_pool(EditorFiles &files, GCriticalSection &guard,
   files[id]=entry;
 }
 
+// During child import a decoder may have been attached to the parent.
+// Publish the rewritten INCL bytes without replacing that decoder.
+static void
+update_imported_pool(EditorFiles &files, GCriticalSection &guard,
+                     const GUTF8String &id, const GP<DataPool> &pool)
+{
+  GCriticalSectionLock lock(&guard);
+  files[id]->pool=pool;
+}
+
 void
 DjVuDocEditor::check(void)
 {
@@ -141,10 +151,32 @@ DjVuDocEditor::DjVuDocEditor(void)
    refresh_cl_data=0;
 }
 
+typedef GPMap<GUTF8String, DataPool> EditorThumbnails;
+
+static void
+clear_thumbnails(EditorThumbnails &images, GCriticalSection &guard)
+{
+  GCriticalSectionLock lock(&guard);
+  images.empty();
+}
+
+// Read from the base document while THUM records are still available.
+// Once imported, thumbnails follow page IDs across directory edits.
+static void
+import_thumbnails(DjVuDocEditor &editor, EditorThumbnails &images)
+{
+  const int count=editor.get_pages_num();
+  for (int page=0; page<count; ++page)
+    {
+      const auto image=editor.DjVuDocument::get_thumbnail(page, true);
+      if (image)
+        images[editor.page_to_id(page)]=image;
+    }
+}
+
 DjVuDocEditor::~DjVuDocEditor(void)
 {
-   GCriticalSectionLock lock(&thumb_lock);
-   thumb_map.empty();
+   clear_thumbnails(thumb_map, thumb_lock);
    DataPool::close_all();
 }
 
@@ -216,22 +248,8 @@ DjVuDocEditor::init(const GURL &url)
    initialized=true;
    DjVuDocument::init(doc_url, this);
 
-      // Cool. Now extract the thumbnails...
    GCriticalSectionLock lock(&thumb_lock);
-   int pages_num=get_pages_num();
-   for(int page_num=0;page_num<pages_num;page_num++)
-   {
-	 // Call DjVuDocument::get_thumbnail() here to bypass logic
-	 // of DjVuDocEditor::get_thumbnail(). init() is the only safe
-	 // place where we can still call DjVuDocument::get_thumbnail();
-      const GP<DataPool> pool(DjVuDocument::get_thumbnail(page_num, true));
-      if (pool)
-      {
-        thumb_map[page_to_id(page_num)]=pool;
-      }
-   }
-      // And remove then from DjVmDir so that DjVuDocument
-      // does not try to use them
+   import_thumbnails(*this, thumb_map);
    unfile_thumbnails();
 }
 
@@ -243,6 +261,73 @@ editor_record(const DjVmDir &directory, const GUTF8String &key)
 {
   const auto file = directory.id_to_file(key);
   return file ? file : directory.name_to_file(key);
+}
+
+// All component-cache lookups use the original load ID. In particular,
+// a lookup on a missing record must never insert an empty map entry.
+static GP<DjVuDocEditor::File>
+cached_component(const EditorFiles &files, const GUTF8String &id)
+{
+  const GPosition pos=files.contains(id);
+  if (pos)
+    return files[pos];
+  return 0;
+}
+
+static GP<DataPool>
+component_data(const EditorFiles &files, const GUTF8String &id)
+{
+  const auto entry=cached_component(files, id);
+  if (!entry)
+    return 0;
+  if (entry->file)
+    {
+      const auto data=entry->file->get_init_data_pool();
+      if (data)
+        return data;
+    }
+  return entry->pool;
+}
+
+static GP<DjVuFile>
+cached_decoder(const EditorFiles &files, const GUTF8String &id)
+{
+  const auto entry=cached_component(files, id);
+  if (entry)
+    return entry->file;
+  return 0;
+}
+
+// A decoder may be recreated after an idle period. Attach it without
+// replacing an inserted or modified pool already stored under this ID.
+static void
+cache_decoder(EditorFiles &files, const GUTF8String &id, const GP<DjVuFile> &file)
+{
+  const auto entry=cached_component(files, id);
+  if (entry)
+    entry->file=file;
+  else
+    {
+      const GP<DjVuDocEditor::File> created=new DjVuDocEditor::File;
+      created->file=file;
+      files[id]=created;
+    }
+}
+
+static void
+rename_cached_component(const EditorFiles &files, const GUTF8String &id,
+                        const GUTF8String &name)
+{
+  const auto entry=cached_component(files, id);
+  if (entry)
+    {
+      const auto pool=entry->pool;
+      if (pool)
+        pool->load_file();
+      const auto file=entry->file;
+      if (file)
+        file->set_name(name);
+    }
 }
 
 GP<DataPool>
@@ -261,14 +346,9 @@ DjVuDocEditor::request_data(const DjVuPort * source, const GURL & url)
    if (frec)
    {
       GCriticalSectionLock lock(&files_lock);
-      GPosition pos;
-      if (files_map.contains(frec->get_load_name(), pos))
-      {
-         const GP<File> f(files_map[pos]);
-         if (f->file && f->file->get_init_data_pool())
-            return f->file->get_init_data_pool();// Favor DjVuFile's knowledge
-         else if (f->pool) return f->pool;
-      }
+      const auto data=component_data(files_map, frec->get_load_name());
+      if (data)
+        return data;
    }
 
       // Finally let DjVuDocument cope with it. It may be a connected DataPool
@@ -297,6 +377,23 @@ release_idle_file(GP<DjVuFile> &file, GP<DataPool> &pool)
     }
 }
 
+static void
+prune_components(EditorFiles &files)
+{
+   for(GPosition pos=files;pos;)
+   {
+      const auto f=files[pos];
+      release_idle_file(f->file, f->pool);
+      if (!f->file && !f->pool)
+      {
+         DEBUG_MSG("Removing record '" << files.key(pos) << "'\n");
+         GPosition this_pos=pos;
+         ++pos;
+         files.del(this_pos);
+      } else ++pos;
+   }
+}
+
 void
 DjVuDocEditor::clean_files_map(void)
       // Will go thru the map of files looking for unreferenced
@@ -308,23 +405,7 @@ DjVuDocEditor::clean_files_map(void)
 
    GCriticalSectionLock lock(&files_lock);
 
-      // See if there are too old items in the "cache", which are
-      // not referenced by anyone. If the corresponding DjVuFile has been
-      // modified, obtain the new data and replace the 'pool'. Clear the
-      // DjVuFile anyway. If both DataPool and DjVuFile are zero, remove
-      // the entry.
-   for(GPosition pos=files_map;pos;)
-   {
-      const GP<File> f(files_map[pos]);
-      release_idle_file(f->file, f->pool);
-      if (!f->file && !f->pool)
-      {
-         DEBUG_MSG("Removing record '" << files_map.key(pos) << "'\n");
-         GPosition this_pos=pos;
-         ++pos;
-         files_map.del(this_pos);
-      } else ++pos;
-   }
+   prune_components(files_map);
 }
 
 GP<DjVuFile>
@@ -341,13 +422,9 @@ DjVuDocEditor::url_to_file(const GURL & url, bool dont_create) const
    if (frec)
    {
       GCriticalSectionLock lock(&(const_cast<DjVuDocEditor *>(this)->files_lock));
-      GPosition pos;
-      if (files_map.contains(frec->get_load_name(), pos))
-      {
-         const GP<File> f(files_map[pos]);
-         if (f->file)
-           return f->file;
-      }
+      const auto cached=cached_decoder(files_map, frec->get_load_name());
+      if (cached)
+        return cached;
    }
 
    const_cast<DjVuDocEditor *>(this)->clean_files_map();
@@ -359,16 +436,8 @@ DjVuDocEditor::url_to_file(const GURL & url, bool dont_create) const
    if (file && frec)
    {
       GCriticalSectionLock lock(&(const_cast<DjVuDocEditor *>(this)->files_lock));
-      GPosition pos;
-      if (files_map.contains(frec->get_load_name(), pos))
-      {
-         files_map[frec->get_load_name()]->file=file;
-      }else
-      {
-         const GP<File> f(new File());
-         f->file=file;
-         const_cast<DjVuDocEditor *>(this)->files_map[frec->get_load_name()]=f;
-      }
+      cache_decoder(const_cast<DjVuDocEditor *>(this)->files_map,
+                    frec->get_load_name(), file);
    }
 
    return file;
@@ -615,6 +684,15 @@ is_insertable_page(DataPool &pool, const GURL &url)
       //
       // Will return TRUE if the file has been successfully inserted.
       // FALSE, if the file contains NDIR chunk and has been skipped.
+// A position from the alias map can serve both the duplicate check
+// and the ID lookup. Never insert an entry just to test for a match.
+static const GUTF8String *
+imported_id(const GMap<GUTF8String,GUTF8String> &aliases, const GUTF8String &name)
+{
+  const GPosition pos=aliases.contains(name);
+  return pos ? &aliases[pos] : nullptr;
+}
+
 bool
 DjVuDocEditor::insert_file(const GURL &file_url, bool is_page,
   int & file_pos, GMap<GUTF8String, GUTF8String> & name2id,
@@ -631,7 +709,7 @@ DjVuDocEditor::insert_file(const GURL &file_url, bool is_page,
       // We do not want to insert the same file twice (important when
       // we insert a group of files at the same time using insert_group())
       // So we check if we already did that and return if so.
-  if (name2id.contains(file_url.fname()))
+  if (imported_id(name2id, file_url.fname()))
     return true;
 
   if(!source)
@@ -663,6 +741,13 @@ DjVuDocEditor::insert_file(const GURL &file_url, bool is_page,
   return insert_file(file_pool,file_url,is_page,file_pos,name2id,source);
 }
 
+static void
+remember_id(GMap<GUTF8String,GUTF8String> &aliases, const GUTF8String &name,
+            const GUTF8String &id)
+{
+  aliases[name]=id;
+}
+
 // Reuse an existing include under its original ID, even when the caller
 // supplied a different filename. A matching pool can record the alias
 // early, but only equal IFF contents finish the insertion here.
@@ -680,13 +765,13 @@ reuse_include(DjVuDocument &document, DjVmDir &dir, DataPool &incoming,
       GP<DjVuFile> file=document.get_djvu_file(id, false);
       const GP<DataPool> pool=file->get_djvu_data(false);
       if (incoming.simple_compare(*pool))
-        aliases[name]=id;
+        remember_id(aliases, name, id);
       const GP<IFFByteStream> existing=IFFByteStream::create(pool->get_stream());
       const GP<IFFByteStream> candidate=IFFByteStream::create(incoming.get_stream());
       file=0;
       if (existing->compare(*candidate))
         {
-          aliases[name]=id;
+          remember_id(aliases, name, id);
           return true;
         }
     }
@@ -705,21 +790,17 @@ DjVuDocEditor::insert_file(const GP<DataPool> &file_pool,
     const GP<DjVmDir> dir(get_djvm_dir());
     G_TRY
     {
-         // Now get a unique name for this file.
-         // Check the name2id first...
       const GUTF8String name=file_url.fname();
       GUTF8String id;
-      if (name2id.contains(name))
-      {
-        id=name2id[name];
-      }else
-      {
-        if (!is_page && reuse_include(*this, *dir, *file_pool, name, name2id))
-          return true;
-        // Otherwise create a new unique ID and remember the translation
-        id=find_unique_id(name);
-        name2id[name]=id;
-      }
+      if (const auto known=imported_id(name2id, name))
+        id=*known;
+      else
+        {
+          if (!is_page && reuse_include(*this, *dir, *file_pool, name, name2id))
+            return true;
+          id=find_unique_id(name);
+          remember_id(name2id, name, id);
+        }
 
          // Good. Before we continue with the included files we want to
          // complete insertion of this one. Notice, that insertion of
@@ -747,10 +828,7 @@ DjVuDocEditor::insert_file(const GP<DataPool> &file_pool,
         file_pool, &file_url, djvm_dir->get_shared_anno_file(), errors, import_child);
       if (file_pos>=0)
         ++file_pos;
-      {
-         GCriticalSectionLock lock(&files_lock);
-         files_map[id]->pool=new_file_pool;
-      }
+      update_imported_pool(files_map, files_lock, id, new_file_pool);
     } G_CATCH(exc) {
       if (errors.length())
         errors+="\n\n";
@@ -810,7 +888,34 @@ needs_page_import(const GP<DataPool> &data, const GURL &url,
 {
   GUTF8String id;
   IFFByteStream::create(data->get_stream())->get_chunk(id);
-  return names.contains(url.fname()) || id=="FORM:DJVM";
+  return imported_id(names, url.fname()) || id=="FORM:DJVM";
+}
+
+// Report every failed source after processing the group. In particular,
+// successful insertions between failures keep their original order.
+template<class Import>
+static void
+import_sources(const GList<GURL> &sources, Import import_source)
+{
+  GUTF8String errors;
+  for (GPosition pos=sources; pos; ++pos)
+    {
+      const GURL &url=sources[pos];
+      DEBUG_MSG("Inserting file '" << url << "'\n");
+      G_TRY
+        {
+          import_source(url);
+        }
+      G_CATCH(exc)
+        {
+          if (errors.length())
+            errors+="\n\n";
+          errors+=exc.get_cause();
+        }
+      G_ENDCATCH;
+    }
+  if (errors.length())
+    G_THROW(errors);
 }
 
 void
@@ -843,13 +948,7 @@ DjVuDocEditor::insert_group(const GList<GURL> & file_urls, int page_num,
        // it assigned to shared files
     GMap<GUTF8String, GUTF8String> name2id;
 
-    GUTF8String errors;
-    for(GPosition pos=file_urls;pos;++pos)
-    {
-      const GURL &furl=file_urls[pos];
-      DEBUG_MSG( "Inserting file '" << furl << "'\n" );
-      G_TRY
-      {
+    import_sources(file_urls, [&](const GURL &furl) {
         GP<DataPool> data=DataPool::create(furl);
         if (data && furl.is_valid() && furl.is_local_file_url() && djvu_import_codec)
           djvu_import_codec(data, furl, properties.needs_compression, properties.can_compress);
@@ -864,20 +963,7 @@ DjVuDocEditor::insert_group(const GList<GURL> & file_urls, int page_num,
         {
           insert_file(furl, true, file_pos, name2id, this);
         }
-      } G_CATCH(exc)
-      {
-        if (errors.length())
-        {
-          errors+="\n\n";
-        }
-        errors+=exc.get_cause();
-      }
-      G_ENDCATCH;
-    }
-    if (errors.length())
-    {
-      G_THROW(errors);
-    }
+    });
   } G_CATCH_ALL
   {
     refresh_cb=0;
@@ -888,16 +974,23 @@ DjVuDocEditor::insert_group(const GList<GURL> & file_urls, int page_num,
   refresh_cl_data=0;
 }
 
+// Single-page imports and shared-annotation exclusions use the same
+// ordered URL list as batch operations.
+static GList<GURL>
+single_url(const GURL &url)
+{
+  GList<GURL> list;
+  list.append(url);
+  return list;
+}
+
 void
 DjVuDocEditor::insert_page(const GURL &file_url, int page_num)
 {
    DEBUG_MSG("DjVuDocEditor::insert_page(): furl='" << file_url << "'\n");
    DEBUG_MAKE_INDENT(3);
 
-   GList<GURL> list;
-   list.append(file_url);
-
-   insert_group(list, page_num);
+   insert_group(single_url(file_url), page_num);
 }
 
 void
@@ -1349,16 +1442,7 @@ DjVuDocEditor::set_file_name(const GUTF8String &id, const GUTF8String &name)
       // Change DjVmDir. It will check if the name is unique
    djvm_dir->set_file_name(id, name);
 
-      // Now find DjVuFile (if any) and rename it
-   GPosition pos;
-   if (files_map.contains(id, pos))
-   {
-      GP<File> file=files_map[pos];
-      GP<DataPool> pool=file->pool;
-      if (pool) pool->load_file();
-      GP<DjVuFile> djvu_file=file->file;
-      if (djvu_file) djvu_file->set_name(name);
-   }
+   rename_cached_component(files_map, id, name);
 }
 
 void
@@ -1468,9 +1552,7 @@ DjVuDocEditor::simplify_anno(void (* progress_cb)(float progress, void *),
    if (shared_file)
       shared_id=shared_file->get_load_name();
 
-   GList<GURL> ignore_list;
-   if (shared_id.length())
-      ignore_list.append(id_to_url(shared_id));
+   const auto ignore_list=shared_id.length() ? single_url(id_to_url(shared_id)) : GList<GURL>();
 
       // First, for every page get merged (or "flatten" or "projected")
       // annotations and store them inside the top-level page file
@@ -1553,6 +1635,15 @@ DjVuDocEditor::get_shared_anno_file(void)
    return djvu_file;
 }
 
+// Query by page ID, never by position in the thumbnail map. Missing
+// thumbnails are allowed for any page while editing a document.
+static const GP<DataPool> *
+stored_thumbnail(const EditorThumbnails &thumbnails, const GUTF8String &id)
+{
+  const GPosition pos=thumbnails.contains(id);
+  return pos ? &thumbnails[pos] : nullptr;
+}
+
 GP<DataPool>
 DjVuDocEditor::get_thumbnail(int page_num, bool dont_decode)
       // We override DjVuDocument::get_thumbnail() here because
@@ -1567,16 +1658,11 @@ DjVuDocEditor::get_thumbnail(int page_num, bool dont_decode)
    const GUTF8String id(page_to_id(page_num));
 
    GCriticalSectionLock lock(&thumb_lock);
-   const GPosition pos(thumb_map.contains(id));
-   if (pos)
-   {
-         // Get the image from the map
-      return thumb_map[pos];
-   } else
-   {
-      unfile_thumbnails();
-      return DjVuDocument::get_thumbnail(page_num, dont_decode);
-   }
+   const auto image=stored_thumbnail(thumb_map, id);
+   if (image)
+     return *image;
+   unfile_thumbnails();
+   return DjVuDocument::get_thumbnail(page_num, dont_decode);
 }
 
 int
@@ -1588,7 +1674,7 @@ DjVuDocEditor::get_thumbnails_num(void) const
    int pages_num=get_pages_num();
    for(int page_num=0;page_num<pages_num;page_num++)
    {
-     if (thumb_map.contains(page_to_id(page_num)))
+     if (stored_thumbnail(thumb_map, page_to_id(page_num)))
        cnt++;
    }
    return cnt;
@@ -1615,9 +1701,9 @@ DjVuDocEditor::get_thumbnails_size(void) const
    int pages_num=get_pages_num();
    for(int page_num=0;page_num<pages_num;page_num++)
    {
-     const GPosition pos(thumb_map.contains(page_to_id(page_num)));
-     if (pos)
-       return thumbnail_short_side(thumb_map[pos]->get_stream());
+     const auto image=stored_thumbnail(thumb_map, page_to_id(page_num));
+     if (image)
+       return thumbnail_short_side((*image)->get_stream());
   }
   return -1;
 }
@@ -1631,8 +1717,7 @@ DjVuDocEditor::remove_thumbnails(void)
    unfile_thumbnails();
 
    DEBUG_MSG("clearing thumb_map\n");
-   GCriticalSectionLock lock(&thumb_lock);
-   thumb_map.empty();
+   clear_thumbnails(thumb_map, thumb_lock);
 }
 
 // Invalidate outstanding requests before dropping the THUM entries.
@@ -1675,7 +1760,7 @@ DjVuDocEditor::unfile_thumbnails(void)
 // The caller holds thumb_lock while reading this group of images.
 static GP<DataPool>
 thumbnail_bundle(const DjVuDocEditor &editor,
-                 const GPMap<GUTF8String, DataPool> &thumbnails,
+                 const EditorThumbnails &thumbnails,
                  int first, int count, GUTF8String &last_id)
 {
   const GP<ByteStream> bytes=ByteStream::create();
@@ -1684,11 +1769,11 @@ thumbnail_bundle(const DjVuDocEditor &editor,
   for (int page=first; page<first+count; ++page)
     {
       last_id=editor.page_to_id(page);
-      const GPosition pos=thumbnails.contains(last_id);
-      if (!pos)
+      const auto image=stored_thumbnail(thumbnails, last_id);
+      if (!image)
         G_THROW( ERR_MSG("DjVuDocEditor.no_thumb") "\t"+GUTF8String(page));
       out->put_chunk("TH44");
-      out->copy(*thumbnails[pos]->get_stream());
+      out->copy(*(*image)->get_stream());
       out->close_chunk();
     }
   out->close_chunk();
@@ -1754,6 +1839,17 @@ page_thumbnail(const DjVuDocument &document, int page, int width)
   return DataPool::create(data);
 }
 
+static void
+ensure_thumbnail(DjVuDocEditor &editor, EditorThumbnails &images, int page, int width)
+{
+  const GUTF8String id=editor.page_to_id(page);
+  if (!stored_thumbnail(images, id))
+    {
+      const auto thumbnail=page_thumbnail(editor, page, width);
+      images[id]=thumbnail;
+    }
+}
+
 int
 DjVuDocEditor::generate_thumbnails(int thumb_size, int page_num)
 {
@@ -1762,12 +1858,7 @@ DjVuDocEditor::generate_thumbnails(int thumb_size, int page_num)
 
    if(page_num<(djvm_dir->get_pages_num()))
    {
-      const GUTF8String id(page_to_id(page_num));
-      if (!thumb_map.contains(id))
-        {
-          const GP<DataPool> thumbnail=page_thumbnail(*this, page_num, thumb_size);
-          thumb_map[id]=thumbnail;
-        }
+      ensure_thumbnail(*this, thumb_map, page_num, thumb_size);
       ++page_num;
    }
    else
@@ -1874,10 +1965,9 @@ DjVuDocEditor::save_file(const GUTF8String &id, const GURL &codebase,
 static GP<DataPool>
 cached_output(EditorFiles &files, const GUTF8String &id, bool standalone)
 {
-  const GPosition pos=files.contains(id);
-  if (!pos)
+  const auto entry=cached_component(files, id);
+  if (!entry)
     return 0;
-  const GP<DjVuDocEditor::File> entry=files[pos];
   if (!entry->file || (standalone && entry->pool && !entry->file->is_modified()))
     return entry->pool;
   return entry->file->get_djvu_data(false);
@@ -2028,7 +2118,7 @@ store_bundle(DjVuDocument &document, const GURL *target, GP<DataPool> &pool,
 }
 
 static void
-compress_document(DjVuDocument &document, const GP<DjVmDir> &directory,
+compress_document(DjVuDocument &document, const GP<DjVmDir> &directory, EditorFiles &files,
                   const GURL &target, bool bundled,
                   void (*codec)(GP<ByteStream> &, const GURL &, bool))
 {
@@ -2039,6 +2129,8 @@ compress_document(DjVuDocument &document, const GP<DjVmDir> &directory,
   input->seek(0, SEEK_SET);
   codec(input, target, !(const DjVmDir *)directory ||
         directory->get_files_num()==1 || bundled);
+  // Old pools are valid until the replacement document has been written.
+  files.empty();
 }
 
 // Only after a successful write can we discard custom pools. Active files
@@ -2168,8 +2260,7 @@ DjVuDocEditor::save_as(const GURL &where, bool bundled)
      {
        G_THROW( ERR_MSG("DjVuDocEditor.no_codec") );
      }
-     compress_document(*this, djvm_dir, save_doc_url, bundled, djvu_compress_codec);
-     files_map.empty();
+     compress_document(*this, djvm_dir, files_map, save_doc_url, bundled, djvu_compress_codec);
      doc_url=GURL();
    }else
    {

@@ -26,6 +26,10 @@ template void retain_destructor(decltype(DjVuFile::state.decoder) *);
 template void retain_destructor(decltype(DjVuFile::state.source) *);
 template void retain_destructor(JB2Dict::JB2Codec::NumberCells *);
 
+// The editor can inline all string-key lookups in a PIC build. Retain the
+// weak definition that earlier GCC builds provided to linked clients.
+template GCONT HNode *GSetImpl<GUTF8String>::get(const GUTF8String &) const;
+
 // GCC can devirtualize the last DArray<char> used by the message formatter.
 // Returning a complete object preserves its existing vtable and typeinfo.
 __attribute__((used)) static DArray<char> retain_message_flags()
