@@ -446,6 +446,19 @@ DjVmDir::File::set_title(const GUTF8String &xtitle) { title=xtitle; }
 // -------------- IMPLEMENTATION
 
 
+namespace djvm_dir_detail {
+// The first record determines the storage mode. Encoding additionally
+// checks that every subsequent record agrees with it.
+inline bool indirect(const GPList<DjVmDir::File> &files)
+{
+  const GPosition first = files;
+  if (!first)
+    return false;
+  const auto &file = files[first];
+  return file && file->offset == 0;
+}
+}
+
 inline bool
 DjVmDir::is_bundled(void) const
 {
@@ -456,8 +469,7 @@ inline bool
 DjVmDir::is_indirect(void) const
 {
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  return ( files_list.size() && files_list[files_list] != 0 &&
-           files_list[files_list]->offset==0 );
+  return djvm_dir_detail::indirect(files_list);
 }
 
 inline GP<DjVmDir::File> 

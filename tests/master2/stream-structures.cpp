@@ -532,6 +532,43 @@ static void page_positions()
         "Indexed lookup after reverting to page-only order");
 }
 
+static void directory_index_edits()
+{
+  using File = DjVmDir::File;
+  const auto dir = DjVmDir::create();
+  check(dir->is_bundled() && !dir->is_indirect(), "Empty directory defaults to bundled");
+
+  // A name can equal another component's ID. Each lookup must use its own index.
+  const auto dict = File::create("a", "b", "dictionary", File::INCLUDE);
+  const auto page = File::create("b", "a", "original", File::PAGE);
+  dir->insert_file(dict);
+  dir->insert_file(page);
+  check(dir->is_indirect() && dir->id_to_file("a") == dict && dir->name_to_file("a") == page,
+        "DIRM independent ID and name keys");
+  dir->set_file_title("b", "updated");
+  dir->set_file_name("b", "new");
+  check(dir->title_to_file("updated") == page && !dir->name_to_file("a") &&
+        dir->name_to_file("new") == page, "Rename and retitle by ID");
+  bool missing = false;
+  try { dir->set_file_title("new", "wrong"); }
+  catch (const GException &error) { missing = strstr(error.get_cause(), "DjVmDir.no_info"); }
+  check(missing && page->get_title() == "updated", "A save name is not a load ID");
+
+  page->offset = 64;
+  bool mixed = false;
+  try { dir->encode(ByteStream::create()); }
+  catch (const GException &error) { mixed = strstr(error.get_cause(), "DjVmDir.bad_dir"); }
+  check(mixed && dir->is_indirect(), "Encoding validates offsets beyond the first component");
+  dir->delete_file("a");
+  check(dir->is_bundled() && !dir->name_to_file("b") && dir->id_to_file("b") == page &&
+        dir->get_page_pos(0) == 0, "Remove an include while retaining its namesake page");
+  dir->delete_file("new");
+  check(dir->get_files_num() == 1, "Removal requires the load ID");
+  dir->delete_file("b");
+  check(!dir->get_files_num() && !dir->get_pages_num() && !dir->name_to_file("new"),
+        "Empty indexes after removing the last page");
+}
+
 static void directory_insertion()
 {
   typedef DjVmDir::File File;
@@ -637,6 +674,7 @@ int main(int argc, char **argv)
             }
           puts("PASS DIRM versions 0 and 1, bundled and indirect, plain and BOM titles");
           directory_boundaries();
+          directory_index_edits();
           directory_insertion();
           page_positions();
           selection(false);

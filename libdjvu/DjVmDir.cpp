@@ -404,19 +404,26 @@ index_directory(const GPList<DjVmDir::File> &files, GPMap<GUTF8String, DjVmDir::
 
 namespace {
 
-GP<DjVmDir::File>
-lookup_file(const GPMap<GUTF8String, DjVmDir::File> &index, const GUTF8String &key)
+// Save names and load IDs are independent namespaces. A miss in one
+// index must never fall back to the other, even when a key is required.
+enum class DirectoryKey { SaveName, LoadId };
+
+template<class Indexes>
+GP<DirectoryFile>
+lookup_file(const Indexes &indexes, DirectoryKey kind, const GUTF8String &key)
 {
-  GPosition pos;
-  if (index.contains(key, pos))
+  const auto &index = kind == DirectoryKey::LoadId ? indexes.by_id : indexes.by_name;
+  const GPosition pos = index.contains(key);
+  if (pos)
     return index[pos];
   return nullptr;
 }
 
-GP<DjVmDir::File>
-require_file(const GPMap<GUTF8String, DjVmDir::File> &index, const GUTF8String &id)
+template<class Indexes>
+GP<DirectoryFile>
+require_file(const Indexes &indexes, const GUTF8String &id)
 {
-  GP<DjVmDir::File> file = lookup_file(index, id);
+  GP<DirectoryFile> file = lookup_file(indexes, DirectoryKey::LoadId, id);
   if (!file)
     G_THROW(ERR_MSG("DjVmDir.no_info") "\t" + GUTF8String(id));
   return file;
@@ -464,13 +471,29 @@ page_at(const GPArray<DjVmDir::File> &pages, int number)
 
 // A page-only directory has identical physical and logical positions.
 // Use the directory's own index, never a page number cached in a shared file.
+struct DirectorySize
+{
+  int components;
+  int pages;
+  bool direct_position(int number) const
+  {
+    return number >= 0 && components == pages;
+  }
+};
+
+DirectorySize directory_size(const DirectoryFiles &files, const GPArray<DirectoryFile> &pages)
+{
+  return {files.size(), pages.size()};
+}
+
 GP<DirectoryFile>
 component_at(const DirectoryFiles &files, const GPArray<DirectoryFile> &pages,
              int number, int *page)
 {
-  if (number >= files.size())
+  const auto size = directory_size(files, pages);
+  if (number >= size.components)
     return nullptr;
-  if (number >= 0 && files.size() == pages.size())
+  if (size.direct_position(number))
     {
       if (page)
         *page = number;
@@ -487,8 +510,9 @@ component_at(const DirectoryFiles &files, const GPArray<DirectoryFile> &pages,
 
 int page_position(const DirectoryFiles &files, const GPArray<DirectoryFile> &pages, int number)
 {
-  if (number >= 0 && pages.size() == files.size())
-    return number < pages.size() ? number : -1;
+  const auto size = directory_size(files, pages);
+  if (size.direct_position(number))
+    return number < size.pages ? number : -1;
   const auto file = page_at(pages, number);
   return file ? component_position(files, file) : -1;
 }
@@ -569,7 +593,7 @@ remove_page(GPArray<DjVmDir::File> &pages, const GP<DjVmDir::File> &file,
 }
 
 template<class Indexes>
-void insert_component(Indexes &indexes, GPList<DjVmDir::File> &files,
+int insert_component(Indexes &indexes, GPList<DjVmDir::File> &files,
                       const GP<DjVmDir::File> &file, const GUTF8String &id,
                       const GUTF8String &name, int position, int DjVmDir::File::*number)
 {
@@ -585,8 +609,11 @@ void insert_component(Indexes &indexes, GPList<DjVmDir::File> &files,
 
   // Appending is the usual path when assembling a document. The page
   // count already excludes dictionaries, thumbnails and shared annotations.
-  int page = indexes.pages.size();
-  if (position >= files.size())
+  const auto size = directory_size(files, indexes.pages);
+  int page = size.pages;
+  if (position < 0)
+    position = size.components;
+  if (position >= size.components)
     files.append(file);
   else
     {
@@ -595,17 +622,27 @@ void insert_component(Indexes &indexes, GPList<DjVmDir::File> &files,
     }
   if (file->is_page())
     insert_page(indexes.pages, page, file, number);
+  return position;
 }
 
 template<class Indexes>
-void unregister_component(Indexes &indexes, const GP<DjVmDir::File> &file,
-                          const GUTF8String &id, const GUTF8String &name,
-                          int DjVmDir::File::*number)
+void remove_component(Indexes &indexes, DirectoryFiles &files, const GUTF8String &id,
+                      GUTF8String DirectoryFile::*name, int DirectoryFile::*number)
 {
-  indexes.by_name.del(name);
-  indexes.by_id.del(id);
-  if (file->is_page())
-    remove_page(indexes.pages, file, number);
+  // A shared record can be renamed independently of the directory.
+  // Match its current ID in physical order, as before.
+  for (GPosition pos = files; pos; ++pos)
+    {
+      const GP<DirectoryFile> file = files[pos];
+      if (id != file->get_load_name())
+        continue;
+      indexes.by_name.del((*file).*name);
+      indexes.by_id.del(file->get_load_name());
+      if (file->is_page())
+        remove_page(indexes.pages, file, number);
+      files.del(pos);
+      return;
+    }
 }
 
 template<class Indexes>
@@ -621,7 +658,7 @@ void rename_component(Indexes &indexes, const GPList<DjVmDir::File> &files,
       if (file->get_load_name() != id && (*file).*field == name)
         G_THROW(ERR_MSG("DjVmDir.name_in_use") "\t" + GUTF8String(name));
     }
-  GP<DjVmDir::File> file = require_file(indexes.by_id, id);
+  GP<DjVmDir::File> file = require_file(indexes, id);
   GUTF8String &current = (*file).*field;
   indexes.by_name.del(current);
   current = name;
@@ -640,7 +677,8 @@ DjVmDir::decode(const GP<ByteStream> &gstr)
   try
     {
       const int ver = read_directory_header(*gstr, files_list);
-      DEBUG_MSG("DIRM version=" << ver << ", files=" << files_list.size() << "\n");
+      DEBUG_MSG("DIRM version=" << ver << ", files="
+                << directory_size(files_list, indexes.pages).components << "\n");
       const auto set_flags = [ver](File &file, unsigned char flags) {
         if (!ver)
           {
@@ -690,27 +728,39 @@ write_directory_string(ByteStream &stream, const GUTF8String &value)
 }
 
 static bool
+distinct_field(const GUTF8String &value, const GUTF8String &fallback)
+{
+  return value.length() && value != fallback;
+}
+
+static bool
 directory_has_name(const GUTF8String &id, const GUTF8String &name,
                    const GUTF8String &oldname, bool rename, bool previous)
 {
   if (!rename)
-    return name.length() && name!=id;
+    return distinct_field(name, id);
   // A nonempty replacement name preserves the existing flag.
   if (!name)
-    return oldname.length() && oldname!=name;
+    return distinct_field(oldname, name);
   return previous;
 }
 
 static void
-write_directory_names(ByteStream &stream, const GUTF8String &id,
-                      const GUTF8String &name, const GUTF8String &title,
-                      bool with_name, bool with_title)
+write_optional_field(ByteStream &stream, const GUTF8String &value, bool present)
 {
-  write_directory_string(stream, id);
-  if (with_name && name.length())
-    write_directory_string(stream, name);
-  if (with_title && title.length())
-    write_directory_string(stream, title);
+  if (present && value.length())
+    write_directory_string(stream, value);
+}
+
+// When renaming, the save name becomes the wire ID and the previous
+// spelling becomes the optional name. Preserve the legacy presence test.
+static void
+write_directory_names(ByteStream &stream, const GUTF8String &id,
+                      const GUTF8String &name, const GUTF8String &oldname,
+                      bool rename, bool with_name)
+{
+  write_directory_string(stream, rename && !!name ? name : id);
+  write_optional_field(stream, rename ? oldname : name, with_name);
 }
 
 namespace {
@@ -719,7 +769,7 @@ bool bundled_directory(const DirectoryFiles &files)
   GPosition pos = files;
   if (!pos)
     return true;
-  const bool bundled = files[pos]->offset != 0;
+  const bool bundled = !djvm_dir_detail::indirect(files);
   for (++pos; pos; ++pos)
     if (bundled != (files[pos]->offset != 0))
       G_THROW(ERR_MSG("DjVmDir.bad_dir"));
@@ -772,17 +822,16 @@ DjVmDir::encode(const GP<ByteStream> &gstr, const bool bundled, const bool do_re
       file.flags |= File::HAS_NAME;
     else
       file.flags &= ~File::HAS_NAME;
-    if (file.title.length() && file.title != file.id)
+    if (distinct_field(file.title, file.id))
       file.flags |= File::HAS_TITLE;
     else
       file.flags &= ~File::HAS_TITLE;
     return file.flags;
   };
   write_directory(gstr, files_list, bundled, set_flags, [rename](ByteStream &out, const File &file) {
-    const GUTF8String &id = rename && !!file.name ? file.name : file.id;
-    const GUTF8String &name = rename ? file.oldname : file.name;
-    write_directory_names(out, id, name, file.title,
-                          file.flags & File::HAS_NAME, file.flags & File::HAS_TITLE);
+    write_directory_names(out, file.id, file.name, file.oldname, rename,
+                          file.flags & File::HAS_NAME);
+    write_optional_field(out, file.title, file.flags & File::HAS_TITLE);
   });
 }
 
@@ -798,14 +847,14 @@ GP<DjVmDir::File>
 DjVmDir::name_to_file(const GUTF8String &name) const
 {
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  return lookup_file(indexes.by_name, name);
+  return lookup_file(indexes, DirectoryKey::SaveName, name);
 }
 
 GP<DjVmDir::File>
 DjVmDir::id_to_file(const GUTF8String &id) const
 {
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  return lookup_file(indexes.by_id, id);
+  return lookup_file(indexes, DirectoryKey::LoadId, id);
 }
 
 GP<DjVmDir::File>
@@ -834,14 +883,14 @@ int
 DjVmDir::get_files_num(void) const
 {
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  return files_list.size();
+  return directory_size(files_list, indexes.pages).components;
 }
 
 int
 DjVmDir::get_pages_num(void) const
 {
    GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   return indexes.pages.size();
+   return directory_size(files_list, indexes.pages).pages;
 }
 
 int
@@ -871,10 +920,8 @@ DjVmDir::insert_file(const GP<File> &file, int pos_num)
   DEBUG_MSG("DjVmDir::insert_file(): name='" << file->name << "', pos=" << pos_num << "\n");
   DEBUG_MAKE_INDENT(3);
   GCriticalSectionLock lock(&class_lock);
-  if (pos_num < 0)
-    pos_num = files_list.size();
-  insert_component(indexes, files_list, file, file->id, file->name, pos_num, &File::page_num);
-  return pos_num;
+  return insert_component(indexes, files_list, file, file->id, file->name,
+                          pos_num, &File::page_num);
 }
 
 void
@@ -883,15 +930,7 @@ DjVmDir::delete_file(const GUTF8String &id)
   DEBUG_MSG("Deleting file with id='" << (const char *)id << "'\n");
   DEBUG_MAKE_INDENT(3);
   GCriticalSectionLock lock(&class_lock);
-  for (GPosition pos = files_list; pos; ++pos)
-    {
-      GP<File> file = files_list[pos];
-      if (id != file->id)
-        continue;
-      unregister_component(indexes, file, file->id, file->name, &File::page_num);
-      files_list.del(pos);
-      break;
-    }
+  remove_component(indexes, files_list, id, &File::name, &File::page_num);
 }
 
 void
@@ -905,18 +944,25 @@ void
 DjVmDir::set_file_title(const GUTF8String &id, const GUTF8String &title)
 {
   GCriticalSectionLock lock(&class_lock);
-  require_file(indexes.by_id, id)->set_title(title);
+  require_file(indexes, id)->set_title(title);
+}
+
+// Both save-name passes must visit components in physical order.
+template<class Visit>
+static void
+visit_save_names(const DirectoryFiles &files, Visit visit)
+{
+  for (GPosition pos = files; pos; ++pos)
+    visit(files[pos]);
 }
 
 void
 DjVmDir::confine_save_names(void)
 {
-  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  for(GPosition pos=files_list;pos;++pos)
-  {
-    GP<File> file=files_list[pos];
+  GCriticalSectionLock lock(&class_lock);
+  visit_save_names(files_list, [](GP<File> file) {
     file->set_save_name(File::safe_component(file->get_save_name()));
-  }
+  });
 }
 
 typedef GMap<GUTF8String,void *> SavedNames;
@@ -926,14 +972,13 @@ static void
 collect_conflicts(const GPList<DjVmDir::File> &files, bool bundled,
                   SavedNames &used, NameConflicts &conflicts)
 {
-  for (GPosition pos=files; pos; ++pos)
-    {
-      const GUTF8String name = files[pos]->check_save_name(bundled).downcase();
-      if (used.contains(name))
-        conflicts[name].append(files[pos]);
-      else
-        used[name] = 0;
-    }
+  visit_save_names(files, [&](const GP<DirectoryFile> &file) {
+    const GUTF8String name = file->check_save_name(bundled).downcase();
+    if (used.contains(name))
+      conflicts[name].append(file);
+    else
+      used[name] = 0;
+  });
 }
 
 static GUTF8String
