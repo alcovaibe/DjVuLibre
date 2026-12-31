@@ -184,6 +184,12 @@ It executes the existing native regression checks without changing the shipped l
 
 ## Local static analysis
 
+The [eighth dependency review](dependencies.md#eighth-pass-after-2812364)
+tracks the 27 locations from 2812364. Eleven counts decreased, with
+all 27 still above ten. See the [benchmark instructions](dependencies.md#measuring-the-cost-of-each-operation)
+for local timing and allocation measurements and the [verification results](dependencies.md#verification-scope)
+for compatibility with 2812364 and upstream 3.5.30.1.
+
 The [seventh dependency review](dependencies.md#seventh-pass-after-3f9930c)
 tracks all 30 remaining locations from 3f9930c. Three reached ten or
 fewer dependencies and 17 others improved. All 27 open locations exceed

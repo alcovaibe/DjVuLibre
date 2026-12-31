@@ -2,6 +2,232 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Eighth pass after 2812364
+
+The [starting point](https://github.com/alcovaibe/DjVuLibre/commit/2812364a1b398bdf6ca60cd073802fa0e2dbdce3)
+has **27** findings. The [same five queries](../../tests/master2/quality.qls)
+still report those **27** locations, all for `cpp/architecture/classes-with-many-dependencies`.
+Eleven counts decreased, sixteen stayed the same and none increased.
+The sum over these 27 locations fell from **585 to 560** (4.3%). The
+previous total of 613 also included three classes already below the
+reporting threshold. The threshold remains greater than ten, with no
+exclusions or suppressions.
+
+### What the metric counts
+
+| Class or union | Before | After | In declarations after |
+| --- | ---: | ---: | ---: |
+| `JB2Image` | 12 | 11 | 11 |
+| `lt_XMLParser` | 13 | 12 | 11 |
+| `DjVuANT` | 14 | 13 | 12 |
+| `IW44Image` | 17 | 16 | 14 |
+| `DjVuMessageLite` | 18 | 17 | 15 |
+| `DjVuPalette` | 20 | 18 | 13 |
+| `lt_XMLTags` | 27 | 22 | 20 |
+| `DjVmDoc` | 26 | 23 | 21 |
+| `DataPool` | 29 | 28 | 20 |
+| `JB2Dict::JB2Codec` | 31 | 30 | 26 |
+| `DjVuDocument` | 59 | 51 | 39 |
+| `DjVuTXT::Zone` | 11 | 11 | 11 |
+| `GMapPoly` | 11 | 11 | 11 |
+| `IWPixmap::Encode` | 11 | 11 | 11 |
+| `GIFFManager` | 12 | 12 | 12 |
+| `GUTF8String` | 12 | 12 | 11 |
+| `ddjvu_message_s` | 12 | 12 | 12 |
+| `DjVuErrorList` | 13 | 13 | 13 |
+| `DjVuTXT` | 13 | 13 | 12 |
+| `DjVuPort` | 14 | 14 | 14 |
+| `DjVuToPS` | 17 | 17 | 17 |
+| `GBitmap` | 17 | 17 | 15 |
+| `DjVuPortcaster` | 18 | 18 | 17 |
+| `DjVmDir` | 26 | 26 | 14 |
+| `DjVuImage` | 28 | 28 | 28 |
+| `DjVuDocEditor` | 50 | 50 | 29 |
+| `DjVuFile` | 54 | 54 | 37 |
+
+Every remaining class already has more than ten dependencies in its
+declaration. The four at eleven illustrate different constraints.
+
+* `DjVuTXT::Zone` exposes its child list and selection types. The
+  private stream functions still have exported symbols.
+* `GMapPoly` has a virtual coordinate enumerator, public factories and
+  two in-place arrays. Replacing the arrays with pointers changes the
+  object layout.
+* `IWPixmap::Encode` uses a different type, `IW44Image::Codec::Encode`,
+  for each channel encoder. Its mask initialization symbol is also
+  present in the shared library.
+* `JB2Image` exposes both full and regional rendering and direct blit
+  access. Its blit list occupies the original storage.
+
+The [declaration breakdown](#counting-the-original-50-locations) also
+counts template specializations. When both complete and incomplete
+types appear across translation units, the extractor can report two
+entries for one spelling. Fourteen of the 25 reductions came from
+resolving such entries. In particular `lt_XMLParser` benefits from the
+available image definition without a change to its parser implementation.
+The other eleven came from method bodies. These numbers measure source
+coupling. They do not predict memory use or runtime.
+
+### Implementation and regressions
+
+* [Standalone includes](../../tests/master2/abi-check.py) exercise
+  bitmap handles in JB2 and IW44, stream access in data pools and
+  message loading, map areas in annotations, and the directory,
+  navigation, image and stream types used by the document interfaces.
+  All seven examples failed on the old headers. Compile each with just
+  its entry header in C++11 and C++17 using `abi-check.py --layout`.
+  The additional includes can increase compile-time work. The installed
+  C headers, public signatures, class fields and virtual slots stay intact.
+* [Document requests](../../tests/master2/lizard-documents.cpp) use
+  one queue lookup under the original lock, including the second check
+  when inserting after a source lookup. Stored TH44 extraction, image
+  decoding and queue removal have separate responsibilities. Keep a
+  reference to the image until the lock on its flags has been released.
+  The test queues a duplicate and two consecutive completions behind a
+  pending request, checks pool identity and bytes, and then drains the queue.
+* [Directory tests](../../tests/master2/stream-structures.cpp) cover
+  interleaved pages and dictionaries, insertion in the middle, appending
+  beyond the end, deletion and a DIRM round trip. A normal append takes
+  its page number from the existing page index, avoiding a walk over
+  all previous components. A positional insert still counts preceding
+  pages. Rebuilding the indexes preserves the order of duplicate errors.
+* [Text selection](../../tests/master2/annotation-io.cpp) visits nodes
+  directly. The tree owns each child by value, so only entries supplied
+  before the call need a duplicate check. An initially empty list takes
+  linear time. A nonempty list still costs up to one scan of its original
+  entries per match. Ties, existing duplicates, padding and the reversed
+  final line of a multiline selection retain their previous semantics.
+* [Geometry and XML](../../tests/master2/lizard-text.cpp) check signed
+  coordinates, growth across many vertices, a subclass with a custom
+  coordinate list, mixed content, processing instructions, snapshot
+  ownership and repeated keys. ANTa and XML share a growing decimal
+  buffer. XML still calls the virtual enumerator once. Tag parsing borrows
+  the current token only while it is alive. Internal lookup borrows
+  child lists and converts both search keys once per traversal.
+* [Palette tests](../../tests/master2/codec-roundtrip.cpp) cover ties,
+  duplicate colors and failure during replacement. The histogram allocates
+  exactly one sample per bin. Nearest-color search stops at the first
+  exact match. Decode validates both replacement arrays before committing.
+* [IW44 tests](../../tests/master2/iw44-chunks.cpp) include empty color
+  images and ten baseline signatures across a 32-pixel block boundary,
+  with and without a mask. Gray and color samples go directly into the
+  padded transform buffer. An empty plane skips the filters and a padded
+  plane must fit their signed offsets. Shared four-tap interpolation and
+  lifting helpers multiply signed sums by nine. The old left shifts on
+  negative values were undefined under C++11. Color reconstruction also
+  uses multiplication. The transform scale and rounding constants stay
+  the same.
+
+All six C++ regression programs above run in `make check` for both
+native profiles. The seven independent header clients run separately
+as part of the ABI comparison.
+
+### Measuring the cost of each operation
+
+Build the [optional benchmark](../../tests/master2/architecture-cost.cpp)
+with each minimal static library on Linux x86-64. Set `client` to this
+revision's benchmark source for **both** builds. Set `src` to that build's
+source tree, `build` to its configured directory and `prefix` to its
+installation. GNU ld wraps the scalar and array forms of `operator new`
+in the linked objects. No additional library is required.
+
+```sh
+g++ -DHAVE_CONFIG_H -I"$build" -I"$src/libdjvu" -std=c++11 -O3 -DNDEBUG \
+  "$client" "$prefix/lib/libdjvulibre.a" -Wl,--wrap=_Znwm -Wl,--wrap=_Znam \
+  -lm -pthread -o "$build/architecture-cost"
+"$build/architecture-cost"
+```
+
+One untimed warm-up precedes eleven timed calls. The program checks
+result stability and reports median elapsed microseconds and mean
+allocation counts and requested bytes per call. The byte counts include
+repeated allocations and exclude other allocation mechanisms. They
+cannot be used as peak RSS. Timings depend on the host. There is no
+timing threshold in the test suite.
+
+The Linux x86-64 comparison used one CPU core after the builds finished.
+The table reports the median of three runs per binary, reversing their
+execution order between pairs. Allocation counts were stable across
+all runs. Times are indicative for these synthetic inputs only.
+
+| Operation | Before (µs) | After (µs) | Calls before → after | Bytes before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Append 4,096 components (3,072 pages) | 50,376.7 | 2,165.2 | 12,320 → 12,320 | 884,944 → 884,944 |
+| Collect 3,200 words | 15,913.6 | 55.4 | 3,200 → 3,200 | 76,800 → 76,800 |
+| Select words on 80 lines | 184.9 | 58.4 | 6,521 → 3,161 | 156,504 → 75,864 |
+| Select rectangles on 80 lines | 77.9 | 71.2 | 3,282 → 3,163 | 107,194 → 104,338 |
+| ANTa for 4,096 vertices | 5,884.5 | 94.3 | 20,547 → 81 | 189,307,299 → 268,945 |
+| XML for 4,096 vertices | 15,554.0 | 419.7 | 65,560 → 8,233 | 412,662,860 → 801,613 |
+| Reduce 16,384 bins to one color | 210.4 | 57.4 | 15 → 3 | 262,228 → 131,124 |
+| Index 2,000 children in 100 groups | 538.5 | 174.1 | 4,322 → 126 | 60,820 → 3,976 |
+| IW44 full chroma, 2,048 × 1,536 | 76,616.5 | 72,735.6 | 2,963 → 2,962 | 46,427,200 → 43,281,472 |
+
+The IW44 allocation difference is exactly one byte per source pixel
+(3 MiB here). The encoder still needs the transform and coefficient
+storage. There is a code size trade-off. GNU `size` reported a text
+increase from 1,709,794 to 1,719,334 bytes for the Linux shared library.
+
+These results do not establish an overall speedup. In particular,
+the first benchmark during parallel builds gave unstable IW44 times
+(105 to 268 ms for the candidate). The single-core repeat above gave
+72 to 73 ms. In a separate end-to-end export of `djvulibre-book-ru.djvu`,
+five pairs gave medians of 414 and 484 ms, while 21 alternating pairs
+gave 432 and 418 ms. The XML was identical. Treat the whole-book timing
+difference as inconclusive.
+
+### Verification scope
+
+The [quality run](#counting-the-original-50-locations) used clean full
+builds, GCC 14.2, C++11, system JPEG 2.1.5 and TIFF 4.7.0, CodeQL CLI
+2.27.7 and C++ queries 1.10.2. The minimal profile disables shared
+libraries, JPEG, TIFF and XML tools. The quality suite is independent
+of a security audit.
+
+* Linux x86-64 produced 76 full and 69 minimal PASS lines in each
+  revision. The installed smoke suites passed 20 and 16 groups. All six
+  changed test clients passed with the baseline headers and library
+  and with the candidate. Binaries linked against 2812364 also ran with
+  the new shared library. CLI, document, annotation and XML regressions
+  passed, with two codec-dependent CLI skips in the minimal build.
+* All 219 pages in six sample documents matched in the strict pixel
+  and text comparison (PGM at 128 × 128) and in XML. Input checksums
+  remained unchanged. Additional local comparisons covered 40,000
+  selections, 138 palette runs and 700 progressive IW44 streams. The
+  RGB channel converters agreed for all 16,777,216 input colors.
+* On the original IW44 translation units the new chunk test reproduced
+  17 negative left shifts and two invalid pointer computations under
+  UBSan. The six regression programs passed with AddressSanitizer and
+  UBSan on the eight edited implementation units and test clients,
+  linked with the remaining uninstrumented minimal objects. LeakSanitizer
+  could not suspend threads on this host. Leak detection was disabled
+  for these runs and remains unverified.
+* Both installed headers, SONAME, 2,864 dynamic and 2,867 distinct
+  static definitions are identical to the baseline on Linux. GCC matched
+  76 virtual tables and 285 original class layouts against the C++98
+  snapshot. C++11 and C++17 agree on the 16 added storage records.
+  Including the navigation header on both sides accounts for the two
+  additional virtual tables. Field probes checked 210 fields in 18 types
+  and 68 protected paths. The public header matrix passed 38 probes.
+* In the separate [API 23 comparison](cxx11.md#moving-an-application-from-upstream)
+  against upstream 3.5.30.1, the 16 installed C layouts, 152 C and 25
+  C++ MiniExp definitions matched. Both revisions ran the upstream C11
+  and C++98 clients without relinking. The 90 other upstream definitions
+  absent or changed in 2812364 remain the same. Applications using private
+  C++ internals should continue to rebuild against matching headers.
+* LLVM-MinGW builds linked a DLL, 17 tools and one C client per target.
+  Export names matched on x86 (3,052), x64 (3,053) and ARM64 (3,052),
+  with 281 distinct imports resolved on each. Layout probes agreed on
+  all 210 fields. These builds used XML tools without JPEG or TIFF.
+  The larger include set repeats existing Clang diagnostics for
+  inline DLL imports. Each cross-build emitted 5,209 ignored-attribute
+  diagnostics, up from 5,104, covering the same 167 method names.
+  Native Windows execution and MSVC remain unverified.
+* Clang-tidy covered 80 production units, the changed C++ sources
+  including tests, and C++11 and C++17 header checks. ShellCheck
+  covered five scripts. Lizard reported no production function above 15.
+* Automake `distcheck` passed. The gzip, bzip2 and xz archives had
+  identical payloads, with all 468 tracked files among the 491 entries.
+
 ## Seventh pass after 3f9930c
 
 On 31 December 2026, the [baseline build](https://github.com/alcovaibe/DjVuLibre/commit/3f9930c65b7f13f6e72c439386487e3557ec2ca2)
