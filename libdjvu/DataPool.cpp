@@ -765,6 +765,176 @@ public:
    ~Trigger() override {};
 };
 
+namespace {
+using Reader = DataPool::Reader;
+using Trigger = DataPool::Trigger;
+using Callback = void (*)(void *);
+
+// Both queues keep a strong reference until the wait or callback is over.
+template<class Queue, class T>
+void enqueue(Queue &queue, const GP<T> &item)
+{
+  GCriticalSectionLock guard(&queue.lock);
+  queue.list.append(item);
+}
+
+template<class Queue, class T>
+void remove_pending(Queue &queue, const GP<T> &item)
+{
+  GCriticalSectionLock guard(&queue.lock);
+  GPosition pos;
+  if (queue.list.search(item, pos))
+    queue.list.del(pos);
+}
+
+// Scope ends before get_data retries the read, including on an exception.
+template<class Queue>
+class WaitingReader
+{
+  Queue &queue;
+  const GP<Reader> &reader;
+public:
+  WaitingReader(Queue &q, const GP<Reader> &r) : queue(q), reader(r)
+  { enqueue(queue, reader); }
+  ~WaitingReader() { remove_pending(queue, reader); }
+};
+
+// The caller holds the queue lock. A null filter wakes all readers,
+// including those waiting for a change in EOF or stop state.
+template<class Queue>
+void signal_readers(const Queue &queue, const DataPool::BlockList *filter,
+                    bool restart = false)
+{
+  for (GPosition pos = queue.list; pos; ++pos)
+    {
+      Reader &reader = *queue.list[pos];
+      if (!filter || filter->get_bytes(reader.offset, 1))
+        {
+          if (restart)
+            reader.reenter_flag = true;
+          reader.event.set();
+        }
+    }
+}
+
+template<class State>
+void await_data(const DataPool &source, const State &state,
+                const DataPool::BlockList &blocks, Reader &reader)
+{
+  for (;;)
+    {
+      if (state.stop)
+        G_THROW(DataPool::Stop);
+      if (reader.reenter_flag)
+        G_THROW(ERR_MSG("DataPool.reenter"));
+      if (state.eof || blocks.get_bytes(reader.offset, 1) || source.is_connected())
+        return;
+      if (state.stop_blocked)
+        G_THROW(DataPool::Stop);
+      reader.event.wait();
+    }
+}
+
+template<class Queue, class Visit>
+void visit_triggers(Queue &queue, Visit visit, bool clear_after = false)
+{
+  GCriticalSectionLock lock(&queue.lock);
+  for (GPosition pos = queue.list; pos; )
+    {
+      GP<Trigger> trigger = queue.list[pos];
+      ++pos;
+      visit(*trigger);
+    }
+  if (clear_after)
+    queue.list.empty();
+}
+
+int trigger_length(int start, int length, int extent)
+{
+  return length < 0 && extent > 0 ? extent - start : length;
+}
+
+// File-backed pools have all bytes ready as soon as the connection opens.
+template<class Queue>
+void complete_triggers(Queue &queue)
+{
+  visit_triggers(queue, [](const Trigger &trigger) {
+    call_callback(trigger.callback, trigger.cl_data);
+  }, true);
+}
+
+bool range_ready(const DataPool::BlockList &blocks, int start, int length)
+{
+  return length >= 0 && blocks.get_bytes(start, length) == length;
+}
+
+// Leave the selected entry visible to del_trigger until its callback
+// finishes. Never acquire the callback monitor while holding the list lock.
+template<class Queue>
+GP<Trigger> next_trigger(Queue &queue, const DataPool &source,
+                         const DataPool::BlockList &blocks)
+{
+  GCriticalSectionLock lock(&queue.lock);
+  for (GPosition pos = queue.list; pos; ++pos)
+    {
+      GP<Trigger> trigger = queue.list[pos];
+      if (source.is_eof() || range_ready(blocks, trigger->start, trigger->length))
+        return trigger;
+    }
+  return 0;
+}
+
+template<class Queue>
+void dispatch_ready(Queue &queue, const DataPool &source,
+                    const DataPool::BlockList &blocks)
+{
+  while (GP<Trigger> trigger = next_trigger(queue, source, blocks))
+    {
+      {
+        GMonitorLock lock(&trigger->disabled);
+        if (!trigger->disabled)
+          call_callback(trigger->callback, trigger->cl_data);
+      }
+      remove_pending(queue, trigger);
+    }
+}
+
+template<class Queue>
+void register_trigger(Queue &queue, const GP<DataPool> &master, int base,
+                      int start, int length, Callback callback, void *data)
+{
+  GP<Trigger> trigger = new Trigger(start, length, callback, data);
+  if (master)
+    master->add_trigger(base + start, length, callback, data);
+  enqueue(queue, trigger);
+}
+
+template<class Queue>
+GP<Trigger> detach_trigger(Queue &queue, Callback callback, void *data)
+{
+  GCriticalSectionLock lock(&queue.lock);
+  for (GPosition pos = queue.list; pos; ++pos)
+    {
+      GP<Trigger> trigger = queue.list[pos];
+      if (trigger->callback == callback && trigger->cl_data == data)
+        {
+          queue.list.del(pos);
+          return trigger;
+        }
+    }
+  return 0;
+}
+
+template<class Queue>
+void cancel_triggers(Queue &queue, Callback callback, void *data)
+{
+  // Disabling takes the monitor held during dispatch. Wait only after
+  // releasing the list lock so a callback can unregister itself.
+  while (GP<Trigger> trigger = detach_trigger(queue, callback, data))
+    trigger->disabled = 1;
+}
+} // namespace
+
 class DataPool::Counter
 {
 private:
@@ -902,20 +1072,15 @@ DataPool::~DataPool(void)
   GP<DataPool> pool = this->pool;
   {
 	 // Wait until the static_trigger_cb() exits
-      GCriticalSectionLock lock(&trigger_lock);
+      GCriticalSectionLock lock(&triggers.callback_lock);
       if (pool)
         pool->del_trigger(static_trigger_cb, this);
       del_trigger(static_trigger_cb, this);
   }
   if (pool)
-  {
-      GCriticalSectionLock lock(&triggers_lock);
-      for(GPosition pos=triggers_list;pos;++pos)
-      {
-	 GP<Trigger> trigger=triggers_list[pos];
-	 pool->del_trigger(trigger->callback, trigger->cl_data);
-      }
-  }
+    visit_triggers(triggers, [&](const Trigger &trigger) {
+      pool->del_trigger(trigger.callback, trigger.cl_data);
+    });
   delete block_list;
   delete active_readers;
 }
@@ -944,16 +1109,10 @@ DataPool::connect(const GP<DataPool> & pool_in, int start_in, int length_in)
 
    wake_up_all_readers();
    
-      // Pass registered trigger callbacks to the DataPool
-   GCriticalSectionLock lock(&triggers_lock);
-   for(GPosition pos=triggers_list;pos;++pos)
-   {
-      GP<Trigger> t=triggers_list[pos];
-      int tlength=t->length;
-      if (tlength<0 && range.length>0)
-        tlength=range.length-t->start;
-      pool->add_trigger(range.start+t->start, tlength, t->callback, t->cl_data);
-   }
+   visit_triggers(triggers, [&](const Trigger &trigger) {
+     const int length = trigger_length(trigger.start, trigger.length, range.length);
+     pool->add_trigger(range.start + trigger.start, length, trigger.callback, trigger.cl_data);
+   });
 }
 
 void
@@ -1005,14 +1164,7 @@ DataPool::connect(const GURL &furl_in, int start_in, int length_in)
 
       wake_up_all_readers();
    
-	 // Call every trigger callback
-      GCriticalSectionLock lock(&triggers_lock);
-      for(GPosition pos=triggers_list;pos;++pos)
-      {
-	 GP<Trigger> t=triggers_list[pos];
-	 call_callback(t->callback, t->cl_data);
-      }
-      triggers_list.empty();
+      complete_triggers(triggers);
    }
 }
 
@@ -1108,23 +1260,10 @@ DataPool::added_data(const int offset, const int size)
      // Modify map of blocks
   block_list->add_range(offset, size);
    
-     // Wake up all threads, which may be waiting for this data
   {
-    GCriticalSectionLock lock(&readers_lock);
-    for(GPosition pos=readers_list;pos;++pos)
-    {
-      GP<Reader> reader=readers_list[pos];
-      if (block_list->get_bytes(reader->offset, 1))
-      {
-        DEBUG_MSG("waking up reader: offset=" << reader->offset <<
-          ", size=" << reader->size << "\n");
-        DEBUG_MAKE_INDENT(3);
-        reader->event.set();
-      }
-    }
+    GCriticalSectionLock lock(&readers.lock);
+    signal_readers(readers, block_list);
   }
-
-    // And call triggers
   check_triggers();
 
       // Do not undo the following two lines. The reason why we need them
@@ -1199,16 +1338,6 @@ open_pool_stream(DataPool &owner, const GURL &url,
   return file;
 }
 
-static void
-remove_waiting_reader(GPList<DataPool::Reader> &readers, GCriticalSection &lock,
-                      const GP<DataPool::Reader> &reader)
-{
-  GCriticalSectionLock guard(&lock);
-  GPosition pos;
-  if (readers.search(reader, pos))
-    readers.del(pos);
-}
-
 int
 DataPool::get_data(void *buffer, int offset, int sz, int level)
 {
@@ -1266,22 +1395,10 @@ DataPool::get_data(void *buffer, int offset, int sz, int level)
       return 0;
     }
   GP<Reader> reader=new Reader(offset, sz);
-  // Only registration needs the list lock. Release it before waiting.
-  G_TRY
-    {
-      {
-        GCriticalSectionLock guard(&readers_lock);
-        readers_list.append(reader);
-      }
-      wait_for_data(reader);
-    }
-  G_CATCH_ALL
-    {
-      remove_waiting_reader(readers_list, readers_lock, reader);
-      G_RETHROW;
-    }
-  G_ENDCATCH;
-  remove_waiting_reader(readers_list, readers_lock, reader);
+  {
+    WaitingReader<ReaderQueue> waiting(readers, reader);
+    wait_for_data(reader);
+  }
   return get_data(buffer, reader->offset, reader->size, level);
 }
 
@@ -1294,24 +1411,7 @@ DataPool::wait_for_data(const GP<Reader> & reader)
 	     ", length=" << reader->size << "\n");
    DEBUG_MAKE_INDENT(3);
 
-   for(;;)
-   {
-      if (read_state.stop)
-        G_THROW( DataPool::Stop );
-      if (reader->reenter_flag)
-        G_THROW( ERR_MSG("DataPool.reenter") );
-      if (read_state.eof || block_list->get_bytes(reader->offset, 1))
-        return;
-      if (pool || furl.is_local_file_url())
-        return;
-
-      if (read_state.stop_blocked)
-        G_THROW( DataPool::Stop );
-
-      DEBUG_MSG("calling event.wait()...\n");
-      reader->event.wait();
-   }
-   
+   await_data(*this, read_state, *block_list, *reader);
    DEBUG_MSG("Got some data to read\n");
 }
 
@@ -1321,9 +1421,8 @@ DataPool::wake_up_all_readers(void)
    DEBUG_MSG("DataPool::wake_up_all_readers(): waking up all readers\n");
    DEBUG_MAKE_INDENT(3);
 
-   GCriticalSectionLock lock(&readers_lock);
-   for(GPosition pos=readers_list;pos;++pos)
-      readers_list[pos]->event.set();
+   GCriticalSectionLock lock(&readers.lock);
+   signal_readers(readers, nullptr);
 }
 
 void
@@ -1387,14 +1486,8 @@ DataPool::restart_readers(void)
    DEBUG_MSG("DataPool::restart_readers(): telling all readers to reenter\n");
    DEBUG_MAKE_INDENT(3);
    
-   GCriticalSectionLock slock(&readers_lock);
-   for(GPosition pos=readers_list;pos;++pos)
-   {
-      GP<Reader> reader=readers_list[pos];
-      reader->reenter_flag=true;
-      reader->event.set();
-   }
-      
+   GCriticalSectionLock lock(&readers.lock);
+   signal_readers(readers, nullptr, true);
    if (pool)
      pool->restart_readers();
 }
@@ -1456,51 +1549,7 @@ DataPool::check_triggers(void)
   DEBUG_MAKE_INDENT(3);
 
   if (!pool && !furl.is_local_file_url())
-    while(true)
-      {
-	GP<Trigger> trigger;
-
-	// First find a candidate (trigger, which needs to be called)
-	// Don't remove it from the list yet. del_trigger() should
-	// be able to find it if necessary and disable.
-	{
-	  GCriticalSectionLock list_lock(&triggers_lock);
-	  for(GPosition pos=triggers_list;pos;++pos)
-	    {
-	      GP<Trigger> t=triggers_list[pos];
-	      if (is_eof()
-		  || (t->length>=0 &&
-		      block_list->get_bytes(t->start, t->length)==t->length))
-		{
-		  trigger=t;
-		  break;
-		}
-	    }
-	}
-
-	if (trigger)
-	  {
-	    // Now check that the trigger is not disabled
-	    // and lock the trigger->disabled lock for the duration
-	    // of the trigger. This will block the del_trigger() and
-	    // will postpone client's destruction (usually following
-	    // the call to del_trigger())
-	    {
-	      GMonitorLock lock(&trigger->disabled);
-	      if (!trigger->disabled)
-		call_callback(trigger->callback, trigger->cl_data);
-	    }
-
-	    // Finally - remove the trigger from the list.
-	    GCriticalSectionLock list_lock(&triggers_lock);
-	    for(GPosition pos=triggers_list;pos;++pos)
-	      if (triggers_list[pos]==trigger)
-		{
-		  triggers_list.del(pos);
-		  break;
-		}
-	  } else break;
-      }
+    dispatch_ready(triggers, *this, *block_list);
 }
 
 void
@@ -1520,38 +1569,27 @@ DataPool::add_trigger(int tstart, int tlength,
 	     ", length=" << tlength << ", func=" << (void *) callback << "\n");
    DEBUG_MAKE_INDENT(3);
    
-   if (callback)
-   {
-      if (is_eof())
-      {
-        call_callback(callback, cl_data);
-      }else
-      {
-         GP<DataPool> pool = this->pool;
-	 if (pool)
-	 {
-	       // We're connected to a DataPool
-	       // Just pass the triggers down remembering it in the list
-	    if (tlength<0 && range.length>0) tlength=range.length-tstart;
-	    GP<Trigger> trigger=new Trigger(tstart, tlength, callback, cl_data);
-	    pool->add_trigger(range.start+tstart, tlength, callback, cl_data);
-	    GCriticalSectionLock lock(&triggers_lock);
-	    triggers_list.append(trigger);
-	 } 
-         else if (!furl.is_local_file_url())
-	 {
-	       // We're not connected to anything and maintain our own data
-	    if (tlength>=0 && block_list->get_bytes(tstart, tlength)==tlength)
-	       call_callback(callback, cl_data);
-	    else
-	    {
-              GP<Trigger> trigger=new Trigger(tstart, tlength, callback, cl_data);
-              GCriticalSectionLock lock(&triggers_lock);
-              triggers_list.append(trigger);
-	    }
-	 }
-      }
-   }
+   if (!callback)
+     return;
+   if (is_eof())
+     {
+       call_callback(callback, cl_data);
+       return;
+     }
+
+   GP<DataPool> master = pool;
+   if (master)
+     {
+       tlength = trigger_length(tstart, tlength, range.length);
+       register_trigger(triggers, master, range.start, tstart, tlength, callback, cl_data);
+     }
+   else if (!furl.is_local_file_url())
+     {
+       if (range_ready(*block_list, tstart, tlength))
+         call_callback(callback, cl_data);
+       else
+         register_trigger(triggers, master, 0, tstart, tlength, callback, cl_data);
+     }
 }
 
 void
@@ -1560,38 +1598,7 @@ DataPool::del_trigger(void (* callback)(void *), void * cl_data)
    DEBUG_MSG("DataPool::del_trigger(): func=" << (void *) callback << "\n");
    DEBUG_MAKE_INDENT(3);
 
-   for(;;)
-   {
-      GP<Trigger> trigger;
-      {
-	 GCriticalSectionLock lock(&triggers_lock);
-	 for(GPosition pos=triggers_list;pos;)
-	 {
-	    GP<Trigger> t=triggers_list[pos];
-	    if (t->callback==callback && t->cl_data==cl_data)
-	    {
-	       trigger=t;
-	       GPosition this_pos=pos;
-	       ++pos;
-	       triggers_list.del(this_pos);
-	       break;
-	    } else
-              ++pos;
-	 }
-      }
-
-	 // Above we removed the trigger from the list and unlocked the list
-	 // Now we will disable it and will wait if necessary (if the
-	 // trigger is currently being processed by check_triggers())
-	 // check_triggers() locks the trigger for the duration of the
-	 // trigger callback. Thus we will wait for the trigger callback
-	 // to finish and avoid client's destruction.
-      if (trigger)
-        trigger->disabled=1;
-      else
-        break;
-   }
-
+   cancel_triggers(triggers, callback, cl_data);
    GP<DataPool> pool = this->pool;
    if (pool)
      pool->del_trigger(callback, cl_data);
@@ -1613,7 +1620,7 @@ DataPool::trigger_cb(void)
 {
       // Don't want to be destroyed while I'm here. Can't use GP<> life saver
       // because it may be called from the constructor
-   GCriticalSectionLock lock(&trigger_lock);
+   GCriticalSectionLock lock(&triggers.callback_lock);
    
    DEBUG_MSG("DataPool::trigger_cb() called\n");
    DEBUG_MAKE_INDENT(3);

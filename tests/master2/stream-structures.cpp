@@ -2,6 +2,7 @@
 // Check the C++ stream, directory, locale and selection APIs without external codecs.
 #include "config.h"
 #include "BSByteStream.h"
+#include "DataPool.h"
 #include "DjVmDir.h"
 #include "DjVuMessage.h"
 #include "DjVuText.h"
@@ -10,6 +11,10 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef UNIX
+#if HAVE_PTHREAD
+#include <atomic>
+#include <thread>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -270,6 +275,74 @@ static void stream_factories()
   puts("PASS memory, views, snapshots, encoding and stdio streams");
 }
 
+static void count_trigger(void *context)
+{
+  ++*static_cast<int *>(context);
+}
+
+static void trigger_queues()
+{
+  GP<DataPool> source = DataPool::create();
+  GP<DataPool> window = DataPool::create();
+  int ready = 0, canceled = 0, full = 0, done = 0;
+  window->add_trigger(1, count_trigger, &ready);
+  window->add_trigger(-1, count_trigger, &full);
+  window->connect(source, 2, 4);
+  window->add_trigger(1, 2, count_trigger, &canceled);
+  window->add_trigger(-1, count_trigger, &canceled);
+  window->del_trigger(count_trigger, &canceled);
+  source->add_trigger(-1, count_trigger, &done);
+  source->add_data("abc", 3);
+  check(!ready && !full, "A forwarded threshold is relative to the window");
+  source->add_data("d", 1);
+  check(ready == 1 && !full, "Forwarded threshold waits for the last requested byte");
+  source->add_data("ef", 2);
+  check(ready == 1 && full == 1 && !done && !canceled && window->is_eof(),
+        "A bounded window completes before its source");
+  int immediate = 0;
+  source->add_trigger(2, 4, count_trigger, &immediate);
+  check(immediate == 1, "An available range invokes the callback immediately");
+  source->set_eof();
+  source->set_eof();
+  check(done == 1 && ready == 1 && full == 1 && !canceled,
+        "Fire each trigger once and remove all registrations with matching data");
+}
+
+#if defined(UNIX) && HAVE_PTHREAD
+static void waiting_readers()
+{
+  GP<DataPool> source = DataPool::create();
+  std::atomic<int> ready(0);
+  char bytes[2] = {};
+  auto read = [&](int index) {
+    ++ready;
+    source->get_data(&bytes[index], index * 3, 1);
+  };
+  std::thread first(read, 0), second(read, 1);
+  while (ready != 2)
+    std::this_thread::yield();
+  source->add_data("d", 3, 1);
+  source->add_data("a", 0, 1);
+  first.join();
+  second.join();
+  check(bytes[0] == 'a' && bytes[1] == 'd', "Wake readers for separate sparse writes");
+
+  bool stopped = false;
+  std::thread blocked([&] {
+    ++ready;
+    G_TRY { source->get_data(bytes, 2, 1); }
+    G_CATCH(ex) { stopped = ex.cmp_cause(DataPool::Stop) == 0; }
+    G_ENDCATCH;
+  });
+  while (ready != 3)
+    std::this_thread::yield();
+  source->stop(true);
+  blocked.join();
+  check(stopped && source->get_data(bytes, 3, 1) == 1 && bytes[0] == 'd',
+        "Cancel a missing byte without interrupting available reads");
+}
+#endif
+
 static void descriptors()
 {
 #ifdef UNIX
@@ -392,6 +465,10 @@ int main(int argc, char **argv)
           compare_chunks();
           native_exceptions();
           stream_factories();
+          trigger_queues();
+#if defined(UNIX) && HAVE_PTHREAD
+          waiting_readers();
+#endif
           descriptors();
           for (int format = 0; format < 4; ++format)
             {

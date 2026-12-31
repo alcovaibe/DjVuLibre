@@ -581,14 +581,20 @@ private:
       ByteRange() : add_at(0), start(0), length(-1) {}
    } range;
 
-      // List of readers waiting for data
-   GPList<Reader>	readers_list;
-   GCriticalSection	readers_lock;
+   // Each waiting list owns its lock. Keep fields in their original
+   // order so existing clients retain the same layout.
+   struct ReaderQueue
+   {
+      GPList<Reader> list;
+      GCriticalSection lock;
+   } readers;
 
-      // Triggers
-   GPList<Trigger>	triggers_list;		// List of passed or our triggers
-   GCriticalSection	triggers_lock;		// Lock for the list above
-   GCriticalSection	trigger_lock;		// Lock for static_trigger_cb()
+   struct TriggerQueue
+   {
+      GPList<Trigger> list;
+      GCriticalSection lock;
+      GCriticalSection callback_lock; // protects static_trigger_cb during teardown
+   } triggers;
 
    void		init(void);
    void		wait_for_data(const GP<Reader> & reader);
