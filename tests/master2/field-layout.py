@@ -65,6 +65,11 @@ FIELDS = {
     "DjVuNavDir": """
         lock baseURL page2name=pages.names name2page=lookup.by_name url2page=lookup.by_url""",
     "DjVmDir0": "name2file=files.by_name num2file=files.by_number.entries",
+    "DjVuTXT": "textUTF8 page_zone",
+    "DjVuTXT::Zone": "ztype rect text_start text_length children zone_parent",
+    "IW44Image": "db_frac ymap cbmap crmap cslice cserial cbytes",
+    "IWBitmap": "ycodec",
+    "IWPixmap": "crcb_delay crcb_half ycodec cbcodec crcodec",
     "GMapPoly": "open points sides xx=xx.values yy=yy.values",
     "JB2Dict": "comment inherited_shapes inherited_dict shapes=local.shapes boxes=local.boxes",
     "JB2Image": "width height blits=blits.entries reproduce_old_bug",
@@ -101,7 +106,9 @@ def protected_paths():
 
 def includes():
     yield '#include "config.h"'
-    for header in ("DjVuToPS", "DataPool", "JB2Image", "ZPCodec", "DjVuDocEditor", "DjVuFile",
+    # IWBitmap and IWPixmap have definitions only in the implementation view.
+    yield '#define IW44IMAGE_IMPLIMENTATION'
+    for header in ("IW44Image", "DjVuText", "DjVuToPS", "DataPool", "JB2Image", "ZPCodec", "DjVuDocEditor", "DjVuFile",
                    "DjVmNav", "DjVuNavDir", "DjVmDir0", "MMRDecoder", "GMapAreas",
                    "DjVuPort", "DjVuPalette", "DjVmDir"):
         yield f'#include "{header}.h"'
