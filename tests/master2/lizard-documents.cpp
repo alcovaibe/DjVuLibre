@@ -279,6 +279,32 @@ void renamed_page_ids()
         "retain the other parent when a save name matches a load ID");
 }
 
+void include_order()
+{
+  const auto editor = DjVuDocEditor::create_wait();
+  for (int i = 0; i != 3; ++i)
+    {
+      auto data = page();
+      editor->insert_page(data, GURL::UTF8("memory://doc/p" + GUTF8String(i) + ".djvu"));
+    }
+  const auto parent = editor->get_djvu_file(0);
+  const auto first = editor->page_to_id(1);
+  const auto second = editor->page_to_id(2);
+  parent->insert_file(first, 1);
+  parent->insert_file(second, 2);
+  parent->insert_file(first, 3);
+  auto snapshot = parent->get_included_files(false);
+  check(snapshot.size() == 2 && snapshot[snapshot.nth(0)]->get_url().fname() == first &&
+        snapshot[snapshot.nth(1)]->get_url().fname() == second,
+        "reuse the first occurrence of a repeated include");
+  check(!parent->find_ndir() && !parent->decode_ndir(), "visit children without navigation");
+  parent->unlink_file(first);
+  auto remaining = parent->get_included_files();
+  check(remaining.size() == 1 && remaining[remaining.nth(0)] == snapshot[snapshot.nth(1)] &&
+        snapshot.size() == 2 && snapshot[snapshot.nth(0)]->get_url().fname() == first &&
+        parent->get_chunks_number() == 2, "unlink every occurrence and preserve prior snapshots");
+}
+
 void linked_page_removal()
 {
   GP<DjVuDocEditor> editor = DjVuDocEditor::create_wait();
@@ -616,6 +642,7 @@ int main()
     batch_removal(true, true);
     batch_removal(false, true);
     renamed_page_ids();
+    include_order();
     linked_page_removal();
     GP<ThumbnailDocument> thumbnails = new ThumbnailDocument;
     thumbnails->exercise();

@@ -204,7 +204,7 @@ DjVuFile::init(const GP<ByteStream> & str)
   GUTF8String buffer;
   buffer.format("djvufile:/%p.djvu", this);
   DEBUG_MSG("DjVuFile::DjVuFile(): url is "<<(const char *)buffer<<"\n");
-  state.source.url=GURL::UTF8(buffer);
+  state.source.url=GURL(buffer);
   
   // Set it here because trigger will call other DjVuFile's functions
   state.initialized=true;
@@ -323,6 +323,49 @@ DjVuFile::get_memory_usage(void) const
    return size;
 }
 
+// Callers either hold the include lock or traverse an independent snapshot.
+// Keep the original INCL order, including for recursive first-match searches.
+template<class Visit>
+static void
+visit_includes(const GPList<DjVuFile> &files, Visit visit)
+{
+  for (GPosition pos=files; pos; ++pos)
+    visit(files[pos]);
+}
+
+template<class T, class Find>
+static GP<T>
+search_includes(const GPList<DjVuFile> &files, Find find)
+{
+  for (GPosition pos=files; pos; ++pos)
+    {
+      const auto result = find(files[pos]);
+      if (result)
+        return result;
+    }
+  return 0;
+}
+
+static bool
+all_includes_present(const GPList<DjVuFile> &files)
+{
+  for (GPosition pos=files; pos; ++pos)
+    if (!files[pos]->is_all_data_present())
+      return false;
+  return true;
+}
+
+// Keep the child alive, but release the list lock before waiting or stopping.
+static GP<DjVuFile>
+decoding_include(const GPList<DjVuFile> &files, GCriticalSection &guard)
+{
+  GCriticalSectionLock lock(&guard);
+  for (GPosition pos=files; pos; ++pos)
+    if (files[pos]->is_decoding())
+      return files[pos];
+  return 0;
+}
+
 GPList<DjVuFile>
 DjVuFile::get_included_files(bool only_created)
 {
@@ -380,18 +423,7 @@ DjVuFile::wait_for_finish(bool self)
     //
     // Locking is required by GMonitor interface too, btw.
     GMonitorLock lock(&state.events.finish_mon);
-    GP<DjVuFile> file;
-    {
-      GCriticalSectionLock lock(&state.includes.lock);
-      for(GPosition pos=state.includes.files;pos;++pos)
-      {
-        GP<DjVuFile> & f=state.includes.files[pos];
-        if (f->is_decoding())
-        {
-          file=f; break;
-        }
-      }
-    }
+    const auto file = decoding_include(state.includes.files, state.includes.lock);
     if (file)
     {
       state.events.finish_mon.wait();
@@ -436,15 +468,10 @@ DjVuFile::notify_file_flags_changed(const DjVuFile * src,
     if (src!=this && are_incl_files_created() && is_data_present())
     {
       // Check if all children have data
-      bool all=true;
+      bool all;
       {
         GCriticalSectionLock lock(&state.includes.lock);
-        for(GPosition pos=state.includes.files;pos;++pos)
-          if (!state.includes.files[pos]->is_all_data_present())
-          {
-            all=false;
-            break;
-          }
+        all = all_includes_present(state.includes.files);
       }
       if (all)
       {
@@ -513,9 +540,7 @@ DjVuFile::decode_func(void)
     DEBUG_MSG("waiting for children termination\n");
     // Check for termination status
     GCriticalSectionLock lock(&state.includes.lock);
-    for(GPosition pos=state.includes.files;pos;++pos)
-    {
-      GP<DjVuFile> & f=state.includes.files[pos];
+    visit_includes(state.includes.files, [&](const GP<DjVuFile> &f) {
       if (f->is_decode_failed())
 	G_THROW( ERR_MSG("DjVuFile.decode_fail") );
       if (f->is_decode_stopped())
@@ -528,7 +553,7 @@ DjVuFile::decode_func(void)
 	  DEBUG_MSG("status='" << f->get_flags() << "\n");
 	  G_THROW( ERR_MSG("DjVuFile.not_finished") );
 	}
-    }
+    });
   } G_CATCH(exc) {
     G_TRY {
       if (!exc.cmp_cause(DataPool::Stop))
@@ -591,7 +616,7 @@ include_url(DjVuFile &parent, DjVuPortcaster &ports, const GUTF8String &name)
 {
   GURL url = ports.id_to_url(&parent, name);
   if (url.is_empty())
-    url = GURL::UTF8(name, parent.get_url().base());
+    url = GURL(name, parent.get_url().base());
   return url;
 }
 
@@ -606,15 +631,42 @@ resolve_include(DjVuFile &parent, DjVuPortcaster &ports, const GUTF8String &name
   return url;
 }
 
-// Both lookups run under the caller's include-list lock.
-static GPosition
+// The caller holds the list lock. Resolution compares component names,
+// while unlinking operates on the entire resolved URL.
+static GP<DjVuFile>
 find_include(const GPList<DjVuFile> &files, const GURL &url)
 {
+  const auto name = url.fname();
+  for (GPosition pos=files; pos; ++pos)
+    if (files[pos]->get_url().fname() == name)
+      return files[pos];
+  return 0;
+}
+
+static void
+register_include(GPList<DjVuFile> &files, const GURL &url,
+                 GP<DjVuFile> &file, int file_num)
+{
   GPosition pos;
-  for (pos = files; pos; ++pos)
-    if (files[pos]->get_url().fname() == url.fname())
-      break;
-  return pos;
+  const auto known = find_include(files, url);
+  if (known)
+    file = known;
+  else if (file_num < 0 || !(pos = files.nth(file_num)))
+    files.append(file);
+  else
+    files.insert_before(pos, file);
+}
+
+static void
+remove_includes(GPList<DjVuFile> &files, const GURL &url)
+{
+  for (GPosition pos=files; pos;)
+    {
+      GPosition current=pos;
+      ++pos;
+      if (files[current]->get_url() == url)
+        files.del(current);
+    }
 }
 
 static void
@@ -643,9 +695,9 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
     // Now see if there is already a file with this *name* created
     {
       GCriticalSectionLock lock(&state.includes.lock);
-      GPosition pos = find_include(state.includes.files, incl_url);
-      if (pos)
-        return state.includes.files[pos];
+      const auto known = find_include(state.includes.files, incl_url);
+      if (known)
+        return known;
     }
     
     // No. We have to request a new file
@@ -705,17 +757,7 @@ DjVuFile::process_incl_chunk(ByteStream & str, int file_num)
     // added by someone else
     {
       GCriticalSectionLock lock(&state.includes.lock);
-      GPosition pos = find_include(state.includes.files, incl_url);
-      if (pos)
-      {
-        file=state.includes.files[pos];
-      } else if (file_num<0 || !(pos=state.includes.files.nth(file_num)))
-      {
-        state.includes.files.append(file);
-      } else 
-      {
-        state.includes.files.insert_before(pos, file);
-      }
+      register_include(state.includes.files, incl_url, file, file_num);
     }
     return file;
   }
@@ -834,18 +876,16 @@ DjVuFile::get_fgjd(int block)
     {
       int active = 0;
       GPList<DjVuFile> incs = get_included_files();
-      for (GPosition pos=incs.firstpos(); pos; ++pos)
-      {
-        GP<DjVuFile> file = incs[pos];
+      const auto dict = search_includes<JB2Dict>(incs, [&](const GP<DjVuFile> &file) {
         if (file->is_decoding())
           active = 1;
-        GP<JB2Dict> fgjd = file->get_fgjd();
-        if (fgjd)
+        return file->get_fgjd();
+      });
+      if (dict)
         {
           state.events.chunk_mon.leave();
-          return fgjd;
+          return dict;
         }
-      }
       // Exit if non-blocking mode
       if (! block)
         break;
@@ -1421,8 +1461,9 @@ DjVuFile::stop_decode(bool sync)
     {
       // First - ask every included child to stop in async mode
       GCriticalSectionLock lock(&state.includes.lock);
-      for(GPosition pos=state.includes.files;pos;++pos)
-        state.includes.files[pos]->stop_decode(0);
+      visit_includes(state.includes.files, [](const GP<DjVuFile> &file) {
+        file->stop_decode(0);
+      });
       
 //      if (state.decoder.data_pool) state.decoder.data_pool->stop();
     }
@@ -1431,18 +1472,7 @@ DjVuFile::stop_decode(bool sync)
     {
       while(1)
       {
-        GP<DjVuFile> file;
-        {
-          GCriticalSectionLock lock(&state.includes.lock);
-          for(GPosition pos=state.includes.files;pos;++pos)
-          {
-            GP<DjVuFile> & f=state.includes.files[pos];
-            if (f->is_decoding())
-            {
-              file=f; break;
-            }
-          }
-        }
+        const auto file = decoding_include(state.includes.files, state.includes.lock);
         if (!file) break;
         
         file->stop_decode(1);
@@ -1472,8 +1502,9 @@ DjVuFile::stop(bool only_blocked)
   state.flags|=only_blocked ? BLOCKED_STOPPED : STOPPED;
   if (state.source.data_pool) state.source.data_pool->stop(only_blocked);
   GCriticalSectionLock lock(&state.includes.lock);
-  for(GPosition pos=state.includes.files;pos;++pos)
-    state.includes.files[pos]->stop(only_blocked);
+  visit_includes(state.includes.files, [only_blocked](const GP<DjVuFile> &file) {
+    file->stop(only_blocked);
+  });
 }
 
 // Navigation, relocation, annotation merging and serialization all follow
@@ -1505,11 +1536,10 @@ DjVuFile::find_ndir(GMap<GURL, void *> & map)
   if (visit_file(map, state.source.url) != AlreadyVisited)
   {
     GPList<DjVuFile> list=get_included_files(false);
-    for(GPosition pos=list;pos;++pos)
-    {
-      GP<DjVuNavDir> d=list[pos]->find_ndir(map);
-      if (d) return d;
-    }
+    const auto result = search_includes<DjVuNavDir>(list, [&](const GP<DjVuFile> &file) {
+      return file->find_ndir(map);
+    });
+    if (result) return result;
   }
   return 0;
 }
@@ -1590,11 +1620,10 @@ DjVuFile::decode_ndir(GMap<GURL, void *> & map)
     if (dir) return dir;
     
     GPList<DjVuFile> list=get_included_files(false);
-    for(GPosition pos=list;pos;++pos)
-    {
-      GP<DjVuNavDir> d=list[pos]->decode_ndir(map);
-      if (d) return d;
-    }
+    const auto result = search_includes<DjVuNavDir>(list, [&](const GP<DjVuFile> &file) {
+      return file->decode_ndir(map);
+    });
+    if (result) return result;
     state.source.data_pool->clear_stream();
   }
   return 0;
@@ -1684,8 +1713,9 @@ DjVuFile::get_merged_anno(const GP<DjVuFile> & file,
     // either create all included files or will use only
     // those that have already been created
     GPList<DjVuFile> list=file->get_included_files(!file->is_data_present());
-    for(GPosition pos=list;pos;++pos)
-      get_merged_anno(list[pos], gstr_out, ignore_list, level+1, max_level, map);
+    visit_includes(list, [&](const GP<DjVuFile> &child) {
+      get_merged_anno(child, gstr_out, ignore_list, level+1, max_level, map);
+    });
 
     merge_local_annotations(*file, file->state.anno_lock, ignore_list,
                             gstr_out, level, max_level);
@@ -1859,15 +1889,12 @@ DjVuFile::trigger_cb(void)
   if (!are_incl_files_created())
     process_incl_chunks();
   
-  bool all=true;
   GPList<DjVuFile> files_list;
   {
     GCriticalSectionLock lock(&state.includes.lock);
     files_list = state.includes.files;
   }
-  for(GPosition pos=files_list;pos&&(all=files_list[pos]->is_all_data_present());++pos)
-    EMPTY_LOOP;
-  if (all)
+  if (all_includes_present(files_list))
   {
     DEBUG_MSG("DjVuFile::trigger_cb(): We have ALL data for '" << state.source.url << "'\n");
     state.flags|=ALL_DATA_PRESENT;
@@ -1905,13 +1932,14 @@ DjVuFile::move(GMap<GURL, void *> & map, const GURL & dir_url)
 {
   if (visit_file(map, state.source.url) != AlreadyVisited)
   {
-    state.source.url=GURL::UTF8(state.source.url.name(),dir_url);
+    state.source.url=GURL(state.source.url.name(), dir_url);
     
     
     // Leave the lock here!
     GCriticalSectionLock lock(&state.includes.lock);
-    for(GPosition pos=state.includes.files;pos;++pos)
-      state.includes.files[pos]->move(map, dir_url);
+    visit_includes(state.includes.files, [&](const GP<DjVuFile> &file) {
+      file->move(map, dir_url);
+    });
   }
 }
 
@@ -1932,7 +1960,7 @@ DjVuFile::set_name(const GUTF8String &name)
 {
   DEBUG_MSG("DjVuFile::set_name(): name='" << name << "'\n");
   DEBUG_MAKE_INDENT(3);
-  state.source.url=GURL::UTF8(name,state.source.url.base());
+  state.source.url=GURL(name, state.source.url.base());
 }
 
 //*****************************************************************************
@@ -2448,13 +2476,7 @@ DjVuFile::unlink_file(const GUTF8String &id)
   {
     const GURL url=include_url(*this, *get_portcaster(), id);
     GCriticalSectionLock lock(&state.includes.lock);
-    for (GPosition pos=state.includes.files; pos;)
-      {
-        GPosition current=pos;
-        ++pos;
-        if (state.includes.files[current]->get_url()==url)
-          state.includes.files.del(current);
-      }
+    remove_includes(state.includes.files, url);
   }
   state.source.data_pool=edit_includes(state.source.data_pool, id, IncludeEdit::Unlink);
   state.chunks_number=-1;
