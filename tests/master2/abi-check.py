@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Compare installed Linux DjVuLibre libraries and run precompiled client binaries."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -32,11 +33,38 @@ def soname(library):
     require(found == ["libdjvulibre.so.21"], f"Unexpected SONAME in {library}: {found}")
 
 
+def check_headers(old, new):
+    # Keep the byte comparison strict except for the exact MiniExp header
+    # transition after eae819d. Any further edit needs its own review.
+    numeric_fix = (
+        "9e48b8b65f363c2b8b568ec95e92dfa93fe4d5aaf20bfe8b617a7fdfd80686c5",
+        "ded0c8547d57bb1ec17ae1138a86862b234a05878401f8550ef15c7a3d54cb77",
+    )
+    for name in ("ddjvuapi.h", "miniexp.h"):
+        headers = [(p / "include/libdjvu" / name).read_bytes() for p in (old, new)]
+        if headers[0] != headers[1]:
+            hashes = tuple(hashlib.sha256(data).hexdigest() for data in headers)
+            require(name == "miniexp.h" and hashes == numeric_fix, f"Changed {name}")
+            print("PASS reviewed MiniExp integer encoding change")
+
+
 def check_clients(old, new, upstream=False, reference=None):
     # Link just once against the first prefix. Use the same binary with each DSO.
     with tempfile.TemporaryDirectory() as work:
         read = Path(work) / "read"
         legacy = Path(work) / "legacy"
+        numbers = []
+        for i, prefix in enumerate(dict.fromkeys((old, new))):
+            for var, compiler, lang, mode in (("CC", "cc", "c", "c11"),
+                                              ("CXX", "c++", "c++", "c++98")):
+                # The inline code comes from the chosen header. The DSO
+                # produces and consumes the same tags through miniexp_double.
+                client = Path(work) / f"numbers-{i}-{mode}"
+                subprocess.run([*shlex.split(os.environ.get(var, compiler)), f"-std={mode}",
+                                f"-I{prefix / 'include'}", f"-L{old / 'lib'}", "-x", lang,
+                                ROOT / "tests/master2/miniexp-numbers.c", "-ldjvulibre",
+                                "-o", client], check=True)
+                numbers.append(client)
         flags = [f"-I{old / 'include'}", f"-L{old / 'lib'}"]
         cflags = ["-DDJVU_TEST_RENDER_OUTPUT"]
         if upstream:
@@ -67,11 +95,13 @@ int main() {
         for prefix in dict.fromkeys((old, new)):
             dirs = [str(prefix / "lib"), os.environ.get("LD_LIBRARY_PATH", "")]
             env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, dirs)))
-            for client in (legacy, read):
+            for client in (legacy, read, *numbers):
                 links = subprocess.check_output(["ldd", client], text=True, env=env)
                 expected = str(prefix / "lib/libdjvulibre.so.21")
                 require(f"libdjvulibre.so.21 => {expected} " in links, links)
             subprocess.run([legacy], env=env, check=True, timeout=30)
+            for client in numbers:
+                subprocess.run([client], env=env, check=True, timeout=30)
             for name, count in (("djvu2spec", 39), ("djvu3spec", 71),
                                 ("djvulibre-book-en", 57), ("djvulibre-book-ru", 48),
                                 ("lizard2002", 2), ("lizard2007", 2)):
@@ -378,9 +408,7 @@ def main():
         require(not before.samefile(after), "Expected two separate installations")
         check_upstream(old, new, symbols(before, False), symbols(after, False))
         return
-    for name in ("ddjvuapi.h", "miniexp.h"):
-        header = "include/libdjvu/" + name
-        require((old / header).read_bytes() == (new / header).read_bytes(), f"Changed {name}")
+    check_headers(old, new)
     library = "lib/libdjvulibre." + ("a" if args.static else "so")
     before, after = old / library, new / library
     require(not before.samefile(after), "Expected two separate installations")

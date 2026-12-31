@@ -51,6 +51,7 @@ extern "C" {
 # endif
 #endif
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 
@@ -99,14 +100,25 @@ static inline int miniexp_numberp(miniexp_t p) {
    Assume that the expression is indeed a number. */
 
 static inline int miniexp_to_int(miniexp_t p) {
-  return (((int)(size_t)(p))>>2);
+  const unsigned int bits = (unsigned int)(size_t)p;
+  /* Decode a negative payload without a signed right shift or a
+     conversion of an out-of-range unsigned value to int. */
+  if (bits > (unsigned int)INT_MAX)
+    return -1 - (int)((~bits) >> 2);
+  return (int)(bits >> 2);
 }
 
 /* miniexp_number --
    Constructs the expression corresponding to an integer. */
 
 static inline miniexp_t miniexp_number(int x) {
-  return (miniexp_t) (size_t) ((x<<2)|3);
+  /* The tag occupies the low two bits of an int-sized word. Preserve
+     the original sign extension when a pointer is wider than int. */
+  const unsigned int bits = ((unsigned int)x << 2) | 3u;
+  size_t tag = (size_t)bits;
+  if (bits > (unsigned int)INT_MAX)
+    tag |= ~(size_t)UINT_MAX;
+  return (miniexp_t)tag;
 }
    
 

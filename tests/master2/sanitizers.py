@@ -10,7 +10,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 MODES = {
-    'asan-ubsan': '-fsanitize=address,undefined -fno-sanitize-recover=all',
+    'asan-ubsan': '-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all',
+    'ubsan': '-fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all',
     'lsan': '-fsanitize=leak',
 }
 

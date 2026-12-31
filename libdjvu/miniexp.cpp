@@ -1270,10 +1270,16 @@ miniexp_to_double(miniexp_t p)
 miniexp_t 
 miniexp_double(double x)
 {
-  miniexp_t exp = miniexp_number((int)(x));
-  if (x != (double)miniexp_to_int(exp))
-    exp = miniexp_floatnum(x);
-  return exp;
+  // Only convert inside the signed payload range. This also keeps
+  // infinities and NaNs out of the floating-to-integer conversion.
+  const int maximum = INT_MAX / 4;
+  if (x >= -maximum - 1 && x <= maximum)
+    {
+      const int value = (int)x;
+      if (x == value)
+        return miniexp_number(value);
+    }
+  return miniexp_floatnum(x);
 }
 
 static bool

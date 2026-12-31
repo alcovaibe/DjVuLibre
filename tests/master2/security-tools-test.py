@@ -46,6 +46,16 @@ class SecurityTools(unittest.TestCase):
                 self.assertEqual(summary['status'], 'passed')
                 self.assertEqual(summary['scope'], 'toolchain-only')
 
+    def test_numeric_diagnostics_are_fatal(self):
+        for mode in ('ubsan', 'asan-ubsan'):
+            with self.subTest(mode=mode):
+                flags = sanitizers.MODES[mode].split()
+                checks = next(f for f in flags if f.startswith('-fsanitize='))
+                enabled = checks.split('=', 1)[1].split(',')
+                self.assertIn('undefined', enabled)
+                self.assertIn('float-cast-overflow', enabled)
+                self.assertIn('-fno-sanitize-recover=all', flags)
+
     def test_sanitizer_report_fails_even_on_zero_exit(self):
         with tempfile.TemporaryDirectory() as work:
             output = Path(work) / 'probe'
