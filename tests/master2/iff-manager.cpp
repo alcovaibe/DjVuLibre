@@ -245,6 +245,10 @@ void property_order()
   list->add_chunk(props);
   check(list->get_type() == "LIST", "automatic LIST");
   tree->add_chunk("", list);
+  TArray<char> binary(3);
+  const unsigned char marker[] = {0xff, 0xfe, 0x00, 0x81};
+  std::memcpy((char *)binary, marker, sizeof(marker));
+  tree->add_chunk("", GIFFChunk::create("TAIL", binary));
   GP<ByteStream> stream = ByteStream::create();
   tree->save_file(stream);
   stream->seek(0);
@@ -254,6 +258,10 @@ void property_order()
   GP<GIFFChunk> first = loaded->get_chunk("DATA.DATA", &position);
   check(first && position == 0 && first->get_type() == "PROP",
         "properties must precede ordinary children");
+  GP<GIFFChunk> tail = loaded->get_chunk("TAIL", &position);
+  check(tail && position == 1 && tail->get_data().size() == 4 &&
+        !std::memcmp((const char *)tail->get_data(), marker, sizeof(marker)),
+        "Binary payload after a nested LIST keeps its BOM-like bytes");
 }
 }
 

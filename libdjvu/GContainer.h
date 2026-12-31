@@ -1187,6 +1187,11 @@ class GSetImpl : public GSetBase
 protected:
   GSetImpl();
   GSetImpl(const Traits &traits);
+  // Keep the hash table's count and iterator operations with the keys.
+  int key_count() const { return nelems; }
+  GPosition first_key() const { return firstpos(); }
+  void clear_keys() { empty(); }
+  void remove_at(GPosition &pos) { GSetBase::del(pos); }
   HNode *get(const K &key) const;
   const HNode *entry_at(const GPosition &pos) const
     { return static_cast<const HNode *>(pos.check((void*)this)); }
@@ -1297,20 +1302,27 @@ GMapImpl<K,TI>::get_or_create(const K &key)
 template <class KTYPE, class VTYPE, class TI>
 class GMapTemplate : protected GMapImpl<KTYPE,TI>
 {
+protected:
+  // GMap and GPMap own their copy operations. Copy the hash storage
+  // once, using its original node traits and bucket count.
+  const GMapImpl<KTYPE,TI> &storage() const { return *this; }
+  explicit GMapTemplate(const GMapImpl<KTYPE,TI> &source)
+    : GMapImpl<KTYPE,TI>(source) {}
 public:
+  GMapTemplate() = default;
   /** Returns the number of elements in the map. */
   int size() const
-    { return this->nelems; }
+    { return this->key_count(); }
   /** Returns the first position in the map. */
   GPosition firstpos() const
-    { return GMapImpl<KTYPE,TI>::firstpos(); }
+    { return this->first_key(); }
   /** Implicit notation for GMap::firstpos(). */
   operator GPosition() const
-    { return GMapImpl<KTYPE,TI>::firstpos(); }
+    { return this->first_key(); }
   /** Tests whether the associative map is empty.  
       Returns a non zero value if and only if the map contains zero entries. */
   bool isempty() const
-    { return this->nelems==0; }
+    { return this->key_count()==0; }
   /** Searches an entry for key #key#.  If the map contains an entry whose key
       is equal to #key# according to #KTYPE::operator==(const KTYPE&)#, this
       function returns its position.  Otherwise it returns an invalid
@@ -1324,7 +1336,7 @@ public:
   /** Erases the associative map contents.  All entries are destroyed and
       removed. The map is left with zero entries. */
   void empty()
-    { GMapImpl<KTYPE,TI>::empty(); }
+    { this->clear_keys(); }
   /** Returns a constant reference to the key of the map entry at position
       #pos#.  An exception \Ref{GException} is thrown if position #pos# is not
       valid.  There is no direct way to change the key of a map entry. */
@@ -1358,7 +1370,7 @@ public:
   /** Destroys the map entry for position #pos#.  
       Nothing is done if position #pos# is not a valid position. */
   void del(GPosition &pos)
-    { GSetBase::del(pos); }
+    { this->remove_at(pos); }
   /** Destroys the map entry for key #key#.  
       Nothing is done if there is no entry for key #key#. */
   void del(const KTYPE &key)
@@ -1391,6 +1403,8 @@ class GMap : public GMapTemplate<KTYPE,VTYPE,VTYPE>
 public:
   // -- ACCESS
   GMap() : GMapTemplate<KTYPE,VTYPE,VTYPE>() {}
+  GMap(const GMap &other)
+    : GMapTemplate<KTYPE,VTYPE,VTYPE>(other.storage()) {}
   GMap& operator=(const GMap &r) 
     { GSetBase::operator=(r); return *this; }
 };
@@ -1412,6 +1426,8 @@ class GPMap : public GMapTemplate<KTYPE,GP<VTYPE>,GPBase>
 {
 public:
   GPMap() : GMapTemplate<KTYPE,GP<VTYPE>,GPBase>() {}
+  GPMap(const GPMap &other)
+    : GMapTemplate<KTYPE,GP<VTYPE>,GPBase>(other.storage()) {}
   GPMap& operator=(const GPMap &r) 
     { GSetBase::operator=(r); return *this; }
 };

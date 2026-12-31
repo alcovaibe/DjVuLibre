@@ -11,6 +11,10 @@
 #include <stdio.h>
 #ifdef UNIX
 #include <stdlib.h>
+#if HAVE_PTHREAD
+#include <atomic>
+#include <thread>
+#endif
 #endif
 
 static void check(bool ok, const char *why)
@@ -124,6 +128,27 @@ static void routes()
         !caster->request_data(source, url), "Drop routes and aliases on destruction");
 }
 
+static void drain_messages(DjVuErrorList &messages, DjVuPort &source)
+{
+  messages.notify_error(&source, "a");
+  messages.notify_status(&source, "ready");
+  messages.notify_error(&source, "b");
+  const GList<GUTF8String> errors = messages.GetErrorList();
+  check(!messages.HasError() && messages.HasStatus() && errors.size() == 2 &&
+        errors[errors.firstpos()] == "a" && errors[errors.lastpos()] == "b",
+        "Draining errors preserves order and leaves status queued");
+  messages.notify_error(&source, "c");
+  const GList<GUTF8String> status = messages.GetStatusList();
+  check(!messages.HasStatus() && messages.HasError() && status.size() == 1 &&
+        status[status.firstpos()] == "ready", "Draining status leaves errors queued");
+  messages.notify_status(&source, "late");
+  messages.ClearError();
+  check(!messages.HasError() && messages.HasStatus(), "Clear only errors");
+  messages.ClearStatus();
+  check(!messages.HasStatus() && !messages.GetStatusList().size() &&
+        !messages.GetErrorList().size(), "Empty queues after clearing status");
+}
+
 static void port_messages()
 {
   DjVuPortcaster *caster = DjVuPortcaster::get_portcaster();
@@ -135,14 +160,37 @@ static void port_messages()
   check(messages->GetError() == "first" && messages->GetStatus() == "ready" &&
         !messages->HasStatus() && messages->HasError() && messages->GetError() == "second" &&
         !messages->GetError().length() && !messages->GetStatus().length(), "Message FIFO order");
-  const GURL url = messages->set_stream(ByteStream::create("data", 4));
+  drain_messages(*messages, *source);
+  GP<ByteStream> input = ByteStream::create("data", 4);
+  const GURL url = messages->set_stream(input);
   GP<DataPool> pool = caster->request_data(source, url);
   check(pool && pool->get_stream()->read32() == 0x64617461 &&
         !caster->request_data(source, GURL::UTF8("data://missing/file")),
         "Resolve an in-memory stream by its assigned URL");
+  const GURL fresh = messages->set_stream(input);
+  check(fresh != url && !caster->request_data(source, url) &&
+        caster->request_data(source, fresh), "Rebinding a stream replaces the previous URL");
   caster->del_route(source, messages);
   check(!caster->notify_error(source, "gone"), "Disconnected route");
 }
+
+#if defined(UNIX) && HAVE_PTHREAD
+static void concurrent_close()
+{
+  std::atomic<bool> ready(false), start(false);
+  std::thread worker([&] {
+    ready = true;
+    while (!start)
+      std::this_thread::yield();
+    DataPool::close_all();
+  });
+  while (!ready)
+    std::this_thread::yield();
+  start = true;
+  DataPool::close_all();
+  worker.join();
+}
+#endif
 
 static void shared_streams()
 {
@@ -157,6 +205,12 @@ static void shared_streams()
       const GURL::UTF8 file(GUTF8String(i), root);
       ByteStream::create(file, "wb")->write16(0x4100 + i);
       pools[i] = DataPool::create(file, 1, 1);
+#if HAVE_PTHREAD
+      // The separate file-pool index now exists. First use the shared
+      // stream registry concurrently, before any reads populate it.
+      if (i == 0)
+        concurrent_close();
+#endif
       char byte;
       check(pools[i]->get_data(&byte, 0, 1) == 1 && byte == i, "File slice read");
       GP<DataPool> peer = DataPool::create(file, 0, 1);
@@ -169,6 +223,9 @@ static void shared_streams()
       check(pools[i]->get_data(&byte, 0, 1) == 1 && byte == i, "Reopen after eviction");
       pools[i]->clear_stream();
     }
+#if HAVE_PTHREAD
+  concurrent_close();
+#endif
   DataPool::close_all();
   check(!root.cleardir() && !root.deletefile(), "Remove file pool fixture");
 #endif
@@ -178,6 +235,9 @@ int main()
 {
   G_TRY
     {
+#if defined(UNIX) && HAVE_PTHREAD
+      concurrent_close();
+#endif
       cache(20);
       cache(21);
       routes();

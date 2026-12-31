@@ -80,6 +80,23 @@ namespace DJVU {
 #endif
 #endif
 
+// Transfers of pixel and run data always use byte buffers. GPBufferBase
+// also accepts buffers of row pointers, which cannot be interchanged with
+// these allocations. Keep the element type at the transfer boundary.
+namespace {
+typedef GPBuffer<unsigned char> ByteBuffer;
+
+void exchange_bytes(ByteBuffer &a, ByteBuffer &b)
+{
+  a.swap(b);
+}
+
+void adopt_bytes(ByteBuffer &owner, unsigned char *data, size_t count)
+{
+  owner.replace(data, count);
+}
+}
+
 // ----- constructor and destructor
 
 GBitmap::~GBitmap()
@@ -269,8 +286,8 @@ GBitmap::init(const GBitmap &ref, const GRect &rect, int border)
       tmp.ncolumns = ncolumns;
       tmp.nrows = nrows;
       tmp.bytes = bytes;
-      tmp.gbytes_data.swap(gbytes_data);
-      tmp.grle.swap(grle);
+      exchange_bytes(tmp.gbytes_data, gbytes_data);
+      exchange_bytes(tmp.grle, grle);
       bytes = 0 ;
       init(tmp, rect, border);
     }
@@ -363,7 +380,7 @@ GBitmap::donate_data(unsigned char *data, int w, int h)
   ncolumns = w;
   border = 0;
   bytes_per_row = w;
-  gbytes_data.replace(data,w*h);
+  adopt_bytes(gbytes_data, data, size_t(w)*h);
   bytes = bytes_data;
   rlelength = 0;
 }
@@ -377,8 +394,7 @@ GBitmap::donate_rle(unsigned char *rledata, unsigned int rledatalen, int w, int 
   ncolumns = w;
   border = 0;
   bytes_per_row = w;
-//  rle = rledata;
-  grle.replace(rledata,rledatalen);
+  adopt_bytes(grle, rledata, rledatalen);
   rlelength = rledatalen;
 }
 
@@ -458,7 +474,7 @@ GBitmap::minborder(int minimum)
             {
               GBitmap tmp(*this, minimum);
               bytes_per_row = tmp.bytes_per_row;
-              tmp.gbytes_data.swap(gbytes_data);
+              exchange_bytes(tmp.gbytes_data, gbytes_data);
               bytes = bytes_data;
               tmp.bytes = 0;
             }
@@ -1217,7 +1233,7 @@ GBitmap::encode(unsigned char *&pruns,GPBuffer<unsigned char> &gpruns) const
       unsigned char *runs;
       GPBuffer<unsigned char> gruns(runs,rlelength);
       memcpy((void*)runs, rle, rlelength);
-      gruns.swap(gpruns);
+      exchange_bytes(gruns, gpruns);
       return rlelength;
     }
   gpruns.resize(0);
@@ -1247,7 +1263,7 @@ GBitmap::encode(unsigned char *&pruns,GPBuffer<unsigned char> &gpruns) const
     }
   // return result
   gruns.resize(pos);
-  gpruns.swap(gruns);
+  exchange_bytes(gpruns, gruns);
   return pos;
 }
 

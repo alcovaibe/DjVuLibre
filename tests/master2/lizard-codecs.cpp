@@ -13,12 +13,33 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 void require(bool ok, const char *why)
 {
   if (!ok)
     G_THROW(why);
+}
+
+void bitmap_ownership()
+{
+  GP<GBitmap> bm = GBitmap::create();
+  unsigned char *pixels = static_cast<unsigned char *>(::operator new(8));
+  const unsigned char expected[] = {0, 1, 0, 1, 1, 0, 1, 0};
+  std::memcpy(pixels, expected, sizeof(expected));
+  bm->donate_data(pixels, 4, 2);
+  unsigned int size = 0;
+  const unsigned char *runs = bm->get_rle(size);
+  require(runs && size, "compress donated pixels");
+  unsigned char *copy = static_cast<unsigned char *>(::operator new(size));
+  std::memcpy(copy, runs, size);
+  bm->donate_rle(copy, size, 4, 2);
+  bm->minborder(3);
+  require(!std::memcmp((*bm)[0], expected, 4) &&
+          !std::memcmp((*bm)[1], expected+4, 4), "restore donated runs and border");
+  bm->init(*bm, GRect(1, 0, 2, 2), 3);
+  require((*bm)[0][0] == 1 && (*bm)[1][1] == 1, "crop own pixel buffer");
 }
 
 void blits()
@@ -94,8 +115,40 @@ void nested_containers()
           mask->get_count() == 2, "smart pointer list assignment");
 }
 
+template<class Map> void map_copies()
+{
+  const GUTF8String key("mask");
+  GP<GBitmap> value = GBitmap::create(1, 1);
+  Map source, assigned;
+  source[key] = value;
+  Map copy(source);
+  assigned = copy;
+  require(value->get_count() == 4, "each map copy holds one reference");
+  GPosition original = source.firstpos();
+  copy.del(original);
+  require(original && copy.size() == 1, "foreign position cannot erase a copied entry");
+  GPosition pos = copy;
+  require(pos && copy.key(pos) == key && copy[pos] == value, "copied map iterator");
+  copy.del(pos);
+  source.empty();
+  require(!pos && copy.isempty() && source.isempty() && value->get_count() == 2,
+          "independent map ownership after erase and clear");
+  const Map &view = assigned;
+  require(view.contains(key) && view[key] == value, "assigned map retains its entry");
+}
+
 void map_buckets()
 {
+  // Keep the addressable methods on the public wrapper for legacy clients.
+  typedef GMapTemplate<int,int,int> Map;
+  static_assert(std::is_same<decltype(&Map::size), int (Map::*)() const>::value,
+                "map size member pointer");
+  static_assert(std::is_same<decltype(&Map::firstpos), GPosition (Map::*)() const>::value,
+                "map iterator member pointer");
+  static_assert(std::is_same<decltype(&Map::empty), void (Map::*)()>::value,
+                "map clear member pointer");
+  map_copies<GMap<GUTF8String, GP<GBitmap> > >();
+  map_copies<GPMap<GUTF8String, GBitmap> >();
   GMap<int,int> map;
   // The initial 17 buckets and the first resize to 33 both collide.
   const int stride = 17 * 33;
@@ -296,6 +349,7 @@ int main()
     map_buckets();
     sort_ranges();
     scale_regions();
+    bitmap_ownership();
     blits();
     palette();
     dictionary();

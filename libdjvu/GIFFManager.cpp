@@ -540,9 +540,17 @@ GIFFManager::get_chunks_number(const GUTF8String &name)
   return count_path(*this, *top_level, name);
 }
 
+// Read exactly one child. The caller owns the surrounding IFF boundary
+// and adds the child only after its complete contents have been read.
 static GP<GIFFChunk>
-load_payload(IFFByteStream &stream, const GUTF8String &id, int size)
+load_child(GIFFManager &manager, IFFByteStream &stream, const GUTF8String &id, int size)
 {
+  if (IFFByteStream::check_id(id))
+    {
+      GP<GIFFChunk> child = GIFFChunk::create(id);
+      manager.load_chunk(stream, child);
+      return child;
+    }
   TArray<char> data(size - 1);
   stream.get_bytestream()->readall((char *)data, data.size());
   return GIFFChunk::create(id, data);
@@ -558,14 +566,7 @@ GIFFManager::load_chunk(IFFByteStream &stream, GP<GIFFChunk> chunk)
   GUTF8String id;
   while ((size = stream.get_chunk(id)))
     {
-      if (stream.check_id(id))
-        {
-          GP<GIFFChunk> child = GIFFChunk::create(id);
-          load_chunk(stream, child);
-          chunk->add_chunk(child);
-        }
-      else
-        chunk->add_chunk(load_payload(stream, id, size));
+      chunk->add_chunk(load_child(*this, stream, id, size));
       stream.close_chunk();
     }
 }

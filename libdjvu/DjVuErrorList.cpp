@@ -79,31 +79,43 @@ namespace DJVU {
 
 DjVuErrorList::DjVuErrorList() {}
 
-GURL
-DjVuErrorList::set_stream(GP<ByteStream> xibs)
+// Rebinding the same stream must still produce a fresh data URL.
+static GURL
+stream_address(const ByteStream *stream)
 {
   GUTF8String name;
   static unsigned long serial=0;
-  pool=DataPool::create(xibs);
   name.format("data://%08lx/%08lx.djvu",
-    ++serial,(unsigned long)(size_t)((const ByteStream *)xibs));
-  pool_url=GURL::UTF8(name);
+    ++serial,(unsigned long)(size_t)stream);
+  return GURL::UTF8(name);
+}
+
+GURL
+DjVuErrorList::set_stream(GP<ByteStream> xibs)
+{
+  pool=DataPool::create(xibs);
+  pool_url=stream_address(xibs);
   return pool_url;
+}
+
+static bool
+queue_message(GList<GUTF8String> &messages, const GUTF8String &msg)
+{
+  messages.append(msg);
+  return true;
 }
 
 bool
 DjVuErrorList::notify_error(const DjVuPort * source, const GUTF8String & msg)
 {
-  Errors.append(msg);
-  return 1;
+  return queue_message(Errors, msg);
 }
 
 bool
 DjVuErrorList::notify_status(const DjVuPort * source, const GUTF8String &msg)
 {
-  Status.append(msg);
-  return 1;
-}  
+  return queue_message(Status, msg);
+}
 
 static GUTF8String
 pop_message(GList<GUTF8String> &messages)
@@ -130,8 +142,15 @@ DjVuErrorList::GetStatus(void)
 
 // Only a child request needs to decode a bundled document.
 static GP<DataPool>
-stream_component(const GP<DataPool> &pool, const GUTF8String &name)
+resolve_stream(const GP<DataPool> &pool, const GURL &address, const GURL &url)
 {
+  if (!pool || url.protocol().downcase() != "data")
+    return 0;
+  if (url == address)
+    return pool;
+  if (url.base() != address)
+    return 0;
+  const GUTF8String name = url.fname();
   GP<DjVmDoc> doc = DjVmDoc::create();
   GP<ByteStream> stream = pool->get_stream();
   doc->read(*stream);
@@ -143,15 +162,10 @@ DjVuErrorList::request_data(const DjVuPort *source, const GURL &url)
 {
   G_TRY
     {
-      if (pool && url.protocol().downcase() == "data")
-        {
-          if (url == pool_url)
-            return pool;
-          if (url.base() == pool_url)
-            return stream_component(pool, url.fname());
-        }
-      else if (url.is_local_file_url())
-        return DataPool::create(url);
+      GP<DataPool> data = resolve_stream(pool, pool_url, url);
+      if (data)
+        return data;
+      return DjVuSimplePort::request_data(source, url);
     }
   G_CATCH_ALL {} G_ENDCATCH;
   return 0;

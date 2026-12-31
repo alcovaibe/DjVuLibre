@@ -154,21 +154,16 @@ public:
   void clear_stream(void);
 };
 
-struct OpenFileRegistry
-{
-  GPList<DataPool::OpenFiles_File> files;
-  GCriticalSection lock;
-};
-
 // The registry limits the number of open streams. Eviction disconnects
 // every pool using the oldest stream. The next read opens it again.
 class DataPool::OpenFiles : public GPEnabled
 {
 private:
    static OpenFiles *global_ptr;
-   OpenFileRegistry registry;
 public:
    static OpenFiles	* get(void);
+   void publish() { global_ptr = this; }
+   ~OpenFiles() override { if (global_ptr == this) global_ptr = 0; }
 
       // Opens the specified file if necessary (or finds an already open one)
       // and returns it. The caller (pool) is stored in the list associated
@@ -234,23 +229,32 @@ DataPool::OpenFiles_File::del_pool(GP<DataPool> &pool)
   return detach_client(clients, pool);
 }
 
-inline DataPool::OpenFiles *
-DataPool::OpenFiles::get(void)
-{
-   DEBUG_MSG("DataPool::OpenFiles::get()\n");
-   DEBUG_MAKE_INDENT(3);
-   if (!global_ptr)
-     global_ptr=new OpenFiles();
-   return global_ptr;
-}
-
 namespace {
 using OpenFile = DataPool::OpenFiles_File;
 
+struct OpenFileRegistry
+{
+  DataPool::OpenFiles facade;
+  GPList<OpenFile> files;
+  GCriticalSection lock;
+
+  // Publish only after the list and lock have been constructed.
+  OpenFileRegistry() { facade.publish(); }
+};
+
+// Pools can release streams from static destructors. Keep the single
+// allocation alive for the process. C++11 guards concurrent first use.
+OpenFileRegistry &open_file_registry()
+{
+  static OpenFileRegistry *const registry = new OpenFileRegistry;
+  return *registry;
+}
+
 // These operations run under the registry lock. Keep the first entry
 // on a tie, including when several files open within one clock tick.
-void prune_streams(GPList<OpenFile> &files)
+void prune_streams()
 {
+  GPList<OpenFile> &files = open_file_registry().files;
   while (files.size() > MAX_OPEN_FILES)
     {
       unsigned long oldest_time = GOS::ticks();
@@ -266,9 +270,10 @@ void prune_streams(GPList<OpenFile> &files)
     }
 }
 
-GP<OpenFile> acquire_stream(DataPool::OpenFiles &cache, OpenFileRegistry &registry,
+GP<OpenFile> acquire_stream(DataPool::OpenFiles &cache,
                             const GURL &url, GP<DataPool> &pool)
 {
+  OpenFileRegistry &registry = open_file_registry();
   GCriticalSectionLock lock(&registry.lock);
   GP<OpenFile> file;
   for (GPosition pos = registry.files; pos; ++pos)
@@ -287,8 +292,9 @@ GP<OpenFile> acquire_stream(DataPool::OpenFiles &cache, OpenFileRegistry &regist
   return file;
 }
 
-void release_stream(OpenFileRegistry &registry, const GP<ByteStream> &stream, GP<DataPool> &pool)
+void release_stream(const GP<ByteStream> &stream, GP<DataPool> &pool)
 {
+  OpenFileRegistry &registry = open_file_registry();
   GCriticalSectionLock lock(&registry.lock);
   for (GPosition pos = registry.files; pos; )
     {
@@ -301,17 +307,27 @@ void release_stream(OpenFileRegistry &registry, const GP<ByteStream> &stream, GP
 }
 
 // Dropping the registry references leaves streams held elsewhere alive.
-void release_all_streams(OpenFileRegistry &registry)
+void release_all_streams()
 {
+  OpenFileRegistry &registry = open_file_registry();
   GCriticalSectionLock guard(&registry.lock);
   registry.files.empty();
 }
 } // namespace
 
+inline DataPool::OpenFiles *
+DataPool::OpenFiles::get(void)
+{
+   DEBUG_MSG("DataPool::OpenFiles::get()\n");
+   DEBUG_MAKE_INDENT(3);
+   open_file_registry();
+   return global_ptr;
+}
+
 void
 DataPool::OpenFiles::prune(void)
 {
-  prune_streams(registry.files);
+  prune_streams();
 }
 
 GP<DataPool::OpenFiles_File>
@@ -319,7 +335,7 @@ DataPool::OpenFiles::request_stream(const GURL &url, GP<DataPool> pool)
 {
   DEBUG_MSG("DataPool::OpenFiles::request_stream(): url='" << url << "'\n");
   DEBUG_MAKE_INDENT(3);
-  return acquire_stream(*this, registry, url, pool);
+  return acquire_stream(*this, url, pool);
 }
 
 void
@@ -328,7 +344,7 @@ DataPool::OpenFiles::stream_released(GP<ByteStream> &stream, GP<DataPool> pool)
   DEBUG_MSG("DataPool::OpenFiles::stream_release: stream="
             << (void *)stream << " pool=" << (void *)pool << "\n");
   DEBUG_MAKE_INDENT(3);
-  release_stream(registry, stream, pool);
+  release_stream(stream, pool);
 }
 
 void
@@ -336,7 +352,7 @@ DataPool::OpenFiles::close_all(void)
 {
   DEBUG_MSG("DataPool::OpenFiles::close_all\n");
   DEBUG_MAKE_INDENT(3);
-  release_all_streams(registry);
+  release_all_streams();
 }
 
 //****************************************************************************
@@ -347,6 +363,9 @@ DataPool::OpenFiles::close_all(void)
 // controls the lock scope and inspects a DataPool's private byte range.
 struct FilePoolRegistry
 {
+#if defined(__MINGW32__) && defined(__clang__)
+  __attribute__((always_inline)) FilePoolRegistry() = default;
+#endif
   GMap<GURL, GPList<DataPool> > files;
   GCriticalSection lock;
 };
@@ -434,6 +453,10 @@ private:
 
    static FCPools	* global_ptr;
 public:
+#if defined(__MINGW32__) && defined(__clang__)
+   // Do not export the private registry constructor from LLVM-MinGW DLLs.
+   __attribute__((always_inline)) FCPools() = default;
+#endif
    static FCPools *	get(void);
       // Adds the <furl, pool> pair into the list
    void		add_pool(const GURL &furl, GP<DataPool> pool);
@@ -511,12 +534,22 @@ FCPools::load_file(const GURL &url)
 
 FCPools	* FCPools::global_ptr;
 
+// close_all() uses both registries. Give the file-to-pool lookup the
+// same first-use guarantee, without exporting a guard from inline get().
+static FCPools *
+file_pools(FCPools *&slot)
+{
+  static FCPools *const instance = (slot = new FCPools());
+  return instance;
+}
+
+#if defined(__MINGW32__) && defined(__clang__)
+__attribute__((always_inline))
+#endif
 inline FCPools *
 FCPools::get(void)
 {
-   if (!global_ptr)
-     global_ptr=new FCPools();
-   return global_ptr;
+  return file_pools(global_ptr);
 }
 
 //****************************************************************************

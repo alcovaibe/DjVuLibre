@@ -132,8 +132,8 @@ public:
      /// Check if there are any more status messages.
   inline bool HasStatus(void) const;
 
-     /** This gets the data.  We can't use the simple port's request
-       data since we want to allow the user to specify the ByteStream. */
+     /** Resolve the assigned stream and its bundled components.
+         Local files use the normal simple port handler. */
   GP<DataPool> request_data (
     const DjVuPort * source, const GURL & url ) override;
 
@@ -150,37 +150,46 @@ inline void
 DjVuErrorList::connect( const DjVuPort &port )
 { get_portcaster()->add_route(&port, this); }
 
+namespace djvu_error_detail {
+// Both FIFOs have the same ordering and ownership rules. Copy the
+// complete queue before clearing so a failed copy leaves it intact.
+inline void clear(GList<GUTF8String> &messages)
+{ messages.empty(); }
+
+inline bool pending(const GList<GUTF8String> &messages)
+{ return !messages.isempty(); }
+
+inline GList<GUTF8String> take_all(GList<GUTF8String> &messages)
+{
+  GList<GUTF8String> result(messages);
+  clear(messages);
+  return result;
+}
+}
+
 inline GList<GUTF8String>
 DjVuErrorList::GetErrorList(void)
-{
-  GList<GUTF8String> retval=(const GList<GUTF8String>)Errors;
-  Errors.empty();
-  return retval;
-}
+{ return djvu_error_detail::take_all(Errors); }
 
 inline void
 DjVuErrorList::ClearError(void)
-{ Errors.empty(); }
+{ djvu_error_detail::clear(Errors); }
 
 inline GList<GUTF8String>
 DjVuErrorList::GetStatusList(void)
-{
-  GList<GUTF8String> retval=(const GList<GUTF8String>)Status;
-  Status.empty();
-  return retval;
-}
+{ return djvu_error_detail::take_all(Status); }
 
 inline void
 DjVuErrorList::ClearStatus(void)
-{ Status.empty(); }
+{ djvu_error_detail::clear(Status); }
 
 inline bool
 DjVuErrorList::HasError(void) const
-{ return !Errors.isempty(); }
+{ return djvu_error_detail::pending(Errors); }
 
 inline bool
 DjVuErrorList::HasStatus(void) const
-{ return !Status.isempty(); }
+{ return djvu_error_detail::pending(Status); }
 
 
 #ifdef HAVE_NAMESPACES
