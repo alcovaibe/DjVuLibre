@@ -79,6 +79,14 @@ GP<ByteStream> encode(IW44Image::ImageType type)
   GP<ByteStream> file = ByteStream::create();
   encoder->encode_iff(*IFFByteStream::create(file), 3, parts);
   check(!encoder->get_serial(), "Closed encoder");
+  // A new session must rebuild every active plane with the same initial state.
+  GP<ByteStream> again = ByteStream::create();
+  encoder->encode_iff(*IFFByteStream::create(again), 3, parts);
+  check(file->size() == again->size(), "Reopened IW44 form size");
+  file->seek(0);
+  again->seek(0);
+  for (long i = 0, end = file->size(); i < end; ++i)
+    check(file->read8() == again->read8(), "Reopened IW44 plane data");
   return file;
 }
 

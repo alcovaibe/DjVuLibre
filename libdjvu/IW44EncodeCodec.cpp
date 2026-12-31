@@ -82,6 +82,7 @@
 #include <string.h>
 #include <math.h>
 #include <type_traits>
+#include <memory>
 #include "MMX.h"
 #undef IWTRANSFORM_TIMER
 #ifdef IWTRANSFORM_TIMER
@@ -1398,6 +1399,28 @@ write_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
   return flag;
 }
 
+// A non-null luma encoder marks the entire progressive session as open.
+// Publish it only after both optional chroma planes have been constructed.
+// A failed first call can then be retried on the same pixmap.
+void
+open_encoders(EncoderState &pos, IW44Image::Codec::Encode *&codec,
+              ChromaEncoding *chroma)
+{
+  typedef IW44Image::Codec::Encode Plane;
+  // Keep the temporary owner and its template instantiations local to this file.
+  auto destroy = [](Plane *plane) { delete plane; };
+  typedef std::unique_ptr<Plane, decltype(destroy)> Pending;
+  Pending y(new Plane(*pos.y), destroy);
+  if (chroma && chroma->has_maps)
+    {
+      Pending cb(new Plane(*pos.cb), destroy);
+      chroma->cr = new Plane(*pos.cr);
+      chroma->cb = cb.release();
+    }
+  pos.slices = pos.serial = pos.bytes = 0;
+  codec = y.release();
+}
+
 template<class Image>
 int
 encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
@@ -1412,15 +1435,7 @@ encode_wavelet_chunk(const GP<ByteStream> &out, const IWEncoderParms &parm,
   if (chroma)
     chroma->has_maps = pos.cr && pos.cb;
   if (!codec)
-    {
-      pos.slices = pos.serial = pos.bytes = 0;
-      codec = new IW44Image::Codec::Encode(*pos.y);
-      if (chroma && chroma->has_maps)
-        {
-          chroma->cb = new IW44Image::Codec::Encode(*pos.cb);
-          chroma->cr = new IW44Image::Codec::Encode(*pos.cr);
-        }
-    }
+    open_encoders(pos, codec, chroma);
   return write_wavelet_chunk(out, parm, pos, *codec, chroma);
 }
 
