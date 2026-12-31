@@ -77,11 +77,28 @@ namespace DJVU {
 
 static const char octets[4]={0x41,0x54,0x26,0x54};
 
-// Save the file to disk, remapping INCL chunks while saving.
+typedef GMap<GUTF8String,GUTF8String> SavedComponents;
+
+// A bundle keeps its directory names. An extracted page must reference
+// exactly the basename written for a child or supplied by the caller.
+static GUTF8String
+include_name(const DjVmDir::File &file, const SavedComponents *saved, bool on_disk)
+{
+  if (saved)
+    {
+      const GPosition found = saved->contains(file.get_load_name());
+      if (found)
+        return (*saved)[found];
+    }
+  const GUTF8String &name = file.get_save_name();
+  return on_disk ? DjVmDir::File::safe_component(name) : name;
+}
+
+// Copy one component, remapping INCL chunks while saving.
 static void
 save_file(
   IFFByteStream &iff_in, IFFByteStream &iff_out, const DjVmDir &dir,
-  GMap<GUTF8String,GUTF8String> &incl)
+  SavedComponents &incl, const SavedComponents *saved = nullptr, bool on_disk = false)
 {
   GUTF8String chkid;
   if (iff_in.get_chunk(chkid))
@@ -118,7 +135,7 @@ save_file(
             if(incl_file)
             {
               DEBUG_MSG("INCL '"<<(const char *)incl_file->get_save_name()<<"'\n");
-              const GUTF8String incl_name=incl_file->get_save_name();
+              const GUTF8String incl_name = include_name(*incl_file, saved, on_disk);
               incl[incl_str]=incl_name;
               iff_out.get_bytestream()->writestring(incl_name);
             }else
@@ -163,46 +180,60 @@ DjVmDoc::create(void)
   return retval;
 }
 
-void
-DjVmDoc::insert_file(const GP<DjVmDir::File> & f,
-		     GP<DataPool> data_pool, int pos)
+// A ByteStream reference can point to a caller-owned stack object.
+// Copy from the current position without taking ownership of the stream.
+static GP<DataPool>
+copy_stream(ByteStream &stream)
 {
-   DEBUG_MSG("DjVmDoc::insert_file(): inserting file '" << f->get_load_name() <<
-	     "' at pos " << pos << "\n");
-   DEBUG_MAKE_INDENT(3);
+  GP<DataPool> pool = DataPool::create();
+  char buffer[1024];
+  while (const size_t count = stream.read(buffer, sizeof(buffer)))
+    pool->add_data(buffer, count);
+  pool->set_eof();
+  return pool;
+}
 
-   if (!f)
-     G_THROW( ERR_MSG("DjVmDoc.no_zero_file") );
-   if (data.contains(f->get_load_name()))
-     G_THROW( ERR_MSG("DjVmDoc.no_duplicate") );
+typedef GPMap<GUTF8String,DataPool> ComponentPools;
 
-   char buffer[4];
-   if (data_pool->get_data(buffer, 0, 4)==4 && !memcmp(buffer, octets, 4))
-   {
-      data_pool=DataPool::create(data_pool, 4, -1);
-   } 
-   data[f->get_load_name()]=data_pool;
-   dir->insert_file(f, pos);
+static void
+insert_component(DjVmDir &dir, ComponentPools &pools, const GP<DjVmDir::File> &file,
+                 GP<DataPool> pool, int pos)
+{
+  if (!file)
+    G_THROW(ERR_MSG("DjVmDoc.no_zero_file"));
+  const GUTF8String &id = file->get_load_name();
+  if (pools.contains(id))
+    G_THROW(ERR_MSG("DjVmDoc.no_duplicate"));
+
+  char buffer[4];
+  if (pool->get_data(buffer, 0, 4) == 4 && !memcmp(buffer, octets, 4))
+    pool = DataPool::create(pool, 4, -1);
+
+  // The directory also validates save names and shared annotations.
+  // Reserve the ID there first, then roll it back if the map cannot grow.
+  dir.insert_file(file, pos);
+  G_TRY {
+    pools[id] = pool;
+  } G_CATCH_ALL {
+    dir.delete_file(id);
+    G_RETHROW;
+  } G_ENDCATCH;
+}
+
+void
+DjVmDoc::insert_file(const GP<DjVmDir::File> &file, GP<DataPool> pool, int pos)
+{
+  insert_component(*dir, data, file, pool, pos);
 }
 
 void
 DjVmDoc::insert_file(
-  ByteStream &data, DjVmDir::File::FILE_TYPE file_type,
+  ByteStream &stream, DjVmDir::File::FILE_TYPE file_type,
   const GUTF8String &name, const GUTF8String &id, const GUTF8String &title,
   int pos)
 {
-   const GP<DjVmDir::File> file(
-     DjVmDir::File::create(name, id, title, file_type));
-   const GP<DataPool> pool(DataPool::create());
-      // Cannot connect to a bytestream.
-      // Must copy data into the datapool.
-   int nbytes;
-   char buffer[1024];
-   while ((nbytes = data.read(buffer, sizeof(buffer))))
-      pool->add_data(buffer, nbytes);
-   pool->set_eof();
-      // Call low level insert
-   insert_file(file, pool, pos);
+  const GP<DjVmDir::File> file = DjVmDir::File::create(name, id, title, file_type);
+  insert_file(file, copy_stream(stream), pos);
 }
 
 void
@@ -217,17 +248,21 @@ DjVmDoc::insert_file(
    insert_file(file, pool, pos);
 }
 
+static void
+remove_component(DjVmDir &dir, ComponentPools &pools, const GUTF8String &id)
+{
+  if (!pools.contains(id))
+    G_THROW(GUTF8String(ERR_MSG("DjVmDoc.cant_delete") "\t") + id);
+  dir.delete_file(id);
+  pools.del(id);
+}
+
 void
 DjVmDoc::delete_file(const GUTF8String &id)
 {
-   DEBUG_MSG("DjVmDoc::delete_file(): deleting file '" << id << "'\n");
-   DEBUG_MAKE_INDENT(3);
-   
-   if (!data.contains(id))
-      G_THROW(GUTF8String( ERR_MSG("DjVmDoc.cant_delete") "\t") + id);
-   
-   data.del(id);
-   dir->delete_file(id);
+  // The caller can pass a reference to the directory entry being removed.
+  const GUTF8String key(id);
+  remove_component(*dir, data, key);
 }
 
 void 
@@ -238,30 +273,28 @@ DjVmDoc::set_djvm_nav(GP<DjVmNav> n)
   nav = n;
 }
 
+static GP<DataPool>
+checked_component(const ComponentPools &pools, const GUTF8String &id)
+{
+  GPosition pos;
+  if (!pools.contains(id, pos))
+    G_THROW(GUTF8String(ERR_MSG("DjVmDoc.cant_find") "\t") + id);
+  const GP<DataPool> pool = pools[pos];
+  G_TRY {
+    const GP<IFFByteStream> iff = IFFByteStream::create(pool->get_stream());
+    GUTF8String chunk;
+    if (iff->get_chunk(chunk) < 0)
+      G_THROW(ERR_MSG("DjVmDoc.not_IFF"));
+  } G_CATCH_ALL {
+    G_THROW(ERR_MSG("DjVmDoc.not_IFF") "\t" + id);
+  } G_ENDCATCH;
+  return pool;
+}
+
 GP<DataPool>
 DjVmDoc::get_data(const GUTF8String &id) const
 {
-  GPosition pos;
-  if (!data.contains(id, pos))
-    G_THROW(GUTF8String( ERR_MSG("DjVmDoc.cant_find") "\t") + id);
-  const GP<DataPool> pool(data[pos]);
-   // First check that the file is in IFF format
-  G_TRY
-  {
-    const GP<ByteStream> str_in(pool->get_stream());
-    const GP<IFFByteStream> giff_in=IFFByteStream::create(str_in);
-    IFFByteStream &iff_in=*giff_in;
-    GUTF8String chkid;
-    int size=iff_in.get_chunk(chkid);
-    if (size<0 || size>0x7fffffff)
-      G_THROW( ERR_MSG("DjVmDoc.not_IFF") "\t" + id);
-  }
-  G_CATCH_ALL 
-  {
-    G_THROW( ERR_MSG("DjVmDoc.not_IFF") "\t" + id);
-  }
-  G_ENDCATCH;
-  return pool;
+  return checked_component(data, id);
 }
 
 void
@@ -401,45 +434,39 @@ position_components(const GPList<DjVmDir::File> &files, int offset)
     }
 }
 
-void
-DjVmDoc::write(const GP<ByteStream> &gstr,
-               const GMap<GUTF8String,void *> &reserved)
+// Both forms have one header. A bundle also needs the padded offsets
+// of the component streams before the final DIRM can be emitted.
+static void
+write_document(const GP<ByteStream> &stream, DjVmDir &dir, const GP<DjVmNav> &nav,
+               ComponentPools &pools, const GMap<GUTF8String,void *> *reserved)
 {
-  DEBUG_MSG("DjVmDoc::write(): Storing document into the byte stream.\n");
-  DEBUG_MAKE_INDENT(3);
+  const bool bundled = reserved != nullptr;
+  GPList<DjVmDir::File> files = bundled ? dir.resolve_duplicates(true) : dir.get_files_list();
+  const bool rename = bundled && has_reserved_name(files, *reserved);
+  if (rename)
+    rename_reserved_files(dir, files, *reserved);
+  prepare_directory(files, pools, dir, bundled, rename);
+  if (bundled)
+    position_components(files, bundle_header_size(dir, nav, rename));
 
-  GPList<DjVmDir::File> files_list=dir->resolve_duplicates(true);
-  const bool do_rename=has_reserved_name(files_list, reserved);
-  if (do_rename)
-    rename_reserved_files(*dir, files_list, reserved);
+  GP<IFFByteStream> iff = IFFByteStream::create(stream);
+  begin_document(*iff, dir, nav, rename);
+  if (bundled)
+    for (GPosition pos = files; pos; ++pos)
+      {
+        const GP<DataPool> pool = checked_component(pools, files[pos]->get_load_name());
+        if (iff->tell() & 1)
+          iff->get_bytestream()->write8(0);
+        iff->copy(*pool->get_stream());
+      }
+  iff->close_chunk();
+  iff->flush();
+}
 
-  DEBUG_MSG("pass 2: create dummy DIRM chunk and calculate offsets...\n");
-  prepare_directory(files_list, data, *dir, true, do_rename);
-  position_components(files_list, bundle_header_size(*dir, nav, do_rename));
-
-  DEBUG_MSG("pass 3: store the file contents.\n");
-
-  GP<IFFByteStream> giff=IFFByteStream::create(gstr);
-  IFFByteStream &iff=*giff;
-  begin_document(iff, *dir, nav, do_rename);
-
-  for(GPosition pos=files_list;pos;++pos)
-  {
-    GP<DjVmDir::File> & file=files_list[pos];
-
-    const GP<DataPool> pool=get_data(file->get_load_name());
-    const GP<ByteStream> str_in(pool->get_stream());
-    if ((iff.tell() & 1)!=0)
-    {
-      iff.get_bytestream()->write8(0);
-    }
-    iff.copy(*str_in);
-  }
-
-  iff.close_chunk();
-  iff.flush();
-
-  DEBUG_MSG("done storing DjVm file.\n");
+void
+DjVmDoc::write(const GP<ByteStream> &stream, const GMap<GUTF8String,void *> &reserved)
+{
+  write_document(stream, *dir, nav, data, &reserved);
 }
 
 // Read exactly the first directory. The caller still owns the open FORM
@@ -482,63 +509,44 @@ load_components(DjVmDir &dir, GPMap<GUTF8String,DataPool> &data,
     }
 }
 
-void
-DjVmDoc::read(const GP<DataPool> &pool)
+static void
+read_document(DjVmDir &dir, ComponentPools &pools, const GP<DataPool> &pool,
+              const GURL *url)
 {
-  DEBUG_MSG("DjVmDoc::read(): reading the BUNDLED doc contents from the pool\n");
-  DEBUG_MAKE_INDENT(3);
-  const GP<ByteStream> str(pool->get_stream());
-  GP<IFFByteStream> iff = IFFByteStream::create(str);
-  read_component_directory(*iff, *dir, ERR_MSG("DjVmDoc.no_form_djvm"));
-  load_components(*dir, data, pool, 0);
+  GP<IFFByteStream> iff = IFFByteStream::create(pool->get_stream());
+  read_component_directory(*iff, dir, url ? ERR_MSG("DjVmDoc.no_form_djvm2")
+                                          : ERR_MSG("DjVmDoc.no_form_djvm"));
+  if (url && dir.is_indirect())
+    {
+      const GURL base = url->base();
+      load_components(dir, pools, pool, &base);
+    }
+  else
+    load_components(dir, pools, pool, nullptr);
 }
 
 void
-DjVmDoc::read(ByteStream & str_in)
+DjVmDoc::read(const GP<DataPool> &pool)
 {
-   DEBUG_MSG("DjVmDoc::read(): reading the BUNDLED doc contents from the stream\n");
-   DEBUG_MAKE_INDENT(3);
+  read_document(*dir, data, pool, nullptr);
+}
 
-   GP<DataPool> pool=DataPool::create();
-   char buffer[1024];
-   int length;
-   while((length=str_in.read(buffer, 1024)))
-      pool->add_data(buffer, length);
-   pool->set_eof();
-
-   read(pool);
+void
+DjVmDoc::read(ByteStream &stream)
+{
+  read(copy_stream(stream));
 }
 
 void
 DjVmDoc::read(const GURL &url)
 {
-   DEBUG_MSG("DjVmDoc::read(): reading the doc contents from the HDD\n");
-   DEBUG_MAKE_INDENT(3);
-
-   GP<DataPool> pool=DataPool::create(url);
-   const GP<ByteStream> str(pool->get_stream());
-   GP<IFFByteStream> iff = IFFByteStream::create(str);
-   read_component_directory(*iff, *dir, ERR_MSG("DjVmDoc.no_form_djvm2"));
-   if (dir->is_bundled())
-     read(pool);
-   else
-     {
-       const GURL base = url.base();
-       load_components(*dir, data, pool, &base);
-     }
+  read_document(*dir, data, DataPool::create(url), &url);
 }
 
 void
-DjVmDoc::write_index(const GP<ByteStream> &str)
+DjVmDoc::write_index(const GP<ByteStream> &stream)
 {
-   DEBUG_MSG("DjVmDoc::write_index(): Storing DjVm index file\n");
-   DEBUG_MAKE_INDENT(3);
-
-   prepare_directory(dir->get_files_list(), data, *dir, false, false);
-   GP<IFFByteStream> iff = IFFByteStream::create(str);
-   begin_document(*iff, *dir, nav, false);
-   iff->close_chunk();
-   iff->flush();
+  write_document(stream, *dir, nav, data, nullptr);
 }
 
 void
@@ -575,40 +583,87 @@ component_output_url(const GURL &base, const GUTF8String &name)
   return url;
 }
 
+static GUTF8String
+save_component(const GURL &base, const DjVmDir::File &file, const DjVmDir &dir,
+               SavedComponents &includes, const GP<DataPool> &pool,
+               const SavedComponents *saved = nullptr)
+{
+  const GUTF8String name = DjVmDir::File::safe_component(file.get_save_name());
+  const GURL url = component_output_url(base, name);
+  const GP<ByteStream> input = pool->get_stream();
+  const GP<ByteStream> output = ByteStream::create(url, "wb");
+  ::save_file(*IFFByteStream::create(input), *IFFByteStream::create(output), dir,
+              includes, saved, true);
+  return name;
+}
+
 GUTF8String
 DjVmDoc::save_file(const GURL &codebase, const DjVmDir::File &file,
-  GMap<GUTF8String,GUTF8String> &incl, const GP<DataPool> &pool) const
+                   GMap<GUTF8String,GUTF8String> &incl, const GP<DataPool> &pool) const
 {
-  const GUTF8String save_name(DjVmDir::File::safe_component(file.get_save_name()));
-  const GURL url = component_output_url(codebase, save_name);
-  const GP<ByteStream> str_in(pool->get_stream());
-  const GP<ByteStream> str_out(ByteStream::create(url, "wb"));
-  ::save_file( *IFFByteStream::create(str_in),
-      *IFFByteStream::create(str_out), *dir, incl);
-  return save_name;
+  return save_component(codebase, file, *dir, incl, pool);
+}
+
+// A page may include a shared resource through multiple paths. Follow
+// directory IDs iteratively and mark each file after a successful write.
+// A null output map requests just the named component.
+static void
+save_components(const DjVmDoc &doc, const DjVmDir &dir, const GURL &base,
+                const DjVmDir::File &first, SavedComponents *saved)
+{
+  GPList<DjVmDir::File> pending;
+  SavedComponents owners;
+  if (saved)
+    for (GPosition pos = *saved; pos; ++pos)
+      owners[(*saved)[pos].downcase()] = saved->key(pos);
+  const DjVmDir::File *file = &first;
+  GP<DjVmDir::File> included;
+  for (;;)
+    {
+      const GUTF8String &id = file->get_load_name();
+      if (!saved || !saved->contains(id))
+        {
+          SavedComponents children;
+          const GUTF8String output_key = DjVmDir::File::safe_component(file->get_save_name()).downcase();
+          if (owners.contains(output_key))
+            G_THROW(ERR_MSG("DjVmDir.name_in_use") "\t" + file->get_save_name());
+          const GUTF8String name = save_component(base, *file, dir, children, doc.get_data(id), saved);
+          owners[output_key] = id;
+          if (!saved)
+            return;
+          (*saved)[id] = name;
+          for (GPosition pos = children; pos; ++pos)
+            {
+              const GUTF8String &key = children.key(pos);
+              if (!saved->contains(key))
+                pending.append(dir.id_to_file(key));
+            }
+        }
+      if (pending.isempty())
+        return;
+      GPosition pos = pending.firstpos();
+      included = pending[pos];
+      pending.del(pos);
+      if (!included)
+        G_THROW(ERR_MSG("DjVmDoc.no_data"));
+      file = included;
+    }
 }
 
 void
-DjVmDoc::save_file(
-  const GURL &codebase, const DjVmDir::File &file,
-  GMap<GUTF8String,GUTF8String> *incl) const
+DjVmDoc::save_file(const GURL &codebase, const DjVmDir::File &file,
+                   GMap<GUTF8String,GUTF8String> *incl) const
 {
-  const GUTF8String load_name=file.get_load_name();
-  if(!incl || !incl->contains(load_name))
-  {
-    GMap<GUTF8String,GUTF8String> new_incl;
-    const GUTF8String save_name(
-      save_file(codebase,file,new_incl,get_data(load_name)));
+  save_components(*this, *dir, codebase, file, incl);
+}
 
-    if(incl)
-    {
-      (*incl)[load_name]=save_name;
-      for(GPosition pos=new_incl;pos;++pos)
-      {
-        save_file(codebase,file,incl);
-      }
-    }
-  }
+static void
+expand_components(const DjVmDoc &doc, DjVmDir &dir, const GURL &base)
+{
+  dir.confine_save_names();
+  const GPList<DjVmDir::File> files = dir.resolve_duplicates(false);
+  for (GPosition pos = files; pos; ++pos)
+    doc.save_file(base, *files[pos]);
 }
 
 void
@@ -617,22 +672,8 @@ DjVmDoc::expand(const GURL &codebase, const GUTF8String &idx_name)
    DEBUG_MSG("DjVmDoc::expand(): Expanding into '" << codebase << "'\n");
    DEBUG_MAKE_INDENT(3);
 
-   // Confine save names to the output directory: the names are
-   // attacker-controlled in a crafted document and are used to
-   // create files on disk (and are written back into the index).
-   // Done before resolving duplicates so that uniqueness is
-   // computed on the names that will actually be used.
-   dir->confine_save_names();
-
-   // Resolve any name conflicts
-   // Find the list of all files.
-   GPList<DjVmDir::File> files_list=dir->resolve_duplicates(false);
-
-      // store each file
-   for(GPosition pos=files_list;pos;++pos)
-   {
-     save_file(codebase,*files_list[pos]);
-   }
+   // Resolve duplicates only after confining names to the output directory.
+   expand_components(*this, *dir, codebase);
 
    if (idx_name.length())
    {

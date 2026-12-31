@@ -2,6 +2,11 @@
 // GIFF paths count matching siblings. Positions count all siblings.
 #include "config.h"
 #include "GIFFManager.h"
+#include "DjVmDoc.h"
+#include "DataPool.h"
+#include "GURL.h"
+#include "IFFByteStream.h"
+#include <cstdlib>
 #include "DjVuInfo.h"
 #include "DjVuDumpHelper.h"
 #include "GException.h"
@@ -234,6 +239,83 @@ void stdio_modes()
   check(stream->read8() == 'x', "update mode after rejecting invalid borrowed mode");
 }
 
+GP<ByteStream> component(const char *form, const char *include)
+{
+  GP<ByteStream> bytes = ByteStream::create();
+  GP<IFFByteStream> iff = IFFByteStream::create(bytes);
+  iff->put_chunk(form, true);
+  iff->put_chunk("INCL");
+  iff->get_bytestream()->writall(include, std::strlen(include));
+  iff->close_chunk();
+  iff->close_chunk();
+  bytes->seek(0);
+  return bytes;
+}
+
+void rejected_component()
+{
+  typedef DjVmDir::File File;
+  GP<DjVmDoc> doc = DjVmDoc::create();
+  doc->insert_file(*component("FORM:DJVU", "b"), File::PAGE, "a", "same", "");
+  expect_error([&] {
+    doc->insert_file(*component("FORM:DJVI", "a"), File::INCLUDE, "b", "same", "");
+  }, "DjVmDir.dupl_name2");
+  expect_error([&] { doc->get_data("b"); }, "DjVmDoc.cant_find");
+  doc->insert_file(*component("FORM:DJVI", "a"), File::INCLUDE, "b", "second", "");
+  GP<ByteStream> bundle = ByteStream::create();
+  doc->write(bundle);
+  bundle->seek(0);
+  GP<DjVmDoc> copy = DjVmDoc::create();
+  copy->read(*bundle);
+  check(copy->get_djvm_dir()->get_files_num() == 2 && copy->get_data("b"),
+        "reuse a rejected component ID and read the complete bundle");
+}
+
+#ifdef UNIX
+GUTF8String saved_include(const GURL &base, const char *name)
+{
+  const GP<ByteStream> stream = ByteStream::create(GURL::UTF8(name, base), "rb");
+  const GP<IFFByteStream> iff = IFFByteStream::create(stream);
+  GUTF8String id;
+  check(iff->get_chunk(id) && iff->get_chunk(id) && id == "INCL", "saved INCL chunk");
+  return iff->get_bytestream()->getAsUTF8();
+}
+#endif
+
+void included_components()
+{
+#ifdef UNIX
+  typedef DjVmDir::File File;
+  GP<DjVmDoc> doc = DjVmDoc::create();
+  doc->insert_file(*component("FORM:DJVU", "b"), File::PAGE, "a", "page", "");
+  doc->insert_file(*component("FORM:DJVI", "c"), File::INCLUDE, "b", "shared", "");
+  doc->insert_file(*component("FORM:DJVI", "b"), File::INCLUDE, "c", "leaf", "");
+  char pattern[] = "iff-test-XXXXXX";
+  check(mkdtemp(pattern), "create component fixture");
+  const GURL::Filename::UTF8 root(pattern);
+  GP<DjVmDir> dir = doc->get_djvm_dir();
+  dir->set_file_name("b", "sub/shared");
+  GP<File> page = dir->page_to_file(0);
+  doc->save_file(root, *page);
+  const bool single = root.listdir().size() == 1;
+  GMap<GUTF8String, GUTF8String> saved;
+  doc->save_page(root, *page, saved);
+  const bool complete = saved.size() == 3 && saved["a"] == "page" &&
+    saved["b"] == "shared" && saved["c"] == "leaf" && root.listdir().size() == 3 &&
+    saved_include(root, "page") == "shared" && saved_include(root, "shared") == "leaf" &&
+    saved_include(root, "leaf") == "shared";
+  saved.empty();
+  saved["b"] = "previous";
+  doc->save_page(root, *page, saved);
+  const bool reused = saved.size() == 2 && saved_include(root, "page") == "previous";
+  dir->set_file_name("b", "sub/page");
+  expect_error([&] { doc->save_page(root, *page); }, "DjVmDir.name_in_use");
+  const bool intact = saved_include(root, "page") == "page";
+  check(!root.cleardir() && !root.deletefile(), "remove component fixture");
+  check(single && complete && reused && intact, "save_page follows each included component once");
+#endif
+}
+
 void property_order()
 {
   GP<GIFFManager> tree = GIFFManager::create("FORM:TEST");
@@ -274,6 +356,8 @@ int main()
     root_paths();
     child_deletion();
     property_order();
+    rejected_component();
+    included_components();
     info_and_dump();
     stdio_modes();
   } G_CATCH(ex) {
