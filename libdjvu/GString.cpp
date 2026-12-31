@@ -75,6 +75,7 @@
 #include "debug.h"
 
 #include <stddef.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -245,8 +246,6 @@ GStringRep::UTF8::create(const char fmt[],va_list& args)
 
 #if !HAS_WCHAR
 
-#define NATIVE_CREATE(x) UTF8::create( x );
-
 #ifdef LC_ALL
 #undef LC_ALL
 #endif
@@ -266,8 +265,6 @@ GStringRep::NativeToUTF8( const char *s )
 }
 
 #else
-
-#define NATIVE_CREATE(x) Native::create( x );
 
 // The declaration and implementation of GStringRep::ChangeLocale
 // Not used in WinCE
@@ -1090,75 +1087,88 @@ GStringRep::substr(const char *s,const int start,const int len) const
   return result;
 }
 
-GP<GStringRep>
-GStringRep::substr(const uint16_t *s,const int start,const int len) const
+// A conversion writes to temporary bytes and returns the end of the
+// output. Only publish the string after the entire conversion succeeds.
+template<class Byte, class Writer>
+static GP<GStringRep>
+build_string(const GStringRep &target, uint64_t capacity, Writer write)
 {
-  GP<GStringRep> retval;
-  if(s && s[0])
-  {
-    uint16_t const *eptr;
-    if(len<0)
-    {
-      for(eptr=s;eptr[0];++eptr)
-        EMPTY_LOOP;
-    }else
-    {
-      eptr=&(s[len]);
-    }
-    s=&s[start];
-    if((size_t)s<(size_t)eptr)
-    {
-      mbstate_t ps;
-      memset(&ps,0,sizeof(mbstate_t));
-      unsigned char *buf,*ptr;
-      GPBuffer<unsigned char> gbuf(buf,(((size_t)eptr-(size_t)s)/2)*3+7);
-      for(ptr=buf;s[0];)
-      {
-        uint32_t w;
-        int i=UTF16toUCS4(w,s,eptr);
-        if(i<=0)
-          break;
-        s+=i;
-        ptr=UCS4toString(w,ptr,&ps);
-      }
-      ptr[0]=0;
-      retval = strdup( (const char *)buf );
-    }
-  }
-  return retval;
+  if (capacity > INT_MAX)
+    G_THROW("Converted text too large");
+  Byte *bytes;
+  GPBuffer<Byte> storage(bytes, size_t(capacity) + 1);
+  Byte *end = write(bytes);
+  *end = 0;
+  return target.strdup(reinterpret_cast<const char *>(bytes));
+}
+
+// A native character can require two wchar_t conversions. Preserve the
+// historical six-byte UCS-4 limit for UTF-8 data.
+static unsigned
+character_capacity(const GStringRep &target, unsigned utf8_bytes)
+{
+  const unsigned native_bytes = 2 * MB_LEN_MAX;
+  return target.isNative() && native_bytes > utf8_bytes ? native_bytes : utf8_bytes;
+}
+
+static int
+read_wide(uint32_t &value, const uint16_t *p, const uint16_t *end)
+{
+  return GStringRep::UTF16toUCS4(value, p, end);
+}
+
+static int
+read_wide(uint32_t &value, const uint32_t *p, const uint32_t *)
+{
+  value = *p;
+  return 1;
+}
+
+// Wide overloads take an end index in input units. A positive bound
+// may refer to a buffer without a terminator. Keep the legacy six-byte
+// output allowance for each UCS-4 value.
+template<class Unit>
+static GP<GStringRep>
+wide_substring(const GStringRep &target, const Unit *s, int start, int len)
+{
+  if (!s || start < 0 || (len >= 0 && start >= len))
+    return 0;
+  const Unit *end = s;
+  if (len < 0)
+    while (*end) ++end;
+  else
+    end += len;
+  if (start >= end - s)
+    return 0;
+  const Unit *p = s + start;
+  const uint64_t count = end - p;
+  const unsigned width = character_capacity(target, sizeof(Unit) == 2 ? 3 : 6);
+  return build_string<unsigned char>(target, count * width + 6,
+    [&](unsigned char *out) {
+      mbstate_t state = {};
+      while (p < end && *p)
+        {
+          uint32_t value;
+          int used = read_wide(value, p, end);
+          if (used <= 0)
+            break;
+          p += used;
+          out = target.UCS4toString(value, out, &state);
+        }
+      return out;
+    });
 }
 
 GP<GStringRep>
-GStringRep::substr(const uint32_t *s,const int start,const int len) const
+GStringRep::substr(const uint16_t *s, const int start, const int len) const
 {
-  GP<GStringRep> retval;
-  if(s && s[0])
-  {
-    uint32_t const *eptr;
-    if(len<0)
-    {
-      for(eptr=s;eptr[0];++eptr)
-        EMPTY_LOOP;
-    }else
-    {
-      eptr=&(s[len]);
-    }
-    s=&s[start];
-    if((size_t)s<(size_t)eptr)
-    {
-      mbstate_t ps;
-      memset(&ps,0,sizeof(mbstate_t));
-      unsigned char *buf,*ptr;
-      GPBuffer<unsigned char> gbuf(buf,((((size_t)eptr-(size_t)s))/4)*6+7);
-      for(ptr=buf;s[0];++s)
-      {
-        ptr=UCS4toString(s[0],ptr,&ps);
-      }
-      ptr[0]=0;
-      retval = strdup( (const char *)buf );
-    }
-  }
-  return retval;
+  return wide_substring(*this, s, start, len);
+}
+
+GP<GStringRep>
+GStringRep::substr(const uint32_t *s, const int start, const int len) const
+{
+  return wide_substring(*this, s, start, len);
 }
 
 GP<GStringRep>
@@ -1345,130 +1355,105 @@ GStringRep::tocase(
   bool (*xiswcase)(const unsigned long wc),
   unsigned long (*xtowcase)(const unsigned long wc)) const
 {
-  GP<GStringRep> retval;
-  char const * const eptr=data+size;
-  char const *ptr=data;
-  while(ptr<eptr)
-  {
-    char const * const xptr=isCharType(xiswcase,ptr,false);
-    if(ptr == xptr)
-      break;
-    ptr=xptr;
-  }
-  if(ptr<eptr)
-  {
-    const int n=(int)((size_t)ptr-(size_t)data);
-    unsigned char *buf;
-    GPBuffer<unsigned char> gbuf(buf,n+(1+size-n)*6);
-    if(n>0)
+  const char *end = data + size;
+  const char *p = data;
+  while (p < end)
     {
-      strncpy((char *)buf,data,n);
-    }
-    unsigned char *buf_ptr=buf+n;
-    for(char const *ptr=data+n;ptr<eptr;)
-    {
-      char const * const xptr=ptr;
-      const unsigned long w=getValidUCS4(ptr);
-      if(ptr == xptr)
+      const char *next = isCharType(xiswcase, p, false);
+      if (p == next)
         break;
-      if(xiswcase(w))
-      {
-        const int len=(int)((size_t)ptr-(size_t)xptr);
-        strncpy((char *)buf_ptr,xptr,len);
-        buf_ptr+=len;
-      }else
-      {
-        mbstate_t ps;
-        memset(&ps,0,sizeof(mbstate_t));
-        buf_ptr=UCS4toString(xtowcase(w),buf_ptr,&ps);
-      }
+      p = next;
     }
-    buf_ptr[0]=0;
-    retval=substr((const char *)buf,0,(int)((size_t)buf_ptr-(size_t)buf));
-  }else
-  {
-    retval=const_cast<GStringRep *>(this);
-  }
-  return retval;
+  if (p >= end)
+    return const_cast<GStringRep *>(this);
+
+  const size_t prefix = p - data;
+  const uint64_t remaining = end - p;
+  return build_string<unsigned char>(*this, prefix + remaining * character_capacity(*this, 6),
+    [&](unsigned char *out) {
+      memcpy(out, data, prefix);
+      out += prefix;
+      while (p < end)
+        {
+          const char *first = p;
+          const unsigned long w = getValidUCS4(p);
+          if (p == first)
+            break;
+          if (xiswcase(w))
+            {
+              memcpy(out, first, p - first);
+              out += p - first;
+            }
+          else
+            {
+              mbstate_t state = {};
+              out = UCS4toString(xtowcase(w), out, &state);
+            }
+        }
+      return out;
+    });
 }
 
-// Returns a copy of this string with characters used in XML escaped as follows:
-//      '<'  -->  "&lt;"
-//      '>'  -->  "&gt;"
-//      '&'  -->  "&amp;"
-//      '\'' -->  "&apos;"
-//      '\"' -->  "&quot;"
-//  Also escapes characters 0x00 through 0x1f and 0x7e through 0x7f.
-GP<GStringRep>
-GStringRep::toEscaped( const bool tosevenbit ) const
+static const char *
+xml_entity(unsigned long w)
 {
-  bool modified=false;
-  char *ret;
-  GPBuffer<char> gret(ret,size*7);
-  ret[0]=0;
-  char *retptr=ret;
-  char const *start=data;
-  char const *s=start;
-  char const *last=s;
-  GP<GStringRep> special;
-  for(unsigned long w;(w=getValidUCS4(s));last=s)  
-    // Whoever wrote this for statement should be __complete_here__
-  {
-    char const *ss=0;
-    switch(w)
+  switch (w)
     {
-    case '<':
-      ss="&lt;";
-      break;
-    case '>':
-      ss="&gt;";
-      break;
-    case '&':
-      ss="&amp;";
-      break;
-    case '\47':
-      ss="&apos;";
-      break;
-    case '\42':
-      ss="&quot;";
-      break;
-    default:
-      if((w<' ')||(w>=0x7e && (tosevenbit || (w < 0x80))))
-      {
-        special=toThis(UTF8::create_format("&#%lu;",w));
-        ss=special->data;
-      }
-      break;
+    case '<': return "&lt;";
+    case '>': return "&gt;";
+    case '&': return "&amp;";
+    case '\'': return "&apos;";
+    case '"': return "&quot;";
+    default: return 0;
     }
-    if(ss)
+}
+
+GP<GStringRep>
+GStringRep::toEscaped(const bool tosevenbit) const
+{
+  // Count the replacement space before writing. A legacy decoder may
+  // report a full unsigned 32-bit value even for a single input byte.
+  const auto needs_number = [=](uint32_t w) {
+    return w < ' ' || (w >= 0x7e && (tosevenbit || w < 0x80));
+  };
+  uint64_t capacity = size;
+  const char *s = data;
+  for (uint32_t w; (w = getValidUCS4(s)); )
     {
-      modified=true;
-      if(s!=start)
-      {
-        size_t len=(size_t)last-(size_t)start;
-        strncpy(retptr,start,len);
-        retptr+=len;
-        start=s;
-      }
-      if(ss[0])
-      {
-        size_t len=strlen(ss);
-        strcpy(retptr,ss);
-        retptr+=len;
-      }
+      if (xml_entity(w))
+        capacity += 5;  // &quot; replaces a single byte
+      else if (needs_number(w))
+        capacity += 12; // &#4294967295; replaces at least one byte
     }
-  }
-  GP<GStringRep> retval;
-  if(modified)
-  {
-    strcpy(retptr,start);
-    retval=strdup( ret );
-  }else
-  {
-    retval=const_cast<GStringRep *>(this);
-  }
-//  DEBUG_MSG( "Escaped string is '" << ret << "'\n" );
-  return retval;
+  if (capacity == uint64_t(size))
+    return const_cast<GStringRep *>(this);
+
+  return build_string<char>(*this, capacity, [&](char *out) {
+    const char *first = data;
+    const char *start = data;
+    s = data;
+    for (uint32_t w; (w = getValidUCS4(s)); first = s)
+      {
+        const char *entity = xml_entity(w);
+        GP<GStringRep> number;
+        if (!entity)
+          {
+            if (!needs_number(w))
+              continue;
+            number = toThis(UTF8::create_format("&#%lu;", (unsigned long)w));
+            entity = number->data;
+          }
+        memcpy(out, start, first - start);
+        out += first - start;
+        start = s;
+        const size_t n = strlen(entity);
+        memcpy(out, entity, n);
+        out += n;
+      }
+    const size_t last = strlen(start);
+    memcpy(out, start, last);
+    return out + last;
+  });
 }
 
 
@@ -1819,58 +1804,51 @@ GStringRep::UTF8::ncopy(wchar_t * const buf, const int buflen ) const
   return retval;
 }
 
-GP<GStringRep> 
+GP<GStringRep>
 GStringRep::UTF8::toNative(const EscapeMode escape) const
 {
-  GP<GStringRep> retval;
-  if(data[0])
-  {
-    const size_t length=strlen(data);
-    const unsigned char * const eptr=(const unsigned char *)(data+length);
-    unsigned char *buf;
-    GPBuffer<unsigned char> gbuf(buf,14*length+14); 
-    unsigned char *r=buf;
-    mbstate_t ps;
-    memset(&ps,0,sizeof(mbstate_t));
-    for(const unsigned char *s=(const unsigned char *)data;(s<eptr)&& *s;)
-      {
-        const unsigned char * const s0 = s;
-        const uint32_t w0=UTF8toUCS4(s,eptr);
-        if (s == s0)
-          {
-            s += 1;
-            *r++ = '?';
-          }
-        else
-          {
-            const unsigned char * const r0 = r;
-            r=UCS4toNative(w0,r,&ps);
-            if(r == r0)
-              {
-                if (escape == IS_ESCAPED)
-                  {
-#if HAVE_SNPRINTF
-                    snprintf((char *)r, 14, "&#%lu;", (unsigned long)w0);
+  if (!data || !*data)
+    return 0;
+#if HAS_WCHAR
+  Native target;
 #else
-                    sprintf((char *)r,"&#%lu;", (unsigned long)w0);
+  UTF8 target;
 #endif
-                    r += strlen((char *)r);
-                  }
-                else
-                  {
-                    *r++ = '?';
-                  }
-              }
-          }
-      }
-    r[0]=0;
-    retval = NATIVE_CREATE( (const char *)buf );
-  } 
-  else
-  {
-    retval = NATIVE_CREATE( (unsigned int)0 );
-  }
-  return retval;
+  const size_t length = strlen(data);
+  const unsigned char *s = reinterpret_cast<const unsigned char *>(data);
+  const unsigned char *end = s + length;
+  // Reserve room for a numeric reference or a pair of native units.
+  const unsigned width = character_capacity(target, 14);
+  return build_string<unsigned char>(target, uint64_t(length) * width,
+    [&](unsigned char *out) {
+      mbstate_t state = {};
+      while (s < end)
+        {
+          const unsigned char *first = s;
+          const uint32_t w = UTF8toUCS4(s, end);
+          if (s == first)
+            {
+              ++s;
+              *out++ = '?';
+              continue;
+            }
+          unsigned char *next = UCS4toNative(w, out, &state);
+          if (out != next)
+            out = next;
+          else if (escape == IS_ESCAPED)
+            {
+#if HAVE_SNPRINTF
+              snprintf((char *)out, 14, "&#%lu;", (unsigned long)w);
+#else
+              sprintf((char *)out, "&#%lu;", (unsigned long)w);
+#endif
+              out += strlen((const char *)out);
+            }
+          else
+            *out++ = '?';
+        }
+      return out;
+    });
 }
 
 GP<GStringRep>
@@ -2463,19 +2441,19 @@ GUTF8String::operator+(const char    *s2) const
 char *
 GUTF8String::getbuf(int n)
 {
-  if(ptr)
+  if(has_representation())
     init((*this)->getbuf(n));
   else if(n>0)
     init(GStringRep::UTF8::create(n));
   else
     init(0);
-  return ptr?((*this)->data):0;
+  return writable_data();
 }
 
 void 
 GUTF8String::setat(const int n, const char ch)
 {
-  if((!n)&&(!ptr))
+  if((!n)&&(!has_representation()))
   {
     init(GStringRep::UTF8::create(&ch,0,1));
   }else
@@ -2495,7 +2473,7 @@ GUTF8String::GUTF8String(const char dat)
 
 GUTF8String::GUTF8String(const GUTF8String &fmt, va_list &args)
 { 
-  if (fmt.ptr)
+  if (fmt.has_representation())
     init(fmt->vformat(args));
   else 
     init(fmt); 
@@ -2555,7 +2533,7 @@ GUTF8String
 GUTF8String::operator+(const GNativeString &s2) const
 {
   GP<GStringRep> g = s2;
-  if (s2.ptr)
+  if (s2.has_representation())
     g = s2->toUTF8(true);
   return GStringRep::UTF8::create(*this,g);
 }
@@ -2609,7 +2587,7 @@ GNativeString::getbuf(int n)
     init(GStringRep::Native::create(n));
   else
     init(0);
-  return ptr?((*this)->data):0;
+  return writable_data();
 }
 
 void

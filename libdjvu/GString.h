@@ -155,18 +155,13 @@ public:
   enum EscapeMode { UNKNOWN_ESCAPED=0,  IS_ESCAPED=1, NOT_ESCAPED=2 };
 
   class UTF8;
-  friend class UTF8;
   class Unicode;
-  friend class Unicode;
 
   class ChangeLocale;
 #if HAS_WCHAR
   class Native;
-  friend class Native;
 #endif // HAS_WCHAR
   friend class GBaseString;
-  friend class GUTF8String;
-  friend class GNativeString;
   friend DJVUAPI unsigned int hash(const GBaseString &ref);
 
 public:
@@ -433,7 +428,12 @@ public:
 #if HAS_WCHAR
   int ncopy(wchar_t * const buf, const int buflen) const override;
 #endif
-  friend class GBaseString;
+private:
+  // Keep the decoder state private to UTF-8 strings. The virtual call
+  // must still reach a Unicode representation with an unfinished unit.
+  friend class GUTF8String;
+  static GP<Unicode> remainder_of(const GStringRep &rep)
+  { return rep.get_remainder(); }
 
 protected:
   // Return the next character and increment the source pointer.
@@ -714,6 +714,10 @@ public:
   GUTF8String NativeToUTF8(void) const;
 protected:
   inline int CheckSubscript(int n) const;
+private:
+  bool has_representation() const { return !!ptr; }
+  // Only expose the new representation after getbuf has detached it.
+  char *writable_data() { return ptr ? (*this)->data : 0; }
 };
 
 /** General purpose character string.
@@ -1115,14 +1119,14 @@ GBaseString::operator! ( void ) const
 inline GUTF8String
 GUTF8String::upcase( void ) const
 {
-  if (ptr) return (*this)->upcase();
+  if (has_representation()) return (*this)->upcase();
   return *this;
 }
 
 inline GUTF8String
 GUTF8String::downcase( void ) const
 {
-  if (ptr) return (*this)->downcase();
+  if (has_representation()) return (*this)->downcase();
   return *this;
 }
 
@@ -1136,18 +1140,18 @@ GUTF8String::init(const GP<GStringRep> &rep)
 
 inline GUTF8String &
 GUTF8String::vformat(const GUTF8String &fmt, va_list &args)
-{ return (*this = (fmt.ptr?GUTF8String(fmt,args):fmt)); }
+{ return (*this = (fmt.has_representation()?GUTF8String(fmt,args):fmt)); }
 
 inline GUTF8String
 GUTF8String::toEscaped( const bool tosevenbit ) const
-{ return ptr?GUTF8String((*this)->toEscaped(tosevenbit)):(*this); }
+{ return has_representation()?GUTF8String((*this)->toEscaped(tosevenbit)):(*this); }
 
 inline GP<GStringRep::Unicode> 
 GUTF8String::get_remainder(void) const
 {
   GP<GStringRep::Unicode> retval;
-  if(ptr)
-    retval=((*this)->get_remainder());
+  if(has_representation())
+    retval=GStringRep::UTF8::remainder_of(**this);
   return retval;
 }
 
@@ -1536,11 +1540,11 @@ GNativeString::substr(int from, int len) const
 
 inline GNativeString &
 GNativeString::vformat(const GNativeString &fmt, va_list &args)
-{ return (*this = (fmt.ptr?GNativeString(fmt,args):fmt)); }
+{ return (*this = (fmt.has_representation()?GNativeString(fmt,args):fmt)); }
 
 inline GNativeString
 GNativeString::toEscaped( const bool tosevenbit ) const
-{ return ptr?GNativeString((*this)->toEscaped(tosevenbit)):(*this); }
+{ return has_representation()?GNativeString((*this)->toEscaped(tosevenbit)):(*this); }
 
 inline
 GNativeString::GNativeString(const GUTF8String &str)

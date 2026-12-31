@@ -82,6 +82,43 @@ check_search(const GBaseString &text)
 }
 
 template<class String>
+static void
+check_buffers()
+{
+  String text("AbcD");
+  const String original(text);
+  char *copy = text.getbuf(6);
+  check(copy && !strcmp(copy, "AbcD") && !copy[5], "resize and pad a copy");
+  memcpy(copy + 2, "cdeF", 4);
+  check(text == "AbcdeF" && original == "AbcD", "write into detached copy");
+  check(text.upcase() == "ABCDEF" && text.downcase() == "abcdef",
+        "mixed case with an unchanged prefix");
+  check(text.getbuf(2) && text == "Ab", "truncate a copy");
+  String empty;
+  check(!empty.getbuf(0) && empty.getbuf(3), "allocate from an empty string");
+}
+
+static void
+check_wide_ranges()
+{
+  const uint16_t words[] = { 'A', 0xd83d, 0xde03, 'Z', 0 };
+  const uint32_t points[] = { 'A', 0x1f603, 'Z', 0 };
+  const GUTF8String face("A\xf0\x9f\x98\x83");
+  check(GUTF8String(words, 3) == face, "bounded UTF-16 pair");
+  check(GUTF8String(words, 2) == "A", "stop at an incomplete pair");
+  check(GUTF8String(points, 2) == face, "bounded UTF-32 input");
+  check(GUTF8String(words) == face + "Z" && GUTF8String(points) == face + "Z",
+        "unbounded wide strings");
+  check(face.toEscaped(true) == "A&#128515;", "non-BMP character reference");
+  check(face.getUTF82Native(GBaseString::IS_ESCAPED) == "A&#128515;" &&
+        face.getUTF82Native(GBaseString::NOT_ESCAPED) == "A?",
+        "native conversion in the C locale");
+  const uint32_t bounded[] = { 'a', 'b', 'c' };
+  const GUTF8String part(GStringRep::UTF8::create(bounded, 1, 3));
+  check(part == "bc", "wide end index without a terminator");
+}
+
+template<class String>
 static String
 from_args(const char *format, ...)
 {
@@ -99,6 +136,9 @@ main()
   G_TRY
     {
       check_entities();
+      check_buffers<GUTF8String>();
+      check_buffers<GNativeString>();
+      check_wide_ranges();
       check_search(GUTF8String("abcabc"));
       check_search(GNativeString("abcabc"));
       GUTF8String utf8;
