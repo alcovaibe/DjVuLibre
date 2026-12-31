@@ -347,6 +347,173 @@ index_directory(const GPList<DjVmDir::File> &files, GPMap<GUTF8String, DjVmDir::
     }
 }
 
+namespace {
+
+GP<DjVmDir::File>
+lookup_file(const GPMap<GUTF8String, DjVmDir::File> &index, const GUTF8String &key)
+{
+  GPosition pos;
+  if (index.contains(key, pos))
+    return index[pos];
+  return nullptr;
+}
+
+GP<DjVmDir::File>
+require_file(const GPMap<GUTF8String, DjVmDir::File> &index, const GUTF8String &id)
+{
+  GP<DjVmDir::File> file = lookup_file(index, id);
+  if (!file)
+    G_THROW(ERR_MSG("DjVmDir.no_info") "\t" + GUTF8String(id));
+  return file;
+}
+
+GP<DjVmDir::File>
+shared_annotation(const GPList<DjVmDir::File> &files)
+{
+  for (GPosition pos = files; pos; ++pos)
+    if (files[pos]->is_shared_anno())
+      return files[pos];
+  return nullptr;
+}
+
+// Physical positions include all components, while only pages advance
+// the page index. Insertion and lookup must use exactly the same ordering.
+GPosition
+locate_component(const GPList<DjVmDir::File> &files, int position, int &page)
+{
+  GPosition pos = files;
+  page = 0;
+  for (int i = 0; pos && i < position; ++i, ++pos)
+    if (files[pos]->is_page())
+      ++page;
+  return pos;
+}
+
+int
+component_position(const GPList<DjVmDir::File> &files, const DjVmDir::File *file)
+{
+  int number = 0;
+  for (GPosition pos = files; pos; ++pos, ++number)
+    if (files[pos] == file)
+      return number;
+  return -1;
+}
+
+GP<DjVmDir::File>
+page_at(const GPArray<DjVmDir::File> &pages, int number)
+{
+  if (number < pages.size())
+    return pages[number];
+  return nullptr;
+}
+
+template<class Indexes>
+void clear_indexes(Indexes &indexes)
+{
+  indexes.pages.resize(-1);
+  indexes.by_name.empty();
+  indexes.by_id.empty();
+}
+
+void
+index_pages(const GPList<DjVmDir::File> &files, GPArray<DjVmDir::File> &pages,
+            int DjVmDir::File::*number)
+{
+  pages.resize(count_directory_pages(files) - 1);
+  int next = 0;
+  for (GPosition pos = files; pos; ++pos)
+    {
+      GP<DjVmDir::File> file = files[pos];
+      if (file->is_page())
+        {
+          pages[next] = file;
+          (*file).*number = next++;
+        }
+    }
+}
+
+void
+insert_page(GPArray<DjVmDir::File> &pages, int at, const GP<DjVmDir::File> &file,
+            int DjVmDir::File::*number)
+{
+  pages.resize(pages.size());
+  for (int i = pages.size()-1; i > at; --i)
+    {
+      pages[i] = pages[i-1];
+      (*pages[i]).*number = i;
+    }
+  pages[at] = file;
+  (*file).*number = at;
+}
+
+void
+remove_page(GPArray<DjVmDir::File> &pages, const GP<DjVmDir::File> &file,
+            int DjVmDir::File::*number)
+{
+  // A file can be shared by multiple directories. Its cached page number
+  // is not a reliable position in this particular array.
+  int at = 0;
+  while (at < pages.size() && pages[at] != file)
+    ++at;
+  if (at == pages.size())
+    return;
+  for (int i = at; i+1 < pages.size(); ++i)
+    {
+      pages[i] = pages[i+1];
+      (*pages[i]).*number = i;
+    }
+  pages.resize(pages.size()-2);
+}
+
+template<class Indexes>
+void register_component(Indexes &indexes, const GPList<DjVmDir::File> &files,
+                        const GP<DjVmDir::File> &file, const GUTF8String &id,
+                        const GUTF8String &name)
+{
+  // Validate all constraints before making the file visible in either map.
+  if (indexes.by_id.contains(id))
+    G_THROW(ERR_MSG("DjVmDir.dupl_id2") "\t" + id);
+  if (indexes.by_name.contains(name))
+    G_THROW(ERR_MSG("DjVmDir.dupl_name2") "\t" + name);
+  if (file->is_shared_anno() && shared_annotation(files))
+    G_THROW(ERR_MSG("DjVmDir.multi_save2"));
+  indexes.by_name[name] = file;
+  indexes.by_id[id] = file;
+}
+
+template<class Indexes>
+void unregister_component(Indexes &indexes, const GP<DjVmDir::File> &file,
+                          const GUTF8String &id, const GUTF8String &name,
+                          int DjVmDir::File::*number)
+{
+  indexes.by_name.del(name);
+  indexes.by_id.del(id);
+  if (file->is_page())
+    remove_page(indexes.pages, file, number);
+}
+
+template<class Indexes>
+void rename_component(Indexes &indexes, const GPList<DjVmDir::File> &files,
+                      const GUTF8String &id, const GUTF8String &name,
+                      GUTF8String DjVmDir::File::*field)
+{
+  // Save-name normalization can change the stored name outside this map.
+  // Check the records themselves and retain the legacy error priority.
+  for (GPosition pos = files; pos; ++pos)
+    {
+      GP<DjVmDir::File> file = files[pos];
+      if (file->get_load_name() != id && (*file).*field == name)
+        G_THROW(ERR_MSG("DjVmDir.name_in_use") "\t" + GUTF8String(name));
+    }
+  GP<DjVmDir::File> file = require_file(indexes.by_id, id);
+  GUTF8String &current = (*file).*field;
+  indexes.by_name.del(current);
+  current = name;
+  indexes.by_name[current] = file;
+}
+
+} // namespace
+
 void
 DjVmDir::decode(const GP<ByteStream> &gstr)
 {
@@ -354,9 +521,7 @@ DjVmDir::decode(const GP<ByteStream> &gstr)
   DEBUG_MAKE_INDENT(3);
   GCriticalSectionLock lock(&class_lock);
   files_list.empty();
-  page2file.resize(-1);
-  name2file.empty();
-  id2file.empty();
+  clear_indexes(indexes);
 
   const int header = gstr->read8();
   const bool bundled = (header & 0x80) != 0;
@@ -410,23 +575,11 @@ DjVmDir::decode(const GP<ByteStream> &gstr)
                    file.flags & File::HAS_NAME, file.flags & File::HAS_TITLE);
     }
 
-  const int pages = count_directory_pages(files_list);
-  DEBUG_MSG("got " << pages << " pages\n");
-  page2file.resize(pages - 1);
-  int number = 0;
-  for (GPosition pos = files_list; pos; ++pos)
-    {
-      GP<File> file = files_list[pos];
-      if (file->is_page())
-        {
-          page2file[number] = file;
-          file->page_num = number++;
-        }
-    }
+  index_pages(files_list, indexes.pages, &File::page_num);
 
   // Validate all names before IDs so duplicate errors retain their priority.
-  index_directory(files_list, name2file, &File::name, ERR_MSG("DjVmDir.dupl_name") "\t");
-  index_directory(files_list, id2file, &File::id, ERR_MSG("DjVmDir.dupl_id") "\t");
+  index_directory(files_list, indexes.by_name, &File::name, ERR_MSG("DjVmDir.dupl_name") "\t");
+  index_directory(files_list, indexes.by_id, &File::id, ERR_MSG("DjVmDir.dupl_id") "\t");
 }
 
 void
@@ -543,25 +696,21 @@ DjVmDir::page_to_file(int page_num) const
 {
    GCriticalSectionLock lock((GCriticalSection *) &class_lock);
 
-   return (page_num<page2file.size())?page2file[page_num]:(GP<DjVmDir::File>(0));
+   return page_at(indexes.pages, page_num);
 }
 
 GP<DjVmDir::File>
-DjVmDir::name_to_file(const GUTF8String & name) const
+DjVmDir::name_to_file(const GUTF8String &name) const
 {
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   GPosition pos;
-   return (name2file.contains(name, pos))?name2file[pos]:(GP<DjVmDir::File>(0));
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return lookup_file(indexes.by_name, name);
 }
 
 GP<DjVmDir::File>
 DjVmDir::id_to_file(const GUTF8String &id) const
 {
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   GPosition pos;
-   return (id2file.contains(id, pos))?id2file[pos]:(GP<DjVmDir::File>(0));
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return lookup_file(indexes.by_id, id);
 }
 
 GP<DjVmDir::File>
@@ -584,13 +733,8 @@ GP<DjVmDir::File>
 DjVmDir::pos_to_file(int fileno, int *ppageno) const
 {
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  GPosition pos = files_list;
-  int pageno = 0;
-  while (pos && --fileno >= 0) {
-    if (files_list[pos]->is_page())
-      ++pageno;
-    ++pos;
-  }
+  int pageno;
+  const GPosition pos = locate_component(files_list, fileno, pageno);
   if (!pos)
     return 0;
   if (ppageno)
@@ -616,178 +760,80 @@ int
 DjVmDir::get_pages_num(void) const
 {
    GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   return page2file.size();
+   return indexes.pages.size();
 }
 
 int
 DjVmDir::get_file_pos(const File * f) const
 {
    GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   int cnt;
-   GPosition pos;
-   for(pos=files_list, cnt=0;pos&&(files_list[pos]!=f);++pos, cnt++)
-                   continue;
-   return (pos)?cnt:(-1);
+   return component_position(files_list, f);
 }
 
 int
 DjVmDir::get_page_pos(int page_num) const
 {
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   
-   GP<File> file=page_to_file(page_num);
-   return (file)?get_file_pos(file):(-1);
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  GP<File> file = page_at(indexes.pages, page_num);
+  return file ? component_position(files_list, file) : -1;
 }
 
 GP<DjVmDir::File>
 DjVmDir::get_shared_anno_file(void) const
 {
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   GP<File> file;
-   for(GPosition pos=files_list;pos;++pos)
-   {
-      GP<File> frec=files_list[pos];
-      if (frec->is_shared_anno())
-      {
-         file=frec;
-         break;
-      }
-   }
-   return file;
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  return shared_annotation(files_list);
 }
 
 int
-DjVmDir::insert_file(const GP<File> & file, int pos_num)
+DjVmDir::insert_file(const GP<File> &file, int pos_num)
 {
-   DEBUG_MSG("DjVmDir::insert_file(): name='" 
-             << file->name << "', pos=" << pos_num << "\n");
-   DEBUG_MAKE_INDENT(3);
-   
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   
-   if (pos_num<0)
-     pos_num=files_list.size();
-
-   //// Modify maps
-   //   if (! File::is_legal_id(file->id))
-   //     G_THROW( ERR_MSG("DjVmDir.bad_file") "\t" + file->id);
-   if (id2file.contains(file->id))
-     G_THROW( ERR_MSG("DjVmDir.dupl_id2") "\t" + file->id);
-   if (name2file.contains(file->name))
-     G_THROW( ERR_MSG("DjVmDir.dupl_name2") "\t" + file->name);
-   name2file[file->name]=file;
-   id2file[file->id]=file;
-   
-      // Make sure that there is no more than one file with shared annotations
-   if (file->is_shared_anno())
-   {
-      for(GPosition pos=files_list;pos;++pos)
-         if (files_list[pos]->is_shared_anno())
-            G_THROW( ERR_MSG("DjVmDir.multi_save2") );
-   }
-   
-   // Count pages while locating the physical insertion point. Includes,
-   // thumbnails and shared annotations only consume a file position.
-   GPosition pos=files_list;
-   int page_num=0;
-   for (int i=0; pos && i<pos_num; ++i, ++pos)
-     if (files_list[pos]->is_page())
-       ++page_num;
-   if (pos)
-     files_list.insert_before(pos, file);
-   else
-     files_list.append(file);
-
-   if (file->is_page())
-   {
-      int i;
-      page2file.resize(page2file.size());
-      for(i=page2file.size()-1;i>page_num;i--)
-         page2file[i]=page2file[i-1];
-      page2file[page_num]=file;
-      for(i=page_num;i<page2file.size();i++)
-         page2file[i]->page_num=i;
-   }
-   return pos_num;
+  DEBUG_MSG("DjVmDir::insert_file(): name='" << file->name << "', pos=" << pos_num << "\n");
+  DEBUG_MAKE_INDENT(3);
+  GCriticalSectionLock lock(&class_lock);
+  if (pos_num < 0)
+    pos_num = files_list.size();
+  register_component(indexes, files_list, file, file->id, file->name);
+  int page;
+  const GPosition pos = locate_component(files_list, pos_num, page);
+  if (pos)
+    files_list.insert_before(pos, file);
+  else
+    files_list.append(file);
+  if (file->is_page())
+    insert_page(indexes.pages, page, file, &File::page_num);
+  return pos_num;
 }
 
 void
 DjVmDir::delete_file(const GUTF8String &id)
 {
-   DEBUG_MSG("Deleting file with id='" << (const char *)id << "'\n");
-   DEBUG_MAKE_INDENT(3);
-
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   
-   for(GPosition pos=files_list;pos;++pos)
-   {
-      GP<File> & f=files_list[pos];
-      if (id == f->id)
-      {
-         name2file.del(f->name);
-         id2file.del(f->id);
-         if (f->is_page())
-         {
-            for(int page=0;page<page2file.size();page++)
-            {
-               if (page2file[page]==f)
-               {
-                  int i;
-                  for(i=page;i<page2file.size()-1;i++)
-                     page2file[i]=page2file[i+1];
-                  page2file.resize(page2file.size()-2);
-                  for(i=page;i<page2file.size();i++)
-                     page2file[i]->page_num=i;
-                  break;
-               }
-            }
-         }
-         files_list.del(pos);
-         break;
-      }
-   }
+  DEBUG_MSG("Deleting file with id='" << (const char *)id << "'\n");
+  DEBUG_MAKE_INDENT(3);
+  GCriticalSectionLock lock(&class_lock);
+  for (GPosition pos = files_list; pos; ++pos)
+    {
+      GP<File> file = files_list[pos];
+      if (id != file->id)
+        continue;
+      unregister_component(indexes, file, file->id, file->name, &File::page_num);
+      files_list.del(pos);
+      break;
+    }
 }
 
 void
 DjVmDir::set_file_name(const GUTF8String &id, const GUTF8String &name)
 {
-   DEBUG_MSG("DjVmDir::set_file_name(): id='" << id << "', name='" << name << "'\n");
-   DEBUG_MAKE_INDENT(3);
-   
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-
-   GPosition pos;
-   
-      // First see, if the name is unique
-   for(pos=files_list;pos;++pos)
-   {
-      GP<File> file=files_list[pos];
-      if (file->id!=id && file->name==name)
-        G_THROW( ERR_MSG("DjVmDir.name_in_use") "\t" + GUTF8String(name));
-   }
-
-      // Check if ID is valid
-   if (!id2file.contains(id, pos))
-      G_THROW( ERR_MSG("DjVmDir.no_info") "\t" + GUTF8String(id));
-   GP<File> file=id2file[pos];
-   name2file.del(file->name);
-   file->name=name;
-   name2file[name]=file;
+  GCriticalSectionLock lock(&class_lock);
+  rename_component(indexes, files_list, id, name, &File::name);
 }
 
 void
 DjVmDir::set_file_title(const GUTF8String &id, const GUTF8String &title)
 {
-   DEBUG_MSG("DjVmDir::set_file_title(): id='" << id << "', title='" << title << "'\n");
-   DEBUG_MAKE_INDENT(3);
-   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-   GPosition pos;
-      // Check if ID is valid
-   if (!id2file.contains(id, pos))
-      G_THROW( ERR_MSG("DjVmDir.no_info") "\t" + GUTF8String(id));
-   GP<File> file=id2file[pos];
-   file->title=title;
+  GCriticalSectionLock lock(&class_lock);
+  require_file(indexes.by_id, id)->set_title(title);
 }
 
 void

@@ -219,9 +219,14 @@ public:
 private:
    GCriticalSection class_lock;
    GPList<File>	files_list;
-   GPArray<File> page2file;
-   GPMap<GUTF8String, File> name2file;
-   GPMap<GUTF8String, File> id2file;
+   // Secondary views of files_list. Keep the original field order for
+   // callers which construct a directory through the inline factory.
+   struct Indexes
+   {
+      GPArray<File> pages;
+      GPMap<GUTF8String, File> by_name;
+      GPMap<GUTF8String, File> by_id;
+   } indexes;
 private: //dummy stuff
    static void decode(ByteStream *);
    static void encode(ByteStream *);

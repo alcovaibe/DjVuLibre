@@ -2,6 +2,7 @@
 // Exercise both inline accessors and out-of-line methods across a library boundary.
 #include "config.h"
 #include "DjVuToPS.h"
+#include "DjVmDir.h"
 #include "DataPool.h"
 #include "ByteStream.h"
 #include "ZPCodec.h"
@@ -20,6 +21,46 @@ static void check(bool ok, const char *why)
 {
   if (!ok)
     G_THROW(why);
+}
+
+static void directory_indexes()
+{
+  typedef DjVmDir::File File;
+  GP<DjVmDir> dir = DjVmDir::create();
+  GP<File> shared = File::create("a", "a.iff", "a", File::SHARED_ANNO);
+  GP<File> extra = File::create("b", "b.iff", "b", File::SHARED_ANNO);
+  dir->insert_file(shared);
+  bool rejected = false;
+  try { dir->insert_file(extra); }
+  catch (const GException &ex) { rejected = strstr(ex.get_cause(), "DjVmDir.multi_save2"); }
+  check(rejected && dir->get_files_num() == 1 && dir->get_shared_anno_file() == shared &&
+        !dir->id_to_file("b") && !dir->name_to_file("b.iff"),
+        "Rejected shared annotation must not reserve its ID or name");
+  dir->delete_file("a");
+  dir->insert_file(extra);
+  GP<File> last = File::create("z", "z.djvu", "last", File::PAGE);
+  GP<File> first = File::create("f", "f.djvu", "first", File::PAGE);
+  dir->insert_file(last);
+  dir->insert_file(first, 0);
+  int page = -1;
+  check(dir->pos_to_file(1, &page) == extra && page == 1 &&
+        dir->get_page_pos(1) == 2 && last->get_page_num() == 1, "Physical and page order");
+  dir->set_file_name("z", "new.djvu");
+  dir->set_file_title("z", "end");
+  check(!dir->name_to_file("z.djvu") && dir->name_to_file("new.djvu") == last &&
+        dir->title_to_file("end") == last, "Directory rename and retitle");
+  dir->delete_file("f");
+  check(!dir->id_to_file("f") && !dir->name_to_file("f.djvu") &&
+        dir->get_pages_num() == 1 && dir->get_page_pos(0) == 1 &&
+        dir->page_to_file(0) == last && last->get_page_num() == 0, "Renumber after delete");
+  GP<ByteStream> saved = ByteStream::create();
+  dir->encode(saved, false, false);
+  saved->seek(0);
+  dir->decode(saved);
+  check(dir->get_pages_num() == 1 && !dir->id_to_file("z") &&
+        dir->page_to_file(0) == dir->id_to_file("new.djvu") &&
+        dir->get_shared_anno_file() == dir->id_to_file("b.iff"), "Rebuild directory indexes");
+  puts("PASS directory lookup, rejected inserts, renaming, reordering and decoding");
 }
 
 static void booklet()
@@ -315,6 +356,7 @@ int main(int argc, char **argv)
   G_TRY
     {
       check(argc <= 2, "Pass only the optional path to lizard2002.djvu");
+      directory_indexes();
       booklet();
       pool_ranges();
       zp_roundtrip();
