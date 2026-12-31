@@ -47,6 +47,74 @@ void factories(IW44Image::ImageType type)
   check(!stream->size() && !decoder->get_serial(), "Rejected encode writes nothing");
 }
 
+// The reference streams were produced by the staged 8-bit conversion in
+// 2812364. Cross a 32x32 block boundary in both axes and use padded masks.
+unsigned int chunk_signature(const GP<IW44Image> &encoder)
+{
+  GP<ByteStream> bytes = ByteStream::create();
+  IWEncoderParms params;
+  params.slices = 55;
+  encoder->encode_chunk(bytes, params);
+  params.slices = 105;
+  encoder->encode_chunk(bytes, params);
+  encoder->close_codec();
+  unsigned int hash = 2166136261u;
+  bytes->seek(0);
+  for (long i = 0, end = bytes->size(); i < end; ++i)
+    hash = (hash ^ bytes->read8()) * 16777619u;
+  return hash;
+}
+
+void empty_pixmaps()
+{
+  // Empty color sources retain their shape when no blocks are allocated.
+  const unsigned dimensions[][2] = {{0, 0}, {0, 1}, {1, 0}};
+  for (const auto &size : dimensions)
+    {
+      GP<GPixmap> pixels = GPixmap::create(size[1], size[0]);
+      GP<IW44Image> image = IW44Image::create_encode(*pixels);
+      check(image->get_width() == int(size[0]) && image->get_height() == int(size[1]),
+            "Empty pixmap dimensions");
+    }
+}
+
+void source_planes()
+{
+  const int w = 35, h = 33;
+  GP<GBitmap> bm = GBitmap::create(h, w, 2), mask = GBitmap::create(h, w, 3);
+  GP<GPixmap> pm = GPixmap::create(h, w);
+  bm->set_grays(17);
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x)
+      {
+        (*bm)[y][x] = (5*x + 7*y) % 17;
+        (*mask)[y][x] = (x + 3*y) % 13 < 4;
+        GPixel &pixel = (*pm)[y][x];
+        pixel.r = (17*x + 11*y) & 255;
+        pixel.g = (33*x + 21*y) & 255;
+        pixel.b = (23*x + 9*y) & 255;
+      }
+  const IW44Image::CRCBMode modes[] = {
+    IW44Image::CRCBnone, IW44Image::CRCBhalf, IW44Image::CRCBnormal, IW44Image::CRCBfull
+  };
+  const unsigned int expected[][5] = {
+    {0x8039314bu, 0x82253dccu, 0x86d34006u, 0xa41cd824u, 0x7d1cee79u},
+    {0x90746a4au, 0x1cb34c88u, 0x5675be37u, 0xf292cf41u, 0xa13e7e9fu}
+  };
+  for (int i = 0; i < 2; ++i)
+    {
+      GP<GBitmap> selected;
+      if (i)
+        selected = mask;
+      check(chunk_signature(IW44Image::create_encode(*bm, selected)) == expected[i][0],
+            "Gray level conversion and mask");
+      int plane = 1;
+      for (auto mode : modes)
+        check(chunk_signature(IW44Image::create_encode(*pm, selected, mode)) == expected[i][plane++],
+              "RGB channel conversion, polarity, subsampling and mask");
+    }
+}
+
 void headers(IW44Image::ImageType type)
 {
   const bool color = type == IW44Image::COLOR;
@@ -154,6 +222,8 @@ void decode(const GP<ByteStream> &file, IW44Image::ImageType type, bool color)
 int main()
 {
   G_TRY {
+    empty_pixmaps();
+    source_planes();
     factories(IW44Image::GRAY);
     factories(IW44Image::COLOR);
     headers(IW44Image::GRAY);

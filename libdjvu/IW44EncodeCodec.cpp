@@ -77,6 +77,7 @@
 #include "IFFByteStream.h"
 #include "GRect.h"
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -573,30 +574,6 @@ rgb_to_ycc[3][3] =
   {-0.173913F, -0.347826F,  0.521739F } };
 
 
-/* Extracts Y */
-void 
-IW44Image::Transform::Encode::RGB_to_Y(const GPixel *p, int w, int h, int rowsize, 
-                      signed char *out, int outrowsize)
-{
-  int rmul[256], gmul[256], bmul[256];
-  for (int k=0; k<256; k++)
-    {
-      rmul[k] = (int)(k*0x10000*rgb_to_ycc[0][0]);
-      gmul[k] = (int)(k*0x10000*rgb_to_ycc[0][1]);
-      bmul[k] = (int)(k*0x10000*rgb_to_ycc[0][2]);
-    }
-  for (int i=0; i<h; i++, p+=rowsize, out+=outrowsize)
-    {
-      const GPixel *p2 = p;
-      signed char *out2 = out;
-      for (int j=0; j<w; j++,p2++,out2++)
-        {
-          int y = rmul[p2->r] + gmul[p2->g] + bmul[p2->b] + 32768;
-          *out2 = (y>>16) - 128;
-        }
-    }
-}
-
 #ifdef min
 #undef min
 #endif
@@ -606,54 +583,53 @@ static inline int min(const int x,const int y) {return (x<y)?x:y;}
 #endif
 static inline int max(const int x,const int y) {return (x>y)?x:y;}
 
-/* Extracts Cb */
-void 
-IW44Image::Transform::Encode::RGB_to_Cb(const GPixel *p, int w, int h, int rowsize, 
-                       signed char *out, int outrowsize)
+namespace {
+enum ColorChannel { Luma, RedChroma, BlueChroma };
+
+// Keep the fixed-point rounding of the 8-bit entry points. Encoders can
+// write the same values directly at the wavelet transform's scale.
+template<ColorChannel channel, class Sample>
+void convert_rgb(const GPixel *p, int w, int h, int rowsize,
+                 Sample *out, int outrowsize, int scale = 1, bool invert = false)
 {
   int rmul[256], gmul[256], bmul[256];
-  for (int k=0; k<256; k++)
+  for (int k = 0; k < 256; ++k)
     {
-      rmul[k] = (int)(k*0x10000*rgb_to_ycc[2][0]);
-      gmul[k] = (int)(k*0x10000*rgb_to_ycc[2][1]);
-      bmul[k] = (int)(k*0x10000*rgb_to_ycc[2][2]);
+      rmul[k] = (int)(k*0x10000*rgb_to_ycc[channel][0]);
+      gmul[k] = (int)(k*0x10000*rgb_to_ycc[channel][1]);
+      bmul[k] = (int)(k*0x10000*rgb_to_ycc[channel][2]);
     }
-  for (int i=0; i<h; i++, p+=rowsize, out+=outrowsize)
-    {
-      const GPixel *p2 = p;
-      signed char *out2 = out;
-      for (int j=0; j<w; j++,p2++,out2++)
-        {
-          int c = rmul[p2->r] + gmul[p2->g] + bmul[p2->b] + 32768;
-          *out2 = max(-128, min(127, c>>16));
-        }
-    }
+  for (int y = 0; y < h; ++y, p += rowsize, out += outrowsize)
+    for (int x = 0; x < w; ++x)
+      {
+        const int c = (rmul[p[x].r] + gmul[p[x].g] + bmul[p[x].b] + 32768) >> 16;
+        // A luminance-only pixmap follows the inverted gray bitmap convention.
+        const int value = channel == Luma ? (invert ? 127-c : c-128) : max(-128, min(127, c));
+        out[x] = static_cast<Sample>(value * scale);
+      }
+}
 }
 
-/* Extracts Cr */
-void 
-IW44Image::Transform::Encode::RGB_to_Cr(const GPixel *p, int w, int h, int rowsize, 
-                       signed char *out, int outrowsize)
+void
+IW44Image::Transform::Encode::RGB_to_Y(const GPixel *p, int w, int h, int rowsize,
+                                       signed char *out, int outrowsize)
 {
-  int rmul[256], gmul[256], bmul[256];
-  for (int k=0; k<256; k++)
-    {
-      rmul[k] = (int)((k*0x10000)*rgb_to_ycc[1][0]);
-      gmul[k] = (int)((k*0x10000)*rgb_to_ycc[1][1]);
-      bmul[k] = (int)((k*0x10000)*rgb_to_ycc[1][2]);
-    }
-  for (int i=0; i<h; i++, p+=rowsize, out+=outrowsize)
-    {
-      const GPixel *p2 = p;
-      signed char *out2 = out;
-      for (int j=0; j<w; j++,p2++,out2++)
-        {
-          int c = rmul[p2->r] + gmul[p2->g] + bmul[p2->b] + 32768;
-          *out2 = max(-128, min(127, c>>16));
-        }
-    }
+  convert_rgb<Luma>(p, w, h, rowsize, out, outrowsize);
 }
 
+void
+IW44Image::Transform::Encode::RGB_to_Cb(const GPixel *p, int w, int h, int rowsize,
+                                       signed char *out, int outrowsize)
+{
+  convert_rgb<BlueChroma>(p, w, h, rowsize, out, outrowsize);
+}
+
+void
+IW44Image::Transform::Encode::RGB_to_Cr(const GPixel *p, int w, int h, int rowsize,
+                                       signed char *out, int outrowsize)
+{
+  convert_rgb<RedChroma>(p, w, h, rowsize, out, outrowsize);
+}
 
 //////////////////////////////////////////////////////
 // MASKING DECOMPOSITION
@@ -820,30 +796,14 @@ forward_mask(short *data16, int w, int h, int rowsize, int begin, int end,
     }
 }
 
-void 
-IW44Image::Map::Encode::create(const signed char *img8, int imgrowsize, 
-               const signed char *msk8, int mskrowsize )
+namespace {
+using EncodingMap = IW44Image::Map::Encode;
+const int wavelet_scale = 1 << iw_shift;
+
+void decompose_plane(EncodingMap &map, short *data16, const signed char *msk8, int mskrowsize)
 {
-  int i, j;
-  // Progress
+  const int iw = map.iw, ih = map.ih, bw = map.bw, bh = map.bh;
   DJVU_PROGRESS_TASK(transf,"create iw44 map",3);
-  // Allocate decomposition buffer
-  short *data16;
-  GPBuffer<short> gdata16(data16,bw*bh);
-  // Copy pixels
-  short *p = data16;
-  const signed char *row = img8;
-  for (i=0; i<ih; i++)
-    {
-      for (j=0; j<iw; j++)
-        *p++ = (int)(row[j]) << iw_shift;
-      row += imgrowsize;
-      for (j=iw; j<bw; j++)
-        *p++ = 0;
-    }
-  for (i=ih; i<bh; i++)
-    for (j=0; j<bw; j++)
-      *p++ = 0;
   // Handle bitmask
   if (msk8)
     {
@@ -861,11 +821,11 @@ IW44Image::Map::Encode::create(const signed char *img8, int imgrowsize,
       IW44Image::Transform::Encode::forward(data16, iw, ih, bw, 1, 32);
     }
   // Copy coefficient into blocks
-  p = data16;
-  IW44Image::Block *block = blocks;
-  for (i=0; i<bh; i+=32)
+  short *p = data16;
+  IW44Image::Block *block = map.blocks;
+  for (int i=0; i<bh; i+=32)
     {
-      for (j=0; j<bw; j+=32)
+      for (int j=0; j<bw; j+=32)
         {
           short liftblock[1024];
           // transfer coefficients at (p+j) into aligned block
@@ -875,12 +835,47 @@ IW44Image::Map::Encode::create(const signed char *img8, int imgrowsize,
             for (int jj=0; jj<32; jj++) 
               *pl++ = pp[jj];
           // transfer into IW44Image::Block (apply zigzag and scaling)
-          block->read_liftblock(liftblock, this);
+          block->read_liftblock(liftblock, &map);
           block++;
         }
       // next row of blocks
       p += 32*bw;
     }
+}
+
+// A producer writes the visible samples directly into the padded transform
+// buffer. Only the right and bottom margins need explicit initialization.
+template<class Fill>
+void create_wavelet_map(EncodingMap &map, const signed char *mask, int maskstride, Fill fill)
+{
+  // Empty pixmaps have no blocks. Even a zero-length write would
+  // require a valid buffer, and there is no first row to sample.
+  if (!map.bw || !map.bh)
+    return;
+  // The filters index the padded grid using signed int offsets.
+  if (map.bh > INT_MAX / map.bw)
+    G_THROW("IW44Image: inconsistent image size (corrupted file?)");
+  short *data;
+  GPBuffer<short> storage(data, size_t(map.bw) * map.bh);
+  fill(data, map.bw);
+  if (map.iw < map.bw)
+    for (int y = 0; y < map.ih; ++y)
+      memset(data + size_t(y)*map.bw + map.iw, 0, (map.bw-map.iw)*sizeof(short));
+  if (map.ih < map.bh)
+    memset(data + size_t(map.ih)*map.bw, 0, size_t(map.bh-map.ih)*map.bw*sizeof(short));
+  decompose_plane(map, data, mask, maskstride);
+}
+}
+
+void
+IW44Image::Map::Encode::create(const signed char *img8, int imgrowsize,
+                              const signed char *msk8, int mskrowsize)
+{
+  create_wavelet_map(*this, msk8, mskrowsize, [&](short *data, int stride) {
+    for (int y = 0; y < ih; ++y)
+      for (int x = 0; x < iw; ++x)
+        data[ptrdiff_t(y)*stride+x] = img8[ptrdiff_t(y)*imgrowsize+x] * wavelet_scale;
+  });
 }
 
 void 
@@ -1217,23 +1212,30 @@ void prepare_bitmap(IWBitmap &image, const GBitmap &bm, GBitmap *gmask)
   state.y = nullptr;
   const int w = bm.columns(), h = bm.rows();
   const int g = bm.get_grays() - 1;
-  signed char *buffer;
-  size_t sz = w * h;
-  if (sz == 0 || g <= 0 || sz / (size_t)w != (size_t)h)
+  if (w <= 0 || h <= 0 || g <= 0)
     G_THROW("IW44Image: inconsistent image size (corrupted file?)");
-  GPBuffer<signed char> gbuffer(buffer, sz);
-  signed char bconv[256];
-  for (int i=0; i<256; ++i)
-    bconv[i] = max(0,min(255,i*255/g)) - 128;
+  short bconv[256];
+  for (int i = 0; i < 256; ++i)
+    bconv[i] = (max(0,min(255,i*255/g)) - 128) * wavelet_scale;
   const WaveletMask mask(gmask);
-  for (int i=0; i<h; ++i)
-    {
-      signed char *bufrow = buffer + i*w;
-      const unsigned char *bmrow = bm[i];
-      for (int j=0; j<w; ++j)
-        bufrow[j] = bconv[bmrow[j]];
-    }
-  create_plane(state.y, w, h)->create(buffer, w, mask.pixels, mask.stride);
+  auto *map = create_plane(state.y, w, h);
+  create_wavelet_map(*map, mask.pixels, mask.stride, [&](short *data, int stride) {
+    for (int y = 0; y < h; ++y)
+      {
+        const unsigned char *src = bm[y];
+        short *row = data + ptrdiff_t(y)*stride;
+        for (int x = 0; x < w; ++x)
+          row[x] = bconv[src[x]];
+      }
+  });
+}
+
+template<ColorChannel channel>
+void create_rgb_map(EncodingMap &map, const GPixmap &pm, const WaveletMask &mask, bool invert = false)
+{
+  create_wavelet_map(map, mask.pixels, mask.stride, [&](short *data, int stride) {
+    convert_rgb<channel>(pm[0], map.iw, map.ih, pm.rowsize(), data, stride, wavelet_scale, invert);
+  });
 }
 
 void prepare_pixmap(IWPixmap &image, const GPixmap &pm, GBitmap *gmask,
@@ -1245,22 +1247,12 @@ void prepare_pixmap(IWPixmap &image, const GPixmap &pm, GBitmap *gmask,
   delete state.cr;
   state.y = state.cb = state.cr = nullptr;
   const int w = pm.columns(), h = pm.rows();
-  signed char *buffer;
-  GPBuffer<signed char> gbuffer(buffer, w*h);
   auto *eymap = create_plane(state.y, w, h);
   const WaveletMask mask(gmask);
-  // Fill buffer with luminance information
+  // Construct the luminance map first.
   DJVU_PROGRESS_TASK(create,"initialize pixmap",3);
   DJVU_PROGRESS_RUN(create,(crcb_delay>=0 ? 1 : 3));
-  IW44Image::Transform::Encode::RGB_to_Y(pm[0], w, h, pm.rowsize(), buffer, w);
-  if (crcb_delay < 0)
-    {
-      // Match the gray-level polarity used for luminance-only pixmaps.
-      signed char *e = buffer + w*h;
-      for (signed char *b=buffer; b<e; b++)
-        *b = 255 - *b;
-    }
-  eymap->create(buffer, w, mask.pixels, mask.stride);
+  create_rgb_map<Luma>(*eymap, pm, mask, crcb_delay < 0);
   // Create chrominance maps
   if (crcb_delay >= 0)
     {
@@ -1268,12 +1260,10 @@ void prepare_pixmap(IWPixmap &image, const GPixmap &pm, GBitmap *gmask,
       auto *ecrmap = create_plane(state.cr, w, h);
       // Process CB information
       DJVU_PROGRESS_RUN(create,2);
-      IW44Image::Transform::Encode::RGB_to_Cb(pm[0], w, h, pm.rowsize(), buffer, w);
-      ecbmap->create(buffer, w, mask.pixels, mask.stride);
+      create_rgb_map<BlueChroma>(*ecbmap, pm, mask);
       // Process CR information
       DJVU_PROGRESS_RUN(create,3);
-      IW44Image::Transform::Encode::RGB_to_Cr(pm[0], w, h, pm.rowsize(), buffer, w);
-      ecrmap->create(buffer, w, mask.pixels, mask.stride);
+      create_rgb_map<RedChroma>(*ecrmap, pm, mask);
       // Perform chrominance reduction (CRCBhalf)
       if (crcb_half)
         {
