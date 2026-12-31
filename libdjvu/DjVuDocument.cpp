@@ -1161,108 +1161,121 @@ render_thumbnail(const GP<DjVuFile> &file, double gamma, DataPool &destination)
   destination.set_eof();
 }
 
+namespace {
+using Thumbnail = DjVuDocument::ThumbReq;
+
+// Both operations run under thumbnails_lock. Recheck at insertion because
+// another caller can request the same page while we locate its source.
+GP<Thumbnail> pending_thumbnail(GPList<Thumbnail> &requests, int page,
+                                const GP<Thumbnail> *candidate = nullptr)
+{
+  for (GPosition pos = requests; pos; ++pos)
+    {
+      const auto &request = requests[pos];
+      if (request->page_num == page)
+        return request;
+    }
+  if (!candidate)
+    return nullptr;
+  requests.append(*candidate);
+  return *candidate;
+}
+
+template<class Cache>
+bool read_stored_thumbnail(DjVuDocument &document, Thumbnail &request, Cache cache)
+{
+  G_TRY
+    {
+      if (!request.thumb_file->is_data_present())
+        return false;
+      extract_thumbnail(request.thumb_file->get_init_data_pool()->get_stream(),
+                        request.thumb_chunk, *request.data_pool);
+      cache(request.thumb_file);
+      request.thumb_file = nullptr;
+      request.image_file = nullptr;
+    }
+  G_CATCH(ex)
+    {
+      GUTF8String message = ERR_MSG("DjVuDocument.cant_extract") "\n";
+      message += ex.get_cause();
+      document.get_portcaster()->notify_error(&document, message);
+      request.thumb_file = nullptr;
+      request.image_file = document.get_djvu_file(request.page_num);
+      request.data_pool->set_eof();
+    }
+  G_ENDCATCH;
+  return true;
+}
+
+bool decode_thumbnail(DjVuDocument &document, Thumbnail &request, double gamma)
+{
+  G_TRY
+    {
+      // A completed request releases its image before leaving this
+      // block. Keep the owner of the flags alive until the unlock.
+      const GP<DjVuFile> file = request.image_file;
+      GMonitorLock lock(&file->get_safe_flags());
+      if (file->is_decoding())
+        return false;
+      const bool ready = file->is_decode_ok();
+      if (ready)
+        render_thumbnail(file, gamma, *request.data_pool);
+      else if (!file->is_decode_failed())
+        {
+          file->start_decode();
+          return false;
+        }
+      request.thumb_file = nullptr;
+      request.image_file = nullptr;
+      if (!ready)
+        request.data_pool->set_eof();
+    }
+  G_CATCH(ex)
+    {
+      GUTF8String message = "Failed to decode thumbnails:\n";
+      message += ex.get_cause();
+      document.get_portcaster()->notify_error(&document, message);
+      request.image_file = nullptr;
+      request.thumb_file = nullptr;
+      request.data_pool->set_eof();
+    }
+  G_ENDCATCH;
+  return true;
+}
+
+template<class Cache>
+void process_thumbnails(DjVuDocument &document, GPList<Thumbnail> &requests,
+                        double gamma, Cache cache)
+{
+  for (GPosition pos = requests; pos;)
+    {
+      // Keep the request alive across notifications and unlinking.
+      const GP<Thumbnail> request = requests[pos];
+      bool remove = request->thumb_file && read_stored_thumbnail(document, *request, cache);
+      // The stored path can also select an image after an extraction error.
+      if (request->image_file && decode_thumbnail(document, *request, gamma))
+        remove = true;
+      GPosition current = pos;
+      ++pos;
+      if (remove)
+        requests.del(current);
+    }
+}
+}
+
 void
 DjVuDocument::process_threqs(void)
-      // Will look thru pending.thumbnails and try to fulfil every request
 {
   GCriticalSectionLock lock(&pending.thumbnails_lock);
-  for(GPosition pos=pending.thumbnails;pos;)
-  {
-    GP<ThumbReq> req=pending.thumbnails[pos];
-    bool remove=false;
-    if (req->thumb_file)
-    {
-      G_TRY {
-	       // There is supposed to be a file with thumbnails
-        if (req->thumb_file->is_data_present())
-        {
-          extract_thumbnail(req->thumb_file->get_init_data_pool()->get_stream(),
-                            req->thumb_chunk, *req->data_pool);
-
-          // Also add this file to cache so that we won't have
-          // to download it next time
-          add_to_cache(req->thumb_file);
-          req->thumb_file=0;
-          req->image_file=0;
-          remove=true;
-        }
-      } G_CATCH(exc) {
-        GUTF8String msg= ERR_MSG("DjVuDocument.cant_extract") "\n";
-        msg+=exc.get_cause();
-        get_portcaster()->notify_error(this, msg);
-	       // Switch this request to the "decoding" mode
-        req->thumb_file=0;
-        req->image_file=get_djvu_file(req->page_num);
-        req->data_pool->set_eof();
-        remove=true;
-      } G_ENDCATCH;
-    } // if (req->thumb_file)
-    
-    if (req->image_file)
-    {
-      G_TRY {
-	       // Decode the file if necessary. Or just used predecoded image.
-        GSafeFlags & file_flags=req->image_file->get_safe_flags();
-        {
-          GMonitorLock lock(&file_flags);
-          if (!req->image_file->is_decoding())
-          {
-            if (req->image_file->is_decode_ok())
-            {
-              render_thumbnail(req->image_file, thumb_gamma, *req->data_pool);
-              req->thumb_file=0;
-              req->image_file=0;
-              remove=true;
-            } else if (req->image_file->is_decode_failed())
-            {
-              // Unfortunately we cannot decode it
-              req->thumb_file=0;
-              req->image_file=0;
-              req->data_pool->set_eof();
-              remove=true;
-            } else
-            {
-              req->image_file->start_decode();
-            }
-          }
-        }
-      } G_CATCH(exc) {
-        GUTF8String msg="Failed to decode thumbnails:\n";
-        msg+=exc.get_cause();
-        get_portcaster()->notify_error(this, msg);
-        
-	       // Get rid of this request
-        req->image_file=0;
-        req->thumb_file=0;
-        req->data_pool->set_eof();
-        remove=true;
-      } G_ENDCATCH;
-    }
-    
-    if (remove)
-    {
-      GPosition this_pos=pos;
-      ++pos;
-      pending.thumbnails.del(this_pos);
-    } else ++pos;
-  }
+  process_thumbnails(*this, pending.thumbnails, thumb_gamma,
+                     [this](const GP<DjVuFile> &file) { add_to_cache(file); });
 }
 
 GP<DjVuDocument::ThumbReq>
-DjVuDocument::add_thumb_req(const GP<ThumbReq> & thumb_req)
-      // Will look through the list of pending requests for thumbnails
-      // and try to add the specified request. If a duplicate is found,
-      // it will be returned and the list will not be modified
+DjVuDocument::add_thumb_req(const GP<ThumbReq> &thumb_req)
 {
-   GCriticalSectionLock lock(&pending.thumbnails_lock);
-   for(GPosition pos=pending.thumbnails;pos;++pos)
-   {
-      GP<ThumbReq> req=pending.thumbnails[pos];
-      if (req->page_num==thumb_req->page_num)
-	 return req;
-   }
-   pending.thumbnails.append(thumb_req);
-   return thumb_req;
+  GCriticalSectionLock lock(&pending.thumbnails_lock);
+  return pending_thumbnail(pending.thumbnails, thumb_req->page_num, &thumb_req);
 }
 
 // Modern directories include shared components as well as pages. Legacy
@@ -1345,14 +1358,10 @@ DjVuDocument::get_thumbnail(int page_num, bool dont_decode)
    if (!is_init_complete()) return 0;
    
    {
-	 // See if we already have request for this thumbnail pending
       GCriticalSectionLock lock(&pending.thumbnails_lock);
-      for(GPosition pos=pending.thumbnails;pos;++pos)
-      {
-	 GP<ThumbReq> req=pending.thumbnails[pos];
-	 if (req->page_num==page_num)
-	    return req->data_pool;	// That's it. Just return it.
-      }
+      const GP<ThumbReq> existing = pending_thumbnail(pending.thumbnails, page_num);
+      if (existing)
+        return existing->data_pool;
    }
 
       // No pending request for this page... Create one

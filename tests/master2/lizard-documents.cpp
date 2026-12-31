@@ -249,6 +249,64 @@ void malformed_include()
 #endif
 }
 
+// Use protected entry points to hold one request pending while two adjacent
+// stored requests finish. No download or asynchronous image decode is needed.
+class ThumbnailDocument : public DjVuDocument
+{
+  struct Request : public ThumbReq
+  {
+    explicit Request(int number) : ThumbReq(number, DataPool::create()) {}
+  };
+public:
+  void exercise()
+  {
+    init_data_pool = page();
+    start_init(GURL());
+    wait_for_complete_init();
+    ::check(is_init_ok(), "initialize thumbnail queue");
+
+    GP<ByteStream> bytes = ByteStream::create();
+    {
+      GP<IFFByteStream> iff = IFFByteStream::create(bytes);
+      iff->put_chunk("FORM:THUM", true);
+      for (int i = 0; i < 2; ++i)
+        {
+          iff->put_chunk("TH44");
+          iff->get_bytestream()->write8(41 + i);
+          iff->close_chunk();
+        }
+      iff->close_chunk();
+    }
+    bytes->seek(0);
+    GP<DjVuFile> file = DjVuFile::create(bytes);
+    GP<ThumbReq> wait = new Request(0);
+    ::check(add_thumb_req(wait) == wait, "queue first thumbnail");
+    GP<ThumbReq> ready[2];
+    for (int i = 0; i < 2; ++i)
+      {
+        ready[i] = new Request(i + 1);
+        ready[i]->thumb_file = file;
+        ready[i]->thumb_chunk = i;
+        add_thumb_req(ready[i]);
+      }
+    GP<ThumbReq> duplicate = new Request(2);
+    ::check(add_thumb_req(duplicate) == ready[1] && get_thumbnail(2, true) == ready[1]->data_pool &&
+          pending.thumbnails.size() == 3, "share the original pending pool by page number");
+    process_threqs();
+    ::check(pending.thumbnails.size() == 1 && get_thumbnail(0, true) == wait->data_pool &&
+          !wait->data_pool->is_eof(), "incomplete thumbnail remains pending");
+    for (int i = 0; i < 2; ++i)
+      ::check(!ready[i]->thumb_file && ready[i]->data_pool->is_eof() &&
+            ready[i]->data_pool->get_stream()->read8() == 41u + i,
+            "finish consecutive stored requests without skipping a chunk");
+    wait->thumb_file = file;
+    wait->thumb_chunk = 1;
+    process_threqs();
+    ::check(pending.thumbnails.isempty() && wait->data_pool->is_eof() &&
+          wait->data_pool->get_stream()->read8() == 42, "complete remaining thumbnail");
+  }
+};
+
 void thumbnail_groups()
 {
   // Exercise the first single-image group, a full group and a partial one.
@@ -458,6 +516,8 @@ int main()
     deferred_components();
     editor_includes();
     malformed_include();
+    GP<ThumbnailDocument> thumbnails = new ThumbnailDocument;
+    thumbnails->exercise();
     thumbnail_groups();
     directory_positions();
     legacy_directory();
