@@ -183,20 +183,37 @@ public:
   int lineno;
   int striplineno;
   int rowsperstrip;
-  unsigned short *lineruns;
-  GPBuffer<unsigned short> glineruns;
-  unsigned short *prevruns;
-  GPBuffer<unsigned short> gprevruns;
+  // The two allocations stay fixed. Only their scanline roles alternate.
+  struct RunBuffers
+  {
+    unsigned short *current;
+    GPBuffer<unsigned short> current_storage;
+    unsigned short *previous;
+    GPBuffer<unsigned short> previous_storage;
+
+    explicit RunBuffers(int width);
+    void reset(int width);
+    void advance();
+  } runs;
 public:
   class VLSource;
   class VLTable;
 private:
-  GP<VLSource> src;
-  GP<VLTable> mrtable;
-  GP<VLTable> wtable;
-  GP<VLTable> btable;
-  friend class VLSource;
-  friend class VLTable;
+  // Keep the variable-length input and its three decoding tables together.
+  struct CodeInput
+  {
+    GP<VLSource> src;
+    GP<VLTable> mrtable;
+    GP<VLTable> wtable;
+    GP<VLTable> btable;
+
+#if defined(__MINGW32__) && defined(__clang__)
+    // LLVM-MinGW automatically exports out-of-line private helpers.
+    __attribute__((always_inline)) ~CodeInput() = default;
+#endif
+    void init_tables();
+    void nextstripe();
+  } input;
 };
 
 

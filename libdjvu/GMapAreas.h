@@ -415,7 +415,18 @@ protected:
 private:
    bool		open;
    int		points, sides;
-   GTArray<int>	xx, yy;
+   // Each axis owns its original coordinate array. After simplification
+   // only the first 'points' entries describe the current polygon.
+   struct Axis
+   {
+      GTArray<int> values;
+      int &operator[](int i) { return values[i]; }
+      const int &operator[](int i) const { return values[i]; }
+      void resize(int last) { values.resize(last); }
+      int minimum(int count) const;
+      int upper_bound(int count) const;
+      void scale(int count, int from, int span, int to, int new_span);
+   } xx, yy;
    static int	sign(int x);
    static bool	is_projection_on_segment(int x, int y, int x1, int y1, int x2, int y2);
    static bool	do_segments_intersect(int x11, int y11, int x12, int y12,

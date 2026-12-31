@@ -318,6 +318,58 @@ void encoder_state(bool color)
         repeat->readall(b.data(), b.size()) == b.size() && a == b, "Reopen encoder");
 }
 
+void mmr_headers()
+{
+  unsigned char header[] = {'M', 'M', 'R', 0, 1, 2, 0, 17, 0xa5};
+  int width, height, invert;
+  auto read = [&]() {
+    GP<ByteStream> data = ByteStream::create(header, sizeof(header));
+    bool striped = MMRDecoder::decode_header(*data, width, height, invert);
+    check(data->read8() == 0xa5, "MMR leave the payload unread");
+    return striped;
+  };
+  for (int flags = 0; flags < 4; ++flags)
+    {
+      header[3] = flags;
+      check(read() == ((flags & 2) != 0) && width == 258 && height == 17 &&
+            invert == (flags & 1), "MMR flags and dimensions");
+    }
+  header[3] = 4;
+  expect_error(read, "MMRDecoder.unrecog_header");
+  header[3] = header[7] = 0;
+  expect_error(read, "MMRDecoder.bad_header");
+}
+
+void mmr_stripes()
+{
+  // Horizontal mode encodes 8 white, 8 black, then V0 fills the row.
+  // Three V0s repeat that bar. The next stripe starts with a white
+  // reference line, so a single V0 now fills a completely white row.
+  GP<ByteStream> data = ByteStream::create();
+  data->write16(2);
+  data->write32(68);
+  data->write8(0x33);
+  data->write8(0x17);
+  data->write8(0xc0);
+  for (int i = 3; i < 68; ++i)
+    data->write8(0); // Extend beyond the bit source's refill boundary.
+  data->write32(4);
+  data->write32(0x80000000u);
+  data->seek(0);
+  GP<MMRDecoder> decoder = MMRDecoder::create(data, 32, 3, true);
+  const unsigned short *end = 0;
+  for (int row = 0; row < 2; ++row)
+    {
+      const unsigned short *runs = decoder->scanruns(&end);
+      check(runs && end == runs+3 && runs[0] == 8 && runs[1] == 8 &&
+            runs[2] == 16 && !end[0] && !end[1], "MMR two-row stripe");
+    }
+  const unsigned short *runs = decoder->scanruns(&end);
+  check(runs && end == runs+1 && runs[0] == 32 && !end[0] && !end[1],
+        "MMR fresh reference on a short final stripe");
+  check(!decoder->scanruns() && !decoder->scanruns(), "MMR exact image height");
+}
+
 void mmr()
 {
   // Moving bar from switch-mmr.py, with all seven vertical modes, pass and EOFB.
@@ -345,6 +397,40 @@ void mmr()
 GP<JB2Dict> inherited_dictionary(void *source)
 {
   return *static_cast<GP<JB2Dict> *>(source);
+}
+
+void jb2_storage()
+{
+  GP<JB2Image> image = JB2Image::create();
+  image->set_dimension(10, 8);
+  JB2Shape shape = {};
+  shape.bits = GBitmap::create(3, 3);
+  shape.bits->fill(1);
+  shape.parent = 0;
+  expect_error([&]() { image->add_shape(shape); }, "JB2Image.bad_parent_shape");
+  check(!image->get_shape_count(), "Invalid parent leaves dictionary unchanged");
+  shape.parent = -1;
+  check(image->add_shape(shape) == 0, "First JB2 shape index");
+  GP<JB2Dict> parent = JB2Dict::create();
+  expect_error([&]() { image->set_inherited_dict(parent); }, "JB2Image.cant_set");
+  JB2Blit mark = {1, 2, 1};
+  expect_error([&]() { image->add_blit(mark); }, "JB2Image.bad_shape");
+  check(!image->get_blit_count(), "Invalid shape leaves blit list unchanged");
+  mark.shapeno = 0;
+  check(image->add_blit(mark) == 0, "First JB2 blit index");
+  image->get_blit(0)->left = 4;
+  const JB2Image &view = *image;
+  check(view.get_blit(0)->left == 4 && view.get_blit(0)->bottom == 2 &&
+        view.get_shape(0).bits == shape.bits, "JB2 mutable and const views");
+  image->init();
+  check(!image->get_blit_count() && !image->get_shape_count() &&
+        !image->get_width() && !image->get_height(), "Reset JB2 page storage");
+  parent->add_shape(shape);
+  image->set_inherited_dict(parent);
+  expect_error([&]() { image->set_inherited_dict(parent); }, "JB2Image.cant_change");
+  shape.parent = 0;
+  check(image->add_shape(shape) == 1 && image->get_shape(1).parent == 0,
+        "JB2 local shape references inherited shape");
 }
 
 void shared_dictionary()
@@ -513,6 +599,8 @@ int main()
     {
       bzz();
       mmr();
+      mmr_headers();
+      mmr_stripes();
       mmr_tiles();
       bitmap_formats();
       palette_indices();
@@ -521,6 +609,7 @@ int main()
       pixmap();
       jb2(false);
       jb2(true);
+      jb2_storage();
       shared_dictionary();
       iw44_reference();
       iw44(5, 3);

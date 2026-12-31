@@ -161,16 +161,23 @@ def check_layout(baseline, build):
     names = [h.name for h in sorted((ROOT / "libdjvu").glob("*.h"))
              if re.search(rb"\boverride\s*[;={]", h.read_bytes())]
     require(names, "No virtual declarations to compare")
+    # JB2Dict and JB2Image inherit a virtual destructor but declare no
+    # overrides of their own. Include their storage in both GCC dumps.
+    if "JB2Image.h" not in names:
+        names.append("JB2Image.h")
     code = "#define IW44IMAGE_IMPLIMENTATION\n" + "".join(
         f'#include "{name}"\n' for name in names)
+
+    def compiler(tree, standard):
+        return [*shlex.split(os.environ.get("CXX", "g++")), f"-std={standard}",
+                "-DHAVE_CONFIG_H", "-I", build, "-I", tree / "libdjvu",
+                *shlex.split(os.environ.get("CPPFLAGS", "")),
+                "-x", "c++", "-fsyntax-only"]
 
     def layout(tree, standard):
         with tempfile.TemporaryDirectory() as work:
             dump = Path(work) / "classes"
-            cmd = [*shlex.split(os.environ.get("CXX", "g++")), f"-std={standard}",
-                   "-DHAVE_CONFIG_H", "-I", build, "-I", tree / "libdjvu",
-                   *shlex.split(os.environ.get("CPPFLAGS", "")),
-                   f"-fdump-lang-class={dump}", "-x", "c++", "-fsyntax-only", "-"]
+            cmd = [*compiler(tree, standard), f"-fdump-lang-class={dump}", "-"]
             subprocess.run(cmd, text=True, input=code, check=True)
             entries = dump.read_text().split("\n\n")
         tables = sorted(s for s in entries if s.startswith("Vtable for DJVU::"))
@@ -185,11 +192,44 @@ def check_layout(baseline, build):
     storage = {"Class DJVU::" + name for name in (
         "DjVmDir0::FileIndex", "DjVmDir0::FileIndex::Records",
         "DjVuNavDir::PageTable", "DjVuNavDir::PageLookup",
+        "MMRDecoder::RunBuffers", "MMRDecoder::CodeInput",
+        "GMapPoly::Axis", "JB2Dict::LocalShapes", "JB2Image::BlitList",
     )}
     tables, classes = layout(baseline, "c++98")
     added = storage - {entry[0] for entry in classes}
     reference = None
     for standard in ("c++11", "c++17"):
+        # Test the current header alone. Assigning a raw stream to GP needs
+        # the ByteStream -> GPEnabled conversion, masked by the full dump.
+        subprocess.run([*compiler(ROOT, standard), "-"], text=True, check=True, input="""
+#include "JB2Image.h"
+#ifdef HAVE_NAMESPACES
+using namespace DJVU;
+#endif
+void encode_to_stream(const JB2Dict &dict, ByteStream *stream)
+{
+  GP<ByteStream> out;
+  out = stream;
+  dict.encode(out);
+}
+""")
+        # A client of the page API may use all four returned layers without
+        # guessing which declarations from other headers must precede it.
+        subprocess.run([*compiler(ROOT, standard), "-"], text=True, check=True, input="""
+#include "DjVuImage.h"
+#ifdef HAVE_NAMESPACES
+using namespace DJVU;
+#endif
+int page_info(const DjVuImage &page)
+{
+  GP<ByteStream> text = page.get_text();
+  GP<GBitmap> bitmap = page.get_bitmap(GRect(0,0,1,1),1);
+  GP<IW44Image> bg = page.get_bg44();
+  GP<JB2Image> fg = page.get_fgjb();
+  return (text ? text->tell() : 0) + (bitmap ? bitmap->rows() : 0) +
+         (bg ? bg->get_width() : 0) + (fg ? fg->get_width() : 0);
+}
+""")
         current, sizes = layout(ROOT, standard)
         require(current == tables, f"Virtual tables changed in {standard}")
         original = [row for row in sizes if row[0] not in added]

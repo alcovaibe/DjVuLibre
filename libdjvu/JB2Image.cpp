@@ -93,7 +93,7 @@ JB2Dict::init()
 {
   inherited_shapes = 0;
   inherited_dict = 0;
-  shapes.empty();
+  local.reset();
 }
 
 namespace {
@@ -124,22 +124,42 @@ void visit_bitmaps(const JB2Dict &dict, int first, Visit visit)
 JB2Shape &
 JB2Dict::get_shape(const int shapeno)
 {
-  return resolve_shape(shapes, inherited_dict, inherited_shapes, shapeno);
+  return resolve_shape(local.shapes, inherited_dict, inherited_shapes, shapeno);
 }
 
 const JB2Shape &
 JB2Dict::get_shape(const int shapeno) const
 {
-  return resolve_shape(shapes, inherited_dict, inherited_shapes, shapeno);
+  return resolve_shape(local.shapes, inherited_dict, inherited_shapes, shapeno);
 }
 
-void 
+namespace {
+void check_inheritance(int local_count, bool inherited)
+{
+  if (local_count > 0)
+    G_THROW(ERR_MSG("JB2Image.cant_set"));
+  if (inherited)
+    G_THROW(ERR_MSG("JB2Image.cant_change"));
+}
+
+// Validate the reference before growing either array. A negative parent
+// denotes a root shape, while blits always refer to an existing shape.
+template<class Array, class Entry>
+int append_entry(Array &entries, const Entry &entry, bool valid, const char *why)
+{
+  if (!valid)
+    G_THROW(why);
+  const int index = entries.size();
+  entries.touch(index);
+  entries[index] = entry;
+  return index;
+}
+} // namespace
+
+void
 JB2Dict::set_inherited_dict(const GP<JB2Dict> &dict)
 {
-  if (shapes.size() > 0)
-    G_THROW( ERR_MSG("JB2Image.cant_set") );
-  if (inherited_dict)
-    G_THROW( ERR_MSG("JB2Image.cant_change") );
+  check_inheritance(local.size(), inherited_dict != 0);
   inherited_dict = dict; 
   inherited_shapes = dict->get_shape_count();
   visit_bitmaps(*dict, 0, [](const GP<GBitmap> &bits) {
@@ -159,7 +179,7 @@ JB2Dict::compress()
 unsigned int
 JB2Dict::get_memory_usage() const
 {
-  unsigned int usage = sizeof(JB2Dict) + sizeof(JB2Shape) * shapes.size();
+  unsigned int usage = sizeof(JB2Dict) + sizeof(JB2Shape) * local.size();
   visit_bitmaps(*this, inherited_shapes, [&](const GP<GBitmap> &bits) {
     if (bits)
       usage += bits->get_memory_usage();
@@ -167,15 +187,21 @@ JB2Dict::get_memory_usage() const
   return usage;
 }
 
-int  
+// Keep private operations out of LLVM-MinGW's automatic DLL exports.
+#if defined(__MINGW32__) && defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline int
+JB2Dict::LocalShapes::append(const JB2Shape &shape, int inherited)
+{
+  return inherited + append_entry(shapes, shape, shape.parent < size() + inherited,
+                                  ERR_MSG("JB2Image.bad_parent_shape"));
+}
+
+int
 JB2Dict::add_shape(const JB2Shape &shape)
 {
-  if (shape.parent >= get_shape_count())
-    G_THROW( ERR_MSG("JB2Image.bad_parent_shape") );
-  int index = shapes.size();
-  shapes.touch(index);
-  shapes[index] = shape;
-  return index + inherited_shapes;
+  return local.append(shape, inherited_shapes);
 }
 
 namespace {
@@ -227,7 +253,7 @@ void
 JB2Image::init(void)
 {
   width = height = 0;
-  blits.empty();
+  blits.reset();
   JB2Dict::init();
 }
 
@@ -247,15 +273,20 @@ JB2Image::set_dimension(int awidth, int aheight)
   height = aheight;
 }
 
-int  
+#if defined(__MINGW32__) && defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline int
+JB2Image::BlitList::append(const JB2Blit &blit, int shape_count)
+{
+  return append_entry(entries, blit, blit.shapeno < (unsigned int)shape_count,
+                      ERR_MSG("JB2Image.bad_shape"));
+}
+
+int
 JB2Image::add_blit(const JB2Blit &blit)
 {
-  if (blit.shapeno >= (unsigned int)get_shape_count())
-    G_THROW( ERR_MSG("JB2Image.bad_shape") );
-  int index = blits.size();
-  blits.touch(index);
-  blits[index] = blit;
-  return index;
+  return blits.append(blit, get_shape_count());
 }
 
 // Rectangle coordinates are in output pixels. Displacement and blit
@@ -1045,11 +1076,11 @@ JB2Dict::JB2Codec::code_record(
 // The coding library numbers every shape, including the inherited prefix.
 // A dictionary caches only its own suffix. Manually added shapes have no
 // cached bounds and still use the bitmap's locked bounding-box calculation.
-template<class Bounds>
+template<class Storage, class Bounds>
 static void
-cache_local_bounds(const JB2Dict &dict, const GTArray<Bounds> &library,
-                   GTArray<Bounds> &cache)
+cache_local_bounds(const JB2Dict &dict, const GTArray<Bounds> &library, Storage &local)
 {
+  auto &cache = local.boxes;
   const int first = dict.get_inherited_shape_count();
   const int count = dict.get_shape_count() - first;
   cache.resize(0, count - 1);
@@ -1057,10 +1088,11 @@ cache_local_bounds(const JB2Dict &dict, const GTArray<Bounds> &library,
     cache[i] = library[first + i];
 }
 
-template<class Bounds>
+template<class Storage, class Bounds>
 static void
-read_local_bounds(JB2Dict &dict, int index, const GTArray<Bounds> &cache, Bounds &dest)
+read_local_bounds(JB2Dict &dict, int index, const Storage &local, Bounds &dest)
 {
+  const auto &cache = local.boxes;
   const int first = dict.get_inherited_shape_count();
   if (index >= first && index < first + cache.size())
     dest = cache[index - first];
@@ -1132,7 +1164,7 @@ JB2Dict::JB2Codec::code(const GP<JB2Dict> &gjim)
       } while(rectype != END_OF_DATA);
       if (!record.gotstartrecordp)
         G_THROW( ERR_MSG("JB2Image.no_start") );
-      cache_local_bounds(jim, libinfo, jim.boxes);
+      cache_local_bounds(jim, libinfo, jim.local);
       jim.compress();
     }
 }
@@ -1512,7 +1544,7 @@ JB2Dict::get_bounding_box(int shapeno, LibRect &dest)
   if (shapeno < inherited_shapes && inherited_dict)
     inherited_dict->get_bounding_box(shapeno, dest);
   else
-    read_local_bounds(*this, shapeno, boxes, dest);
+    read_local_bounds(*this, shapeno, local, dest);
 }
 
 

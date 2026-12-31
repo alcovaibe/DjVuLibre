@@ -534,25 +534,69 @@ MMRDecoder::VLTable::init(const int nbits)
 
 MMRDecoder::~MMRDecoder() {}
 
-MMRDecoder::MMRDecoder( const int xwidth, const int xheight )
-: width(xwidth), height(xheight), lineno(0), 
-  striplineno(0), rowsperstrip(0),
-  glineruns(lineruns,width+8), gprevruns(prevruns,width+8)
+inline
+MMRDecoder::RunBuffers::RunBuffers(int width)
+  : current_storage(current, width+8), previous_storage(previous, width+8)
 {
-  glineruns.clear();
-  gprevruns.clear();
-  lineruns[0] = width;
-  prevruns[0] = width;
+  current_storage.clear();
+  previous_storage.clear();
+  reset(width);
+}
+
+inline void
+MMRDecoder::RunBuffers::reset(int width)
+{
+  current[0] = previous[0] = width;
+}
+
+inline void
+MMRDecoder::RunBuffers::advance()
+{
+  unsigned short *last = current;
+  current = previous;
+  previous = last;
+}
+
+// Keep table construction inside the existing entry point. LLVM-MinGW
+// would otherwise add this private method to the DLL export table.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+inline void
+MMRDecoder::CodeInput::init_tables()
+{
+  mrtable = VLTable::create(mrcodes, 7);
+  btable = VLTable::create(bcodes, 13);
+  wtable = VLTable::create(wcodes, 13);
+}
+
+inline void
+MMRDecoder::CodeInput::nextstripe()
+{
+  src->nextstripe();
+}
+
+MMRDecoder::MMRDecoder(const int xwidth, const int xheight)
+  : width(xwidth), height(xheight), lineno(0), striplineno(0), rowsperstrip(0),
+    runs(width)
+{}
+
+// A striped stream carries its row count before the first block length.
+// In a regular stream every byte belongs to the single block.
+static int
+open_mmr_stream(GP<MMRDecoder::VLSource> &source, GP<ByteStream> &stream,
+                bool striped, int height)
+{
+  const int count = striped ? stream->read16() : height;
+  source = MMRDecoder::VLSource::create(stream, striped);
+  return count;
 }
 
 void
 MMRDecoder::init(GP<ByteStream> gbs, const bool striped)
 {
-  rowsperstrip = (striped ? gbs->read16() : height);
-  src = VLSource::create(gbs, striped);
-  mrtable = VLTable::create(mrcodes, 7);
-  btable = VLTable::create(bcodes, 13);
-  wtable = VLTable::create(wcodes, 13);
+  rowsperstrip = open_mmr_stream(input.src, gbs, striped, height);
+  input.init_tables();
 }
 
 GP<MMRDecoder> 
@@ -732,7 +776,34 @@ struct MMRScanline
     out[0] = out[1] = 0;
   }
 };
+
+// Deduce the private groups here so the row algorithm stays local to the
+// decoder implementation, independent of the stripe counters.
+template<class Input, class Runs>
+bool read_scanline(Input &input, const Runs &runs, int width, const unsigned short **endptr)
+{
+  MMRScanline line(runs.current, runs.previous);
+  unsigned short *limit = runs.current + width + 2;
+  while (line.a0 < width)
+    {
+      if (line.out > limit || line.ref > runs.previous+width+2 ||
+          line.ref < runs.previous || line.a0 < 0)
+        G_THROW(invalid_mmr_data);
+      if (!line.decode(input.mrtable->decode(input.src), input.src,
+                       *input.wtable, *input.btable, width, limit))
+        return false;
+      while (line.b1 <= line.a0 && line.b1 < width)
+        {
+          line.b1 += line.ref[0] + line.ref[1];
+          line.ref += 2;
+        }
+    }
+  line.finish(input.src, *input.mrtable, runs.current, width);
+  if (endptr)
+    *endptr = line.out;
+  return true;
 }
+} // namespace
 
 const unsigned short *
 MMRDecoder::scanruns(const unsigned short **endptr)
@@ -742,60 +813,49 @@ MMRDecoder::scanruns(const unsigned short **endptr)
   if (striplineno == rowsperstrip)
     {
       striplineno = 0;
-      lineruns[0] = prevruns[0] = width;
-      src->nextstripe();
+      runs.reset(width);
+      input.nextstripe();
     }
-  unsigned short *previous = lineruns;
-  lineruns = prevruns;
-  prevruns = previous;
-  MMRScanline line(lineruns, prevruns);
-  unsigned short *limit = lineruns + width + 2;
-  while (line.a0 < width)
+  runs.advance();
+  if (!read_scanline(input, runs, width, endptr))
     {
-      if (line.out > limit || line.ref > prevruns+width+2 ||
-          line.ref < prevruns || line.a0 < 0)
-        G_THROW(invalid_mmr_data);
-      if (!line.decode(mrtable->decode(src), src, *wtable, *btable, width, limit))
-        {
-          lineno = height;
-          return 0;
-        }
-      while (line.b1 <= line.a0 && line.b1 < width)
-        {
-          line.b1 += line.ref[0] + line.ref[1];
-          line.ref += 2;
-        }
+      lineno = height;
+      return 0;
     }
-  line.finish(src, *mrtable, lineruns, width);
-  if (endptr)
-    *endptr = line.out;
   ++lineno;
   ++striplineno;
-  return lineruns;
+  return runs.current;
 }
-
-
-
-
 
 
 // ----------------------------------------
 // MAIN DECODING ROUTINE
 
-bool
-MMRDecoder::decode_header(
-  ByteStream &inp, int &width, int &height, int &invert)
+namespace {
+unsigned int read_mmr_flags(ByteStream &stream)
 {
-  unsigned long int magic = inp.read32();
-  if((magic&0xfffffffc) != 0x4d4d5200)
-    G_THROW( ERR_MSG("MMRDecoder.unrecog_header") ); 
-  invert = ((magic & 0x1) ? 1 : 0);
-  const bool strip =  ((magic & 0x2) ? 1 : 0);
-  width = inp.read16();
-  height = inp.read16();
-  if (width<=0 || height<=0)
-    G_THROW( ERR_MSG("MMRDecoder.bad_header") );
-  return strip;
+  const unsigned int magic = stream.read32();
+  if ((magic & 0xfffffffc) != 0x4d4d5200)
+    G_THROW(ERR_MSG("MMRDecoder.unrecog_header"));
+  return magic & 3;
+}
+
+void read_mmr_dimensions(ByteStream &stream, int &width, int &height)
+{
+  width = stream.read16();
+  height = stream.read16();
+  if (width <= 0 || height <= 0)
+    G_THROW(ERR_MSG("MMRDecoder.bad_header"));
+}
+} // namespace
+
+bool
+MMRDecoder::decode_header(ByteStream &inp, int &width, int &height, int &invert)
+{
+  const unsigned int flags = read_mmr_flags(inp);
+  invert = (flags & 1) != 0;
+  read_mmr_dimensions(inp, width, height);
+  return (flags & 2) != 0;
 }
 
 static inline int MAX(int a, int b) { return a>b ? a : b; }

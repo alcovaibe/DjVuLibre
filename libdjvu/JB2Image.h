@@ -168,6 +168,7 @@
 //@{
 
 
+#include "ByteStream.h"
 #include "GString.h"
 #include "ZPCodec.h"
 
@@ -183,7 +184,6 @@ class JB2Dict;
 class JB2Image;
 class GRect;
 class GBitmap;
-class ByteStream;
 
 /** Blit data structure.  A #JB2Image# contains an array of #JB2Blit# data
     structures.  Each array entry instructs the decoder to render a particular
@@ -320,16 +320,22 @@ public:
 
 
 private:
-  friend class JB2Codec;
   int inherited_shapes;
   GP<JB2Dict> inherited_dict;
-  GArray<JB2Shape> shapes;
 
   struct LibRect {
     int top,left,right,bottom;
     void compute_bounding_box(const GBitmap &cbm);
   };
-  GTArray<LibRect> boxes;
+  // Only local shapes have storage here. The bounding-box cache covers
+  // the decoded prefix of those shapes, before manual additions.
+  struct LocalShapes {
+    GArray<JB2Shape> shapes;
+    GTArray<LibRect> boxes;
+    int size() const { return shapes.size(); }
+    void reset() { shapes.empty(); }
+    int append(const JB2Shape &shape, int inherited);
+  } local;
   void get_bounding_box(int shapeno, LibRect &dest);
 };
 
@@ -430,7 +436,14 @@ private:
   // Implementation
   int width;
   int height;
-  GTArray<JB2Blit> blits;
+  struct BlitList {
+    GTArray<JB2Blit> entries;
+    int size() const { return entries.size(); }
+    void reset() { entries.empty(); }
+    JB2Blit *at(int i) { return &entries[i]; }
+    const JB2Blit *at(int i) const { return &entries[i]; }
+    int append(const JB2Blit &blit, int shape_count);
+  } blits;
 public:
   /** Reproduces a old bug.  Setting this flag may be necessary for accurately
       decoding DjVu files with version smaller than #18#.  The default value
@@ -445,7 +458,7 @@ public:
 inline int
 JB2Dict::get_shape_count(void) const
 {
-  return inherited_shapes + shapes.size();
+  return inherited_shapes + local.size();
 }
 
 inline int
@@ -485,13 +498,13 @@ JB2Image::get_blit_count(void) const
 inline JB2Blit *
 JB2Image::get_blit(int blitno)
 {
-  return & blits[blitno];
+  return blits.at(blitno);
 }
 
 inline const JB2Blit *
 JB2Image::get_blit(int blitno) const
 {
-  return & blits[blitno];
+  return blits.at(blitno);
 }
 
 

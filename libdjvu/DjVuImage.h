@@ -103,6 +103,10 @@
 
 
 
+#include "ByteStream.h"
+#include "GBitmap.h"
+#include "IW44Image.h"
+#include "JB2Image.h"
 #include "DjVuFile.h"
 #include "DjVuAnno.h"
 #include "GRect.h"

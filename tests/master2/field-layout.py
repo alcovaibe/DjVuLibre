@@ -64,6 +64,14 @@ FIELDS = {
     "DjVuNavDir": """
         lock baseURL page2name=pages.names name2page=lookup.by_name url2page=lookup.by_url""",
     "DjVmDir0": "name2file=files.by_name num2file=files.by_number.entries",
+    "GMapPoly": "open points sides xx=xx.values yy=yy.values",
+    "JB2Dict": "comment inherited_shapes inherited_dict shapes=local.shapes boxes=local.boxes",
+    "JB2Image": "width height blits=blits.entries reproduce_old_bug",
+    "MMRDecoder": """
+        width height lineno striplineno rowsperstrip
+        lineruns=runs.current glineruns=runs.current_storage
+        prevruns=runs.previous gprevruns=runs.previous_storage
+        src=input.src mrtable=input.mrtable wtable=input.wtable btable=input.btable""",
     "DjVuDocEditor": "",  # Derived type, check total size and alignment.
 }
 
@@ -87,7 +95,7 @@ def protected_paths():
 def includes():
     yield '#include "config.h"'
     for header in ("DjVuToPS", "DataPool", "JB2Image", "ZPCodec", "DjVuDocEditor", "DjVuFile",
-                   "DjVmNav", "DjVuNavDir", "DjVmDir0"):
+                   "DjVmNav", "DjVuNavDir", "DjVmDir0", "MMRDecoder", "GMapAreas"):
         yield f'#include "{header}.h"'
 
 

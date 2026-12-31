@@ -634,40 +634,62 @@ GMapPoly::gma_is_point_inside(const int xin, const int yin) const
    return (intersections % 2)!=0;
 }
 
+// Keep private operations out of LLVM-MinGW's automatic DLL exports.
+#if defined(__MINGW32__) && defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline int
+GMapPoly::Axis::minimum(int count) const
+{
+  int low = values[0];
+  for (int i = 1; i < count; ++i)
+    if (values[i] < low)
+      low = values[i];
+  return low;
+}
+
+#if defined(__MINGW32__) && defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline int
+GMapPoly::Axis::upper_bound(int count) const
+{
+  int high = values[0];
+  for (int i = 1; i < count; ++i)
+    if (values[i] > high)
+      high = values[i];
+  return high + 1;
+}
+
+inline void
+GMapPoly::Axis::scale(int count, int from, int span, int to, int new_span)
+{
+  for (int i = 0; i < count; ++i)
+    values[i] = to + (values[i] - from) * new_span / span;
+}
+
 int
 GMapPoly::gma_get_xmin(void) const
 {
-   int x=xx[0];
-   for(int i=1;i<points;i++)
-      if (x>xx[i]) x=xx[i];
-   return x;
+  return xx.minimum(points);
 }
 
 int
 GMapPoly::gma_get_xmax(void) const
 {
-   int x=xx[0];
-   for(int i=1;i<points;i++)
-      if (x<xx[i]) x=xx[i];
-   return x+1;
+  return xx.upper_bound(points);
 }
 
 int
 GMapPoly::gma_get_ymin(void) const
 {
-   int y=yy[0];
-   for(int i=1;i<points;i++)
-      if (y>yy[i]) y=yy[i];
-   return y;
+  return yy.minimum(points);
 }
 
 int
 GMapPoly::gma_get_ymax(void) const
 {
-   int y=yy[0];
-   for(int i=1;i<points;i++)
-      if (y<yy[i]) y=yy[i];
-   return y+1;
+  return yy.upper_bound(points);
 }
 
 void
@@ -682,27 +704,17 @@ GMapPoly::gma_move(int dx, int dy)
 void
 GMapPoly::gma_resize(int new_width, int new_height)
 {
-   int width=get_xmax()-get_xmin();
-   int height=get_ymax()-get_ymin();
-   int xmin=get_xmin(), ymin=get_ymin();
-   for(int i=0;i<points;i++)
-   {
-      xx[i]=xmin+(xx[i]-xmin)*new_width/width;
-      yy[i]=ymin+(yy[i]-ymin)*new_height/height;
-   }
+  const GRect bounds = get_bound_rect();
+  xx.scale(points, bounds.xmin, bounds.width(), bounds.xmin, new_width);
+  yy.scale(points, bounds.ymin, bounds.height(), bounds.ymin, new_height);
 }
 
 void
-GMapPoly::gma_transform(const GRect & grect)
+GMapPoly::gma_transform(const GRect &grect)
 {
-   int width=get_xmax()-get_xmin();
-   int height=get_ymax()-get_ymin();
-   int xmin=get_xmin(), ymin=get_ymin();
-   for(int i=0;i<points;i++)
-   {
-      xx[i]=grect.xmin+(xx[i]-xmin)*grect.width()/width;
-      yy[i]=grect.ymin+(yy[i]-ymin)*grect.height()/height;
-   }
+  const GRect bounds = get_bound_rect();
+  xx.scale(points, bounds.xmin, bounds.width(), grect.xmin, grect.width());
+  yy.scale(points, bounds.ymin, bounds.height(), grect.ymin, grect.height());
 }
 
 char const * const
@@ -750,14 +762,20 @@ GMapPoly::close_poly()
     sides=points;
 }
 
+static GUTF8String
+print_polygon(const GMapPoly &polygon)
+{
+  GUTF8String result = GUTF8String('(') + GMapArea::POLY_TAG;
+  for (int i = 0; i < polygon.get_points_num(); ++i)
+    result += GUTF8String().format(" %d %d", polygon.get_x(i), polygon.get_y(i));
+  result += ") ";
+  return result;
+}
+
 GUTF8String
 GMapPoly::gma_print(void)
 {
-  GUTF8String result = GUTF8String('(') + POLY_TAG;
-  for (int i = 0; i < points; ++i)
-    result += GUTF8String().format(" %d %d", xx[i], yy[i]);
-  result += ") ";
-  return result;
+  return print_polygon(*this);
 }
 
 /// Virtual function generating a list of defining coordinates
