@@ -8,8 +8,10 @@ build with an explicit C++98 or C++03 flag. Both older modes now fail
 the configure test. MSVC v143 builds the C++11 sources in C++14 mode.
 
 The public contract remains DjVuLibre 3.5.30, DDJVUAPI_VERSION 24,
-Libtool 30:0:9 and Linux SONAME `libdjvulibre.so.21`. The two installed
-headers, `ddjvuapi.h` and `miniexp.h`, are byte-identical to the baseline.
+Libtool 30:0:9 and Linux SONAME `libdjvulibre.so.21`. The C++11 migration preserved
+both installed headers byte for byte. The later [MiniExp correction](#miniexp-integer-compatibility)
+changes two inline implementations in `miniexp.h` and adds `<limits.h>`.
+The installed `ddjvuapi.h` is unchanged.
 Applications consuming those headers can continue to use their existing
 compiler modes. Rebuilding code that includes private C++ headers needs
 C++11. The former private `DjVuOverride.h` shim was removed. Use native
@@ -20,8 +22,8 @@ C++11. The former private `DjVuOverride.h` shim was removed. Use native
 
 Choose the migration path by looking at the headers and libraries used
 to build the application. The fork at [1479d7a](https://github.com/alcovaibe/DjVuLibre/commit/1479d7ab63bdae13bd144bb60c0f54e4f5db2aeb)
-already required C++11 internally. This follow-up preserves its two
-installed headers byte for byte.
+already required C++11 internally. The public function signatures and
+calling conventions remain the same.
 
 | Application | Migration |
 | --- | --- |
@@ -60,8 +62,37 @@ All 219 page renders at 96 by 128 grayscale pixels matched across the
 three combinations for each tag. The C++ client constructs and copies
 a MiniExp variable containing an embedded NUL. The print and thumbnail
 client is also linked with each old library and run with the fork.
-The ordinary two-prefix check still enforces identical headers and
-compares **all** exported definitions between revisions of the fork.
+The ordinary two-prefix check compares **all** exported definitions
+between revisions of the fork and checks both installed headers as
+described below.
+
+### MiniExp integer compatibility
+
+Existing applications can continue to load the shared library. Recompile
+translation units that use `miniexp_number` or `miniexp_to_int` to pick up
+the new inline code. A shared library replacement alone leaves previously
+compiled inline instructions in place. Static users also need to relink
+to get the change in `miniexp_double`.
+
+On targets with a 32-bit `int`, integers from −536870912 to 536870911 fit
+in a signed 30-bit payload. The two low tag bits are both one. Direct
+`miniexp_number` construction still retains the low 30 payload bits for
+other inputs. The encoder shifts an unsigned word and explicitly extends
+the sign of that word to the width of `size_t`. In particular, the full
+tag for −3 is the unsigned representation of −9, including the upper bits
+on a 64-bit target. The decoder uses the complemented unsigned word for a
+negative payload. It needs neither a signed right shift nor an out-of-range
+conversion to `int`. See the [instrumented tests](sanitizers.md#miniexp-numeric-regressions).
+
+The [ABI test](../../tests/master2/abi-check.py) requires identical installed
+headers for comparisons within API 24, with one reviewed transition.
+Only the exact ordered pair of SHA-256 digests for `miniexp.h` at
+`eae819d` and the corrected header is accepted. A one-byte change to
+either installed header fails the check. The test compiles the
+[numeric client](../../tests/master2/miniexp-numbers.c) in C11 and C++98
+with each header set, links against the old library and executes with
+both libraries. It verifies the complete pointer value as well as the
+number recovered on each side of the library boundary.
 
 ### Limits of the upstream comparison
 

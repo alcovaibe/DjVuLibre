@@ -180,9 +180,17 @@ python3 tests/master2/security-tools-test.py
 ## Local sanitizer builds
 
 Use the [ASan, UBSan and LSan driver](sanitizers.md) in a separate Linux build.
-It executes the existing native regression checks without changing the shipped library.
+It executes the native regression checks without changing the shipped library.
+The [MiniExp tests](sanitizers.md#miniexp-numeric-regressions) cover signed
+integer tags and conversion of floating values. Recompile application code that calls
+the [inline functions](cxx11.md#miniexp-integer-compatibility) to get the fix.
 
 ## Local static analysis
+
+The [eleventh dependency review](dependencies.md#eleventh-pass-after-eae819d)
+covers directory indexing, annotation output, document import and a
+mixed IW44 session. The total decreased from 528 to 518 dependencies.
+All 27 types still exceed ten in their declarations.
 
 The [tenth dependency review](dependencies.md#tenth-pass-after-f6f71c3)
 covers document loading and editing, file ranges, includes, palettes,

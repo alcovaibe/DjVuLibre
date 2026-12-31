@@ -2,6 +2,102 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Eleventh pass after eae819d
+
+The [starting revision](https://github.com/alcovaibe/DjVuLibre/commit/eae819d89f0a60f4db2ce18c31baed5cb2ecee4e)
+and the updated C++11 build have the same **27 findings**. CodeQL CLI
+2.27.7 and the C++ query pack 1.10.2 ran the same
+[five maintainability queries](../../tests/master2/quality.qls).
+All results are for `cpp/architecture/classes-with-many-dependencies`.
+No finding was suppressed and the threshold remains strictly above ten.
+
+The total for those 27 types went from **528 to 518** (1.9%).
+Three counts fell, 24 stayed the same and none increased. All 466
+dependencies in declarations remain. The count contributed exclusively
+by implementations fell from 62 to 52.
+
+| Class | Before | After | In declarations after |
+| --- | ---: | ---: | ---: |
+| `DjVuANT` | 13 | 12 | 12 |
+| `DjVmDir` | 23 | 16 | 14 |
+| `DjVuDocEditor` | 40 | 38 | 29 |
+
+### What changed and how to check it
+
+The following programs run under `make check` in both native profiles.
+
+* [Directory indexes](../../tests/master2/stream-structures.cpp) use
+  separate load ID and save name lookups. The test deliberately exchanges
+  the two keys of a page and a dictionary, edits names and titles, then
+  deletes each component. The physical component order drives page
+  positions, index updates and save names. The first offset determines
+  storage mode. Encoding still rejects inconsistent later offsets.
+  A separate comparison across sizes, flags and encoding options
+  matched all 576 DIRM byte sequences.
+* [Annotation tests](../../tests/master2/lizard-text.cpp) compare
+  streamed output with raw ANTa across the 200 KiB copy boundary.
+  The printer owns the temporary stream. The stream destination no
+  longer needs a second full string. The emptiness check uses the same
+  records without printing them. Merge parses existing records before
+  reading new ones. XML parameters and ANTa share a bounded zoom lookup
+  that checks the range before negation. The test also covers `INT_MIN`,
+  named presets, numeric zoom, parameter order and exact XML bytes.
+  A separate comparison of 60,480 combinations of zoom, mode, alignment,
+  background and metadata matched all XML parameters, ANTa bytes and
+  emptiness results. The old implementation was not run on `INT_MIN`.
+* [Editor tests](../../tests/master2/field-groups.cpp) cover a fresh
+  editor, a bundle and, on Unix, a single-page file. The editor keeps
+  the original document alive through thumbnail import and lock release.
+  The original URL serves the converted `FORM:DJVM` bytes in memory
+  without rewriting the source.
+* [IW44 mixed sessions](../../tests/master2/iw44-chunks.cpp) decode two
+  chunks on an encoder, then compare re-encoding with and without an
+  intermediate `close_codec()`. The bytes agree. Closing both codecs
+  preserves the image maps. This case rules out simply reusing decoder
+  storage for the encoder. `IWPixmap::Encode` still has all eleven
+  dependencies in its declaration. See the [other types at eleven](#design-constraints).
+
+Every remaining class already exceeds ten in its declaration. Moving
+more code out of method bodies alone cannot bring any of them below
+the reporting threshold. Changing those declarations needs a separate
+review of layout, inline accessors, exported symbols and existing clients.
+
+### Verification against eae819d
+
+* The [MiniExp correction](sanitizers.md#miniexp-numeric-regressions)
+  addresses the signed shift reported in the previous pass and an
+  out-of-range conversion of large doubles. Recompile clients using
+  the [updated inline functions](cxx11.md#miniexp-integer-compatibility).
+* GCC 14.2 on Linux x86-64 reported 78 to 80 PASS lines in the full
+  profile and 71 to 73 in the minimal one. Installed smoke tests passed
+  20 and 16 groups respectively on both versions. The full static UBSan
+  and minimal static ASan+UBSan checks used fatal diagnostics. The latter
+  ran separately without leak detection because the LeakSanitizer probe
+  failed on this host.
+* All 2,865 dynamic and 2,868 unique static definitions retained their
+  names and types. SONAME, 76 virtual tables, 285 original layouts and
+  16 storage layouts matched. All 38 public header probes and the
+  68 protected member paths in C++11 subclasses passed. C11
+  and C++98 clients built with upstream 3.5.30.1 also ran against the
+  updated library. The [90 pre-existing differences](cxx11.md#limits-of-the-upstream-comparison)
+  from upstream in C++ definitions remain unchanged.
+* The six example files retained their input hashes, PGM renders,
+  extracted text and XML across 219 pages in both the ordinary build
+  and a separate build with UBSan. The [allocation benchmark](#measuring-the-cost-of-each-operation)
+  matched the result, allocation count and requested bytes for each
+  of 14 operations across three runs. This does not measure peak memory.
+  CLI, editor, document and annotation regression tests passed. The minimal CLI suite skips
+  the two cases requiring optional codecs.
+* LLVM-MinGW linked the DLL, 17 tools and a C client for x86, x64 and
+  ARM64. All 281 imports resolved on each target. Export sets matched
+  at 3,052, 3,053 and 3,052 respectively. Layout checks matched all
+  231 fields in 23 types. Native Windows and MSVC were not run.
+* Clang-tidy checked 80 production units, nine changed C or C++ units
+  including tests, and C++11 and C++17 header probes. ShellCheck covered
+  five scripts. Lizard measured 4,444 production functions with maximum
+  complexity 15. Automake `distcheck` passed. The gzip, bzip2 and xz
+  source archives had the same 492 files, including all 469 tracked files.
+
 ## Tenth pass after f6f71c3
 
 The [starting revision](https://github.com/alcovaibe/DjVuLibre/commit/f6f71c3fc48aa5c75d7c7891c6ebbe6284525666)
