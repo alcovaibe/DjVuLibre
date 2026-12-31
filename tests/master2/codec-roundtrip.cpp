@@ -517,14 +517,26 @@ void shared_dictionary()
   // Encode the page using computed bounds. Decode it with the local
   // bounds cached by the second dictionary's own round trip.
   GP<ByteStream> dictionary = ByteStream::create();
+  second->comment = "dict \xd0\xb0";
   second->encode(dictionary);
   dictionary->seek(0);
   GP<JB2Dict> cached = JB2Dict::create();
   cached->decode(dictionary, inherited_dictionary, &first);
+  check(cached->comment == second->comment, "UTF-8 dictionary comment");
   GP<JB2Image> image = JB2Image::create();
   image->set_dimension(60, 25);
   image->set_inherited_dict(second);
-  const JB2Blit marks[] = {{2, 4, 0}, {8, 6, 1}, {15, 5, 0}};
+  // Use local shapes in reverse order. Their library indices differ from
+  // their source shape numbers and the repeated mark must reuse its index.
+  mark.bits = GBitmap::create(3, 5);
+  mark.bits->fill(1);
+  image->add_shape(mark);
+  mark.bits = GBitmap::create(2, 4);
+  mark.bits->fill(1);
+  image->add_shape(mark);
+  const JB2Blit marks[] = {
+    {2, 4, 0}, {8, 6, 1}, {15, 5, 0}, {22, 7, 3}, {29, 9, 2}, {36, 9, 3}
+  };
   for (const JB2Blit &blit : marks)
     image->add_blit(blit);
   GP<ByteStream> data = ByteStream::create();
@@ -532,8 +544,11 @@ void shared_dictionary()
   data->seek(0);
   GP<JB2Image> decoded = JB2Image::create();
   decoded->decode(data, inherited_dictionary, &cached);
-  check(decoded->get_inherited_shape_count() == 2 && decoded->get_blit_count() == 3,
-        "Nested dictionary dimensions");
+  check(decoded->get_inherited_shape_count() == 2 && decoded->get_blit_count() == 6 &&
+        decoded->get_shape_count() == 4, "Nested dictionary dimensions");
+  check(decoded->get_blit(3)->shapeno == 2 && decoded->get_blit(4)->shapeno == 3 &&
+        decoded->get_blit(5)->shapeno == 2 && decoded->get_shape(2).bits->rows() == 2 &&
+        decoded->get_shape(3).bits->rows() == 3, "JB2 local shape lookup and reuse");
   GP<GBitmap> pixels = decoded->get_bitmap();
   check((*pixels)[4][2] && (*pixels)[5][19] && !(*pixels)[8][8] &&
         (*pixels)[8][10] && !(*pixels)[8][11],
@@ -544,7 +559,7 @@ void jb2(bool inset)
 {
   GP<JB2Image> image = JB2Image::create();
   image->set_dimension(1024, 512);
-  image->comment = "JB2 number contexts";
+  image->comment = inset ? "JB2 number contexts" : "JB2 \xd0\xaf \xe2\x82\xac";
   JB2Shape shape = {};
   shape.parent = -1;
   shape.bits = GBitmap::create(7, 9);

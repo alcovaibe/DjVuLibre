@@ -1146,24 +1146,24 @@ IW44Image::TertiaryHeader::encode(GP<ByteStream> gbs)
 GP<IW44Image>
 IW44Image::create_encode(const ImageType itype)
 {
-  switch(itype)
-  {
-  case COLOR:
-    return new IWPixmap::Encode();
-  case GRAY:
-    return new IWBitmap::Encode();
-  default:
-    return 0;
-  }
+  return Factory::empty<IWBitmap::Encode, IWPixmap::Encode>(itype);
+}
+
+template<class Encoder, class... Args>
+static GP<IW44Image>
+initialize_encoder(const Args &...args)
+{
+  Encoder *encoder = new Encoder();
+  // Acquire the reference before init, which can throw.
+  GP<IW44Image> owner = encoder;
+  encoder->init(args...);
+  return owner;
 }
 
 GP<IW44Image>
 IW44Image::create_encode(const GBitmap &bm, const GP<GBitmap> mask)
 {
-  IWBitmap::Encode *bit=new IWBitmap::Encode();
-  GP<IW44Image> retval=bit;
-  bit->init(bm, mask);
-  return retval;
+  return initialize_encoder<IWBitmap::Encode>(bm, mask);
 }
 
 
@@ -1479,10 +1479,8 @@ GP<IW44Image>
 IW44Image::create_encode(
   const GPixmap &pm, const GP<GBitmap> gmask, CRCBMode crcbmode)
 {
-  IWPixmap::Encode *pix=new IWPixmap::Encode();
-  GP<IW44Image> retval=pix;
-  pix->init(pm, gmask,(IWPixmap::Encode::CRCBMode)crcbmode);
-  return retval;
+  return initialize_encoder<IWPixmap::Encode>(
+    pm, gmask, static_cast<IWPixmap::Encode::CRCBMode>(crcbmode));
 }
 
 IWPixmap::Encode::Encode(void)

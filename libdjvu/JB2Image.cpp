@@ -543,68 +543,132 @@ JB2Dict::JB2Codec::CodeNum(int &num, int low, int high, NumContext &ctx)
     num = result;
 }
 
-// CODE COMMENTS
+// A JB2 comment is a length-prefixed sequence of bytes. Keep the UTF-8
+// string's buffer management separate from the adaptive number contexts.
+template<class TransferLength, class TransferByte>
+static void
+transfer_comment(GUTF8String &comment, bool encoding,
+                 TransferLength length, TransferByte byte)
+{
+  int size = encoding ? comment.length() : 0;
+  length(size);
+  if (encoding)
+    {
+      for (int i = 0; i < size; ++i)
+        {
+          int value = static_cast<unsigned char>(comment[i]);
+          byte(value);
+        }
+      return;
+    }
+  comment.empty();
+  char *data = comment.getbuf(size);
+  for (int i = 0; i < size; ++i)
+    {
+      int value = 0;
+      byte(value);
+      data[i] = static_cast<char>(value);
+    }
+  comment.getbuf();
+}
 
-void 
+void
 JB2Dict::JB2Codec::code_comment(GUTF8String &comment)
 {
-      int size;
-      char *combuf = 0;
-      if (encoding)
-        {
-          // Encode size
-          size = comment.length();
-        }
-      else
-        {
-          comment.empty();
-        }
-      CodeNum(size, 0, BIGPOSITIVE, record.dist_comment_length);
-      if (! encoding)
-        combuf = comment.getbuf(size);
-      for (int i=0; i<size; i++) 
-        {
-          int ch;
-          if (encoding)
-            ch = comment[i];
-          CodeNum(ch, 0, 255, record.dist_comment_byte);
-          if (! encoding)
-            combuf[i] = ch;
-        }
-      if (! encoding)
-        comment.getbuf();
+  transfer_comment(comment, encoding,
+    [this](int &size) { CodeNum(size, 0, BIGPOSITIVE, record.dist_comment_length); },
+    [this](int &value) { CodeNum(value, 0, 255, record.dist_comment_byte); });
 }
 
 
-// LIBRARY
+// A non-owning view keeps the two index directions and the bounding boxes
+// in sync without changing the three protected arrays available to codecs.
+struct JB2Dict::JB2Codec::ShapeLibrary
+{
+  GTArray<int> &by_shape;
+  GTArray<int> &by_index;
+  GTArray<LibRect> &boxes;
 
+  template<class FillBounds>
+  void inherit(int count, FillBounds fill)
+  {
+    by_shape.resize(0, count-1);
+    by_index.resize(0, count-1);
+    boxes.resize(0, count-1);
+    for (int i = 0; i < count; ++i)
+      {
+        by_shape[i] = by_index[i] = i;
+        fill(i, boxes[i]);
+      }
+  }
+
+  // Local shapes do not have a library index until their first record.
+#if defined(__MINGW32__) && defined(__clang__)
+  __attribute__((always_inline))
+#endif
+  void prepare_local(int first, int count)
+  {
+    by_shape.resize(0, count-1);
+    for (int i = first; i < count; ++i)
+      by_shape[i] = -1;
+  }
+
+#if defined(__MINGW32__) && defined(__clang__)
+  __attribute__((always_inline))
+#endif
+  void mark_local(int shapeno)
+  {
+    by_shape.touch(shapeno);
+    by_shape[shapeno] = -1;
+  }
+
+#if defined(__MINGW32__) && defined(__clang__)
+  __attribute__((always_inline))
+#endif
+  int add(int shapeno, const GBitmap &bits)
+  {
+    const int next = by_index.hbound() + 1;
+    by_index.touch(next);
+    by_shape.touch(shapeno);
+    boxes.touch(next);
+    by_index[next] = shapeno;
+    by_shape[shapeno] = next;
+    boxes[next].compute_bounding_box(bits);
+    return next;
+  }
+
+  bool contains(int shapeno) const { return by_shape[shapeno] >= 0; }
+  const LibRect &bounds(int index) const { return boxes[index]; }
+
+  template<class Transfer>
+  int match(int &shapeno, bool encoding, Transfer transfer)
+  {
+    int index = encoding ? by_shape[shapeno] : 0;
+    transfer(index, by_index.hbound());
+    if (!encoding)
+      shapeno = by_index[index];
+    return index;
+  }
+};
+
+inline JB2Dict::JB2Codec::ShapeLibrary
+JB2Dict::JB2Codec::library()
+{
+  return {shape2lib, lib2shape, libinfo};
+}
 
 void
 JB2Dict::JB2Codec::init_library(JB2Dict &jim)
 {
-  int nshape = jim.get_inherited_shape_count();
-  shape2lib.resize(0,nshape-1);
-  lib2shape.resize(0,nshape-1);
-  libinfo.resize(0,nshape-1);
-  for (int i=0; i<nshape; i++)
-    {
-      shape2lib[i] = i;
-      lib2shape[i] = i;
-      jim.get_bounding_box(i, libinfo[i]);
-    }
+  library().inherit(jim.get_inherited_shape_count(), [&jim](int i, LibRect &box) {
+    jim.get_bounding_box(i, box);
+  });
 }
 
-int 
+int
 JB2Dict::JB2Codec::add_library(const int shapeno, JB2Shape &jshp)
 {
-  const int libno = lib2shape.hbound() + 1;
-  lib2shape.touch(libno);
-  lib2shape[libno] = shapeno;
-  shape2lib.touch(shapeno);
-  shape2lib[shapeno] = libno;
-  libinfo.touch(libno);
-  libinfo[libno].compute_bounding_box(*(jshp.bits));
-  return libno;
+  return library().add(shapeno, *jshp.bits);
 }
 
 
@@ -619,13 +683,9 @@ JB2Dict::JB2Codec::code_record_type(int &rectype)
 int 
 JB2Dict::JB2Codec::code_match_index(int &index, JB2Dict &)
 {
-    int match;
-    if (encoding)
-      match = shape2lib[index];
-    CodeNum(match, 0, lib2shape.hbound(), record.dist_match_index);
-    if (! encoding)
-      index = lib2shape[match];
-    return match;
+  return library().match(index, encoding, [this](int &match, int last) {
+    CodeNum(match, 0, last, record.dist_match_index);
+  });
 }
 
 
@@ -925,7 +985,7 @@ JB2Dict::JB2Codec::code_bitmap_by_cross_coding (GBitmap &bm, GP<GBitmap> &cbm, c
   const int cw = cbm->columns();
   const int dw = bm.columns();
   const int dh = bm.rows();
-  const LibRect &l = libinfo[libno];
+  const LibRect &l = library().bounds(libno);
   const int xd2c = (dw/2 - dw + 1) - ((l.right - l.left + 1)/2 - l.right);
   const int yd2c = (dh/2 - dh + 1) - ((l.top - l.bottom + 1)/2 - l.top);
   // Corrupted files might lead to 
@@ -1031,7 +1091,7 @@ JB2Dict::JB2Codec::code_record(
           JB2Dict &jim = checked_dictionary(gjim);
           const int match = code_match_index(xjshp->parent, jim);
           parent = jim.get_shape(xjshp->parent).bits;
-          const LibRect &l = libinfo[match];
+          const LibRect &l = library().bounds(match);
           code_relative_mark_size(*bm, l.right-l.left+1, l.top-l.bottom+1, 4);
           code_bitmap_by_cross_coding(*bm, parent, xjshp->parent);
         }
@@ -1240,16 +1300,6 @@ struct ImageRecord
   }
 };
 
-// The inverse shape index belongs to the decoder. A new shape has no
-// library entry until the record actually requests one.
-int add_decoded_shape(JB2Image &image, const JB2Shape &shape, GTArray<int> &shape2lib)
-{
-  const int shapeno = image.add_shape(shape);
-  shape2lib.touch(shapeno);
-  shape2lib[shapeno] = -1;
-  return shapeno;
-}
-
 // A matched copy is positioned relative to its ink bounds. The legacy
 // encoder used the bitmap dimensions instead. Adjust the placement only
 // for the duration of location coding.
@@ -1293,7 +1343,7 @@ JB2Dict::JB2Codec::code_record(
           JB2Image &jim = item.checked_image();
           const int match = code_match_index(xjshp->parent, jim);
           parent = jim.get_shape(xjshp->parent).bits;
-          const LibRect &l = libinfo[match];
+          const LibRect &l = library().bounds(match);
           code_relative_mark_size(*bm, l.right-l.left+1, l.top-l.bottom+1, item.border());
           // The image codec omits cross-coding for library-only refinements.
           if (item.has_blit())
@@ -1310,7 +1360,8 @@ JB2Dict::JB2Codec::code_record(
         code_relative_location(jblt, bm->rows(), bm->columns());
       if (!encoding)
         {
-          const int shapeno = add_decoded_shape(item.checked_image(), *xjshp, shape2lib);
+          const int shapeno = item.checked_image().add_shape(*xjshp);
+          library().mark_local(shapeno);
           if (item.in_library())
             add_library(shapeno, *xjshp);
           item.finish_shape(bm, shapeno);
@@ -1332,7 +1383,7 @@ JB2Dict::JB2Codec::code_record(
       {
         int shapeno = item.copy_index(encoding);
         const int match = code_match_index(shapeno, item.checked_image());
-        place_copy(item, encoding, shapeno, libinfo[match],
+        place_copy(item, encoding, shapeno, library().bounds(match),
                    [this,jblt](int rows, int cols) {
                      code_relative_location(jblt, rows, cols);
                    });
@@ -1360,17 +1411,6 @@ JB2Dict::JB2Codec::code_record(
 
 // CODE JB2IMAGE
 
-// Inherited shapes already have library indices. Mark the remaining ones
-// with -1 until their first record assigns a nonnegative index.
-static void
-initialize_shape_indices(const JB2Image &image, GTArray<int> &indices)
-{
-  const int count = image.get_shape_count();
-  indices.resize(0, count-1);
-  for (int i = image.get_inherited_shape_count(); i < count; ++i)
-    indices[i] = -1;
-}
-
 void 
 JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
 {
@@ -1386,7 +1426,7 @@ JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
       // -------------------------
       init_library(jim);
       const int nblit = jim.get_blit_count();
-      initialize_shape_indices(jim, shape2lib);
+      library().prepare_local(jim.get_inherited_shape_count(), jim.get_shape_count());
       // Code headers.
       int rectype = REQUIRED_DICT_OR_RESET;
       if (jim.get_inherited_shape_count() > 0)
@@ -1407,7 +1447,7 @@ JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
           int shapeno = jblt->shapeno;
           JB2Shape &jshp = jim.get_shape(shapeno);
           // Tests if shape exists in library
-          if (shape2lib[shapeno] >= 0)
+          if (library().contains(shapeno))
             {
               int rectype = MATCHED_COPY;
               code_record(rectype, gjim, 0, jblt);
@@ -1416,7 +1456,7 @@ JB2Dict::JB2Codec::code(const GP<JB2Image> &gjim)
           else if (jshp.bits) 
             {
               // Make sure all parents have been coded
-              if (jshp.parent>=0 && shape2lib[jshp.parent]<0)
+              if (jshp.parent >= 0 && !library().contains(jshp.parent))
                 encode_libonly_shape(gjim, jshp.parent);
               // The encoder always adds each new shape to the library.
               // Later occurrences use MATCHED_COPY, irrespective of how
@@ -1472,10 +1512,10 @@ JB2Dict::JB2Codec::encode_libonly_shape(
   JB2Image &jim=*gjim;
   // Recursively encode parent shape
   JB2Shape &jshp = jim.get_shape(shapeno);
-  if (jshp.parent>=0 && shape2lib[jshp.parent]<0)
+  if (jshp.parent >= 0 && !library().contains(jshp.parent))
     encode_libonly_shape(gjim, jshp.parent);
   // Test that library shape must be encoded
-  if (shape2lib[shapeno] < 0)
+  if (!library().contains(shapeno))
     {
       // Code library entry
       int rectype=(jshp.parent >= 0)

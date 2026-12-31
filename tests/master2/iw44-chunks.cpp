@@ -30,6 +30,23 @@ void expect_error(Action operation, const char *id)
   G_THROW(id);
 }
 
+void factories(IW44Image::ImageType type)
+{
+  GP<IW44Image> encoder = IW44Image::create_encode(type);
+  GP<IW44Image> decoder = IW44Image::create_decode(type);
+  check(encoder && decoder && !encoder->get_serial() && !decoder->get_serial(),
+        "IW44 fresh codec state");
+  const char *range = type == IW44Image::COLOR
+    ? "IW44Image.param_range2" : "IW44Image.param_range";
+  expect_error([&] { encoder->parm_dbfrac(0.0f); }, range);
+  IWEncoderParms params;
+  GP<ByteStream> stream = ByteStream::create();
+  expect_error([&] { decoder->encode_chunk(stream, params); }, "IW44Image.codec_open2");
+  expect_error([&] { decoder->encode_iff(*IFFByteStream::create(stream), 1, &params); },
+               "IW44Image.codec_open2");
+  check(!stream->size() && !decoder->get_serial(), "Rejected encode writes nothing");
+}
+
 void headers(IW44Image::ImageType type)
 {
   const bool color = type == IW44Image::COLOR;
@@ -137,6 +154,8 @@ void decode(const GP<ByteStream> &file, IW44Image::ImageType type, bool color)
 int main()
 {
   G_TRY {
+    factories(IW44Image::GRAY);
+    factories(IW44Image::COLOR);
     headers(IW44Image::GRAY);
     headers(IW44Image::COLOR);
     GP<ByteStream> gray = encode(IW44Image::GRAY), rgb = encode(IW44Image::COLOR);

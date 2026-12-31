@@ -778,6 +778,10 @@ protected:
     BitContext bitdist[1024];
     BitContext cbitdist[2048];
   } bitmap;
+
+private:
+  struct ShapeLibrary;
+  inline ShapeLibrary library();
 };
 
 inline void

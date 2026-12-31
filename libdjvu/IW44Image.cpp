@@ -1206,15 +1206,7 @@ IW44Image::~IW44Image()
 GP<IW44Image>
 IW44Image::create_decode(const ImageType itype)
 {
-  switch(itype)
-  {
-  case COLOR:
-    return new IWPixmap();
-  case GRAY:
-    return new IWBitmap();
-  default:
-    return 0;
-  }
+  return Factory::empty<IWBitmap, IWPixmap>(itype);
 }
 
 int

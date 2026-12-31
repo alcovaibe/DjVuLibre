@@ -374,6 +374,7 @@ protected:
   int cserial;
   int cbytes;
 private:
+  struct Factory;
   // Disable assignment semantic
   IW44Image(const IW44Image &ref);
   IW44Image& operator=(const IW44Image &ref);
@@ -544,6 +545,26 @@ protected:
   // Data
 private:
   Codec *ycodec, *cbcodec, *crcodec;
+};
+
+// Both builds select gray and color codecs here. The concrete decoder
+// constructors are protected and grant access to IW44Image.
+struct IW44Image::Factory
+{
+  template<class Gray, class Color>
+#if defined(__MINGW32__) && defined(__clang__)
+  // LLVM-MinGW automatically exports out-of-line private helpers.
+  __attribute__((always_inline))
+#endif
+  static GP<IW44Image> empty(ImageType type)
+  {
+    switch (type)
+      {
+      case GRAY:  return new Gray();
+      case COLOR: return new Color();
+      default:    return nullptr;
+      }
+  }
 };
 
 /*x IW44Transform.
