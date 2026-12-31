@@ -148,7 +148,7 @@ private: //dummy stuff
 
 inline void
 DjVuErrorList::connect( const DjVuPort &port )
-{ get_portcaster()->add_route(&port, this); }
+{ djvu_port_detail::subscribe(*this, &port); }
 
 namespace djvu_error_detail {
 // Both FIFOs have the same ordering and ownership rules. Copy the

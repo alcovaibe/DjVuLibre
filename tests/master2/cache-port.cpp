@@ -150,6 +150,7 @@ static void copied_routes()
   GP<DjVuPort> copy = new DjVuPort(*relay);
   caster->del_route(sender, relay);
   check(caster->request_data(sender, url) == data, "Copy routes during construction");
+  caster->del_route(sender, mirror);
   *mirror = *copy;
   copy = 0;
   check(caster->request_data(sender, url) == data, "Route assignment survives destruction");
@@ -185,6 +186,10 @@ class DisconnectingPort : public DjVuPort
 {
 public:
   int calls = 0;
+  GURL id_to_url(const DjVuPort *, const GUTF8String &id) override
+  {
+    return id == "part" ? GURL::UTF8("memory://snapshot/part") : GURL();
+  }
   void notify_chunk_done(const DjVuPort *source, const GUTF8String &name) override
   {
     check(name == "INFO", "Preserve the chunk name");
@@ -203,6 +208,8 @@ static void route_snapshot()
         !source->inherits("DjVuSimplePort"), "Memory port identity");
   caster->add_route(source, receiver);
   caster->add_route(receiver, receiver);
+  check(caster->id_to_url(source, "part") == GURL::UTF8("memory://snapshot/part") &&
+        caster->id_to_url(source, "missing").is_empty(), "Resolve a URL across a cycle");
   caster->notify_chunk_done(source, "INFO");
   caster->notify_chunk_done(source, "INFO");
   check(receiver->calls == 1, "Deliver once across a cycle and allow disconnection");
@@ -213,6 +220,11 @@ static void route_snapshot()
   caster->clear_aliases(receiver);
   check(!caster->alias_to_port("test.first") && !caster->prefix_to_ports("test.").size(),
         "Remove all names for a port");
+  caster->add_alias(receiver, "test.first");
+  caster->add_alias(source, "test.second");
+  caster->clear_all_aliases();
+  check(!caster->prefix_to_ports("test.").size() && caster->is_port_alive(receiver),
+        "Clearing aliases preserves the port registry");
 }
 
 static void drain_messages(DjVuErrorList &messages, DjVuPort &source)
@@ -262,6 +274,36 @@ static void port_messages()
 }
 
 #if defined(UNIX) && HAVE_PTHREAD
+// Exercise first use of the shared registry and wrap the retired-address
+// history while another port remains live.
+static void concurrent_ports()
+{
+  std::atomic<bool> ready(false), start(false);
+  GP<DjVuPort> first;
+  std::thread worker([&] {
+    ready = true;
+    while (!start)
+      std::this_thread::yield();
+    first = new DjVuPort;
+  });
+  while (!ready)
+    std::this_thread::yield();
+  start = true;
+  GP<DjVuPort> second = new DjVuPort;
+  worker.join();
+  DjVuPortcaster *caster = DjVuPort::get_portcaster();
+  check(caster->is_port_alive(first) == first && caster->is_port_alive(second) == second,
+        "Concurrent constructors share a registry");
+  for (int i = 0; i < 160; ++i)
+    {
+      DjVuPort *recent = second;
+      second = 0;
+      second = new DjVuPort;
+      check(!caster->is_port_alive(recent) && caster->is_port_alive(second) == second,
+            "A recently retired address must stay inactive");
+    }
+}
+
 static void concurrent_close()
 {
   std::atomic<bool> ready(false), start(false);
@@ -323,6 +365,7 @@ int main()
   G_TRY
     {
 #if defined(UNIX) && HAVE_PTHREAD
+      concurrent_ports();
       concurrent_close();
 #endif
       cache(20);

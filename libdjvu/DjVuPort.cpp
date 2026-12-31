@@ -61,7 +61,6 @@
 #endif
 
 #include "DjVuPort.h"
-#include "GOS.h"
 #include "DjVuImage.h"
 #include "DjVuDocument.h"
 #include "DjVuFile.h"
@@ -81,42 +80,31 @@ namespace DJVU {
 //******************************* Globals ************************************
 //****************************************************************************
 
-static DjVuPortcaster *pcaster;
-
 DjVuPortcaster *
 DjVuPort::get_portcaster(void)
 {
-   if (!pcaster) pcaster = new DjVuPortcaster();
-   return pcaster;
+  // Ports owned by static objects can outlive other global destructors.
+  static DjVuPortcaster *const instance = new DjVuPortcaster;
+  return instance;
 }
 
 class DjVuPort::DjVuPortCorpse
 {
 public:
-   DjVuPort		* port;
-   DjVuPortCorpse	* next;
-
-   DjVuPortCorpse(DjVuPort * _port) : port(_port), next(0) {}
+  DjVuPort *port;
+  DjVuPortCorpse *next;
 };
 
-//****************************************************************************
-//******************************* DjVuPort ***********************************
-//****************************************************************************
-
-#define MAX_CORPSE_NUM	128
-
-// Last MAX_CORPSE_NUM addresses of dead DjVuPorts. We want to maintain this
-// list because of the way DjVuPort::is_port_alive() works: it accepts an
-// address and runs it thru its internal maps. The problem will occur if
-// a new DjVuPort is created exactly on place of another one, which just
-// died. Here we attempt to remember the last MAX_CORPSE_NUM addresses
-// of dead DjVuPorts, and take them into account in DjVuPort::operator new();
+// Preserve the original window (the old list trimmed on reaching 128).
+// Avoid reusing a recently retired address for a different live port.
+constexpr int address_history = 127;
 GCriticalSection * DjVuPort::corpse_lock;
 DjVuPort::DjVuPortCorpse	* DjVuPort::corpse_head;
 DjVuPort::DjVuPortCorpse	* DjVuPort::corpse_tail;
 int		DjVuPort::corpse_num;
 
 namespace {
+using Slots = GMap<const void *, void *>;
 using Routes = GMap<const void *, void *>;
 using Destinations = GList<void *>;
 using Distances = GMap<const void *, void *>;
@@ -130,119 +118,115 @@ void set_binding(GCriticalSection &section, Map &bindings,
   bindings[key] = value;
 }
 
-void copy_links(Routes &routes, const GMap<const void *, void *> &slots,
-                DjVuPort *dst, const DjVuPort *src);
+using DeadPort = DjVuPort::DjVuPortCorpse;
+
+// Don't return a rejected address to the allocator until we have a fresh
+// one. Release all outstanding blocks on allocation or registration failure.
+struct Candidates
+{
+  void *blocks[address_history + 1];
+  int count = 0;
+
+  ~Candidates()
+  {
+    while (count)
+      ::operator delete(blocks[--count]);
+  }
+
+  void *reserve(GCriticalSection &section, DeadPort *const &head, size_t size)
+  {
+    GCriticalSectionLock lock(&section);
+    for (;;)
+      {
+        void *block = ::operator new(size);
+        blocks[count++] = block;
+        // Held addresses are distinct, so at most address_history can match.
+        if (count > address_history)
+          return block;
+        DeadPort *item = head;
+        while (item && item->port != block)
+          item = item->next;
+        if (!item)
+          return block;
+      }
+  }
+};
+
+void remember_address(GCriticalSection &section, DeadPort *&head,
+                      DeadPort *&tail, int &count, void *address)
+{
+  GCriticalSectionLock lock(&section);
+  // Recycle the oldest entry without allocating in operator delete.
+  static DeadPort records[address_history];
+  DeadPort *item;
+  if (count < address_history)
+    item = &records[count++];
+  else
+    {
+      item = head;
+      head = head->next;
+    }
+  item->port = static_cast<DjVuPort *>(address);
+  item->next = nullptr;
+  if (tail)
+    tail->next = item;
+  else
+    head = item;
+  tail = item;
+}
+
+template<class Registry>
+void *reserve_port(Registry &registry, GCriticalSection &section,
+                   DeadPort *const &head, size_t size)
+{
+  Candidates pending;
+  void *address = pending.reserve(section, head, size);
+  set_binding(registry.lock, registry.ports, address, nullptr);
+  --pending.count; // Transfer the selected block to the caller.
+  return address;
+}
 
 // Constructors may only claim slots reserved by DjVuPort::operator new.
-void activate_port(GMap<const void *, void *> &slots, DjVuPort *port)
+template<class Registry>
+void activate_port(Registry &registry, DjVuPort *port)
 {
-  GPosition pos = slots.contains(port);
+  GCriticalSectionLock lock(&registry.lock);
+  GPosition pos = registry.ports.contains(port);
   if (!pos)
     G_THROW( ERR_MSG("DjVuPort.not_alloc") );
-  slots[pos] = port;
+  registry.ports[pos] = port;
 }
+
+template<class Registry>
+void copy_connections(Registry &registry, DjVuPort *dst, const DjVuPort *src,
+                      bool constructing = false);
 } // namespace
 
 void *
-DjVuPort::operator new (size_t sz)
+DjVuPort::operator new(size_t size)
 {
-  if (!corpse_lock) corpse_lock=new GCriticalSection();
-  
-  // Loop until we manage to allocate smth, which is not mentioned in
-  // the 'corpse' list. Thus we will avoid allocating a new DjVuPort
-  // on place of a dead one. Not *absolutely* secure (only 64 items
-  // in the list) but is still better than nothing.
-  void * addr=0;
-  {
-    GCriticalSectionLock lock(corpse_lock);
-    
-    // Store here addresses, which were found in 'corpse' list.
-    // We will free then in the end
-    int addr_num=0;
-    static void * addr_arr[MAX_CORPSE_NUM];
-    
-    // Make at most MAX_CORPSE_NUM attempts. During each attempt
-    // we try to allocate a block of memory for DjVuPort. If
-    // the address of this block is not in the corpse list, we break
-    // All addresses will be recorder, so that we can delete them
-    // after we're done.
-    for(int attempt=0;attempt<MAX_CORPSE_NUM;attempt++)
-    {
-      void * test_addr=::operator new (sz);
-      addr_arr[addr_num++]=test_addr;
-      
-      // See if 'test_addr' is in the 'corpse' list (was recently used)
-      DjVuPortCorpse * corpse;
-      for(corpse=corpse_head;corpse;corpse=corpse->next)
-        if (test_addr==corpse->port) break;
-      if (!corpse)
-        {
-          addr=test_addr;
-          addr_num--;
-          break;
-        }
-    }
-    // If all attempts failed (all addresses generated are already
-    // in the list of corpses, allocate a new one and proceed
-    // w/o additional checks
-    if (!addr) addr=::operator new(sz);
-    
-    // Here 'addr_arr[0<=i<addr_num]' contains addresses, that we
-    // tried to allocate, and which need to be freed now
-    // 'addr' contains address we want to use.
-    addr_num--;
-    while(addr_num>=0) ::operator delete(addr_arr[addr_num--]);
-  }
-  
-  DjVuPortcaster * pcaster=get_portcaster();
-  set_binding(pcaster->map_lock, pcaster->cont_map, addr, nullptr);
-  return addr;
+  static GCriticalSection *const section = (corpse_lock = new GCriticalSection);
+  return reserve_port(get_portcaster()->registry, *section, corpse_head, size);
 }
 
 void
-DjVuPort::operator delete(void * addr)
+DjVuPort::operator delete(void *address)
 {
   if (corpse_lock)
-  {
-    GCriticalSectionLock lock(corpse_lock);
-    
-    // Add 'addr' to the list of corpses
-    if (corpse_tail)
-    {
-      corpse_tail->next=new DjVuPortCorpse((DjVuPort *) addr);
-      corpse_tail=corpse_tail->next;
-      corpse_tail->next=0;
-    } else
-    {
-      corpse_head=corpse_tail=new DjVuPortCorpse((DjVuPort *) addr);
-      corpse_tail->next=0;
-    }
-    corpse_num++;
-    if (corpse_num>=MAX_CORPSE_NUM)
-    {
-      DjVuPortCorpse * corpse=corpse_head;
-      corpse_head=corpse_head->next;
-      delete corpse;
-      corpse_num--;
-    }
-  }
-  ::operator delete(addr);
+    remember_address(*corpse_lock, corpse_head, corpse_tail, corpse_num, address);
+  ::operator delete(address);
 }
 
 DjVuPort::DjVuPort()
 {
-  DjVuPortcaster *pcaster = get_portcaster();
-  GCriticalSectionLock lock(& pcaster->map_lock );
-  activate_port(pcaster->cont_map, this);
+  activate_port(get_portcaster()->registry, this);
 }
 
 DjVuPort::DjVuPort(const DjVuPort &port) : DjVuPort()
 {
   // Registration is complete, but the caller cannot own a GP until we
   // return. Copy the edges now. Delivery still requires a live GP.
-  DjVuPortcaster *pcaster = get_portcaster();
-  GCriticalSectionLock lock(&pcaster->map_lock);
-  copy_links(pcaster->route_map, pcaster->cont_map, this, &port);
+  copy_connections(get_portcaster()->registry, this, &port, true);
 }
 
 DjVuPort &
@@ -268,24 +252,30 @@ DjVuPort::~DjVuPort(void)
 namespace {
 // Take a strong reference before releasing the lock. A miss must not
 // create a map entry, even when another route will satisfy the request.
-GP<DataPool>
-lookup_pool(GCriticalSection &section, const GPMap<GURL, DataPool> &pools,
-            const GURL &url)
+template<class Bindings>
+GP<DataPool> lookup_pool(Bindings &bindings, const GURL &url)
 {
-  GCriticalSectionLock lock(&section);
-  GPosition pos = pools.contains(url);
+  GCriticalSectionLock lock(&bindings.lock);
+  GPosition pos = bindings.map.contains(url);
   if (pos)
-    return pools[pos];
+    return bindings.map[pos];
   return 0;
 }
 
+template<class Bindings>
+void store_pool(Bindings &bindings, const GURL &url, const GP<DataPool> &pool)
+{
+  set_binding(bindings.lock, bindings.map, url, pool);
+}
+
 // Keep the legacy untyped storage at the edge of route traversal.
-// All destination operations require map_lock.
+// All destination operations require the registry lock.
 void add_destination(Routes &routes, const DjVuPort *src, DjVuPort *dst)
 {
-  if (!routes.contains(src))
-    routes[src] = new Destinations();
-  Destinations &targets = *static_cast<Destinations *>(routes[src]);
+  void *&entry = routes[src];
+  if (!entry)
+    entry = new Destinations();
+  Destinations &targets = *static_cast<Destinations *>(entry);
   if (!targets.contains(dst))
     targets.append(dst);
 }
@@ -298,7 +288,7 @@ void delete_destinations(Routes &routes, GPosition pos)
 template<class Visit>
 void visit_destinations(const Routes &routes, GPosition route, Visit visit)
 {
-  if (route)
+  if (route && routes[route])
     {
       const Destinations &targets = *static_cast<Destinations *>(routes[route]);
       for (GPosition pos = targets; pos; ++pos)
@@ -308,7 +298,7 @@ void visit_destinations(const Routes &routes, GPosition route, Visit visit)
 
 // Called with the registry locked. Never dereference an unregistered
 // address or a slot reserved by operator new before construction.
-bool active(const GMap<const void *, void *> &slots, const DjVuPort *port)
+bool active(const Slots &slots, const DjVuPort *port)
 {
   GPosition pos = slots.contains(port);
   return pos && slots[pos] && port->get_count() > 0;
@@ -316,7 +306,7 @@ bool active(const GMap<const void *, void *> &slots, const DjVuPort *port)
 
 // Snapshot both directions before inserting any routes. Insertion can
 // rehash the map, and a self-route belongs to both snapshots.
-void copy_links(Routes &routes, const GMap<const void *, void *> &slots,
+void copy_links(Routes &routes, const Slots &slots,
                 DjVuPort *dst, const DjVuPort *src)
 {
   if (dst == src || !active(slots, src))
@@ -337,6 +327,12 @@ void copy_links(Routes &routes, const GMap<const void *, void *> &slots,
     add_destination(routes, static_cast<const DjVuPort *>(incoming[pos]), dst);
   for (GPosition pos = outgoing; pos; ++pos)
     add_destination(routes, dst, static_cast<DjVuPort *>(outgoing[pos]));
+}
+
+// Only the legacy closure map represents hop counts as pointers.
+int distance_to(const void *value)
+{
+  return static_cast<int>(reinterpret_cast<size_t>(value));
 }
 
 // Breadth-first traversal visits each destination at its shortest distance.
@@ -361,7 +357,7 @@ void walk_routes(const Routes &routes, Distances &seen,
   for (GPosition pos = pending; pos; ++pos)
     {
       const void *port = pending[pos];
-      const int depth = static_cast<int>(reinterpret_cast<size_t>(seen[port]));
+      const int depth = distance_to(seen[port]);
       visit_destinations(routes, routes.contains(port), [&](DjVuPort *target) {
         enqueue(target, depth + 1);
       });
@@ -369,11 +365,13 @@ void walk_routes(const Routes &routes, Distances &seen,
 }
 
 // A route owns its destination list, but never the ports in that list.
-// The caller holds map_lock and advances any iterator before this call.
+// The caller holds the registry lock and advances any iterator before this call.
 void
 remove_destination(Routes &routes, GPosition route, const DjVuPort *dst)
 {
   Destinations *targets = static_cast<Destinations *>(routes[route]);
+  if (!targets)
+    return;
   GPosition pos;
   if (targets->search(const_cast<DjVuPort *>(dst), pos))
     targets->del(pos);
@@ -384,34 +382,176 @@ remove_destination(Routes &routes, GPosition route, const DjVuPort *dst)
     }
 }
 
-void
-append_live_port(DjVuPortcaster &caster, GPList<DjVuPort> &ports, const void *address)
+void disconnect(Routes &routes, const DjVuPort *src, const DjVuPort *dst)
+{
+  GPosition route = routes.contains(src);
+  if (route)
+    remove_destination(routes, route, dst);
+}
+
+void clear_routes(Routes &routes)
+{
+  for (GPosition pos = routes; pos; ++pos)
+    delete_destinations(routes, pos);
+}
+
+// Pin every target before dropping the lock, including alias lookups.
+// GPEnabled marks an object already being destroyed with a negative count.
+GP<DjVuPort> pin_port(const Slots &slots, const void *address)
 {
   DjVuPort *port = static_cast<DjVuPort *>(const_cast<void *>(address));
-  GP<DjVuPort> live = caster.is_port_alive(port);
+  GP<DjVuPort> live;
+  if (active(slots, port))
+    live = port;
+  if (live && live->get_count() <= 0)
+    live = 0;
+  return live;
+}
+
+void append_live_port(const Slots &slots,
+                      GPList<DjVuPort> &ports, const void *address)
+{
+  GP<DjVuPort> live = pin_port(slots, address);
   if (live)
     ports.append(live);
 }
 
 // Bucket by distance without changing the map's traversal order on ties.
-// As for unordered delivery, take references while map_lock is held.
+// As for unordered delivery, take references while the registry lock is held.
 void
-append_by_distance(DjVuPortcaster &caster, GPList<DjVuPort> &ports,
+append_by_distance(const Slots &slots, GPList<DjVuPort> &ports,
                    const Distances &distances)
 {
   int maximum = 0;
   for (GPosition pos = distances; pos; ++pos)
     {
-      const int depth = (int)(size_t)distances[pos];
+      const int depth = distance_to(distances[pos]);
       if (depth > maximum)
         maximum = depth;
     }
   GArray<GList<const void *> > buckets(0, maximum);
   for (GPosition pos = distances; pos; ++pos)
-    buckets[(int)(size_t)distances[pos]].append(distances.key(pos));
+    buckets[distance_to(distances[pos])].append(distances.key(pos));
   for (int depth = 0; depth <= maximum; ++depth)
     for (GPosition pos = buckets[depth]; pos; ++pos)
-      append_live_port(caster, ports, buckets[depth][pos]);
+      append_live_port(slots, ports, buckets[depth][pos]);
+}
+
+template<class Registry>
+void copy_connections(Registry &registry, DjVuPort *dst, const DjVuPort *src,
+                      bool constructing)
+{
+  GCriticalSectionLock lock(&registry.lock);
+  if (constructing || active(registry.ports, dst))
+    copy_links(registry.routes, registry.ports, dst, src);
+}
+
+using Aliases = GMap<GUTF8String, const void *>;
+
+template<class Registry>
+void clear_names(Registry &registry)
+{
+  GCriticalSectionLock lock(&registry.lock);
+  registry.aliases.empty();
+}
+
+void remove_names(Aliases &aliases, const DjVuPort *port)
+{
+  for (GPosition pos = aliases; pos; )
+    {
+      GPosition current = pos;
+      ++pos;
+      if (aliases[current] == port)
+        aliases.del(current);
+    }
+}
+
+template<class Registry>
+GP<DjVuPort> resolve_alias(Registry &registry, const GUTF8String &alias)
+{
+  GCriticalSectionLock lock(&registry.lock);
+  GPosition pos = registry.aliases.contains(alias);
+  if (!pos)
+    return 0;
+  GP<DjVuPort> port = pin_port(registry.ports, registry.aliases[pos]);
+  if (!port)
+    registry.aliases.del(pos);
+  return port;
+}
+
+template<class Registry>
+GPList<DjVuPort> matching_ports(Registry &registry, const GUTF8String &prefix)
+{
+  GPList<DjVuPort> list;
+  const int length = prefix.length();
+  if (!length)
+    return list;
+  GCriticalSectionLock lock(&registry.lock);
+  for (GPosition pos = registry.aliases; pos; ++pos)
+    if (!prefix.cmp(registry.aliases.key(pos), length))
+      append_live_port(registry.ports, list, registry.aliases[pos]);
+  return list;
+}
+
+template<class Registry>
+void unregister_port(Registry &registry, const DjVuPort *port)
+{
+  GCriticalSectionLock lock(&registry.lock);
+  remove_names(registry.aliases, port);
+  registry.ports.del(port);
+  Routes &routes = registry.routes;
+  GPosition outgoing = routes.contains(port);
+  if (outgoing)
+    {
+      delete_destinations(routes, outgoing);
+      routes.del(outgoing);
+    }
+  for (GPosition pos = routes; pos; )
+    {
+      GPosition route = pos;
+      ++pos;
+      remove_destination(routes, route, port);
+    }
+}
+
+template<class Registry>
+void collect_targets(Registry &registry, const DjVuPort *src,
+                     GPList<DjVuPort> &list, bool sorted)
+{
+  GCriticalSectionLock lock(&registry.lock);
+  Distances distances;
+  walk_routes(registry.routes, distances, src, 0, false);
+  if (sorted)
+    append_by_distance(registry.ports, list, distances);
+  else
+    for (GPosition pos = distances; pos; ++pos)
+      append_live_port(registry.ports, list, distances.key(pos));
+}
+
+// All callbacks use an owning snapshot and run outside the registry lock.
+bool answered(bool handled) { return handled; }
+bool answered(const GURL &url) { return !url.is_empty(); }
+
+template<class T>
+bool answered(const GP<T> &result) { return !!result; }
+
+template<class Result, class Query>
+Result first_answer(const GPList<DjVuPort> &ports, Query query)
+{
+  for (GPosition pos = ports; pos; ++pos)
+    {
+      Result result = query(*ports[pos]);
+      if (answered(result))
+        return result;
+    }
+  return Result();
+}
+
+template<class Notify>
+void broadcast(const GPList<DjVuPort> &ports, Notify notify)
+{
+  for (GPosition pos = ports; pos; ++pos)
+    notify(*ports[pos]);
 }
 } // namespace
 
@@ -421,281 +561,189 @@ DjVuPortcaster::DjVuPortcaster(void)
 
 DjVuPortcaster::~DjVuPortcaster(void)
 {
-   GCriticalSectionLock lock(&map_lock);
-   for(GPosition pos=route_map;pos;++pos)
-      delete_destinations(route_map, pos);
+  GCriticalSectionLock lock(&registry.lock);
+  clear_routes(registry.routes);
 }
 
 GP<DjVuPort>
 DjVuPortcaster::is_port_alive(DjVuPort *port)
 {
-   GP<DjVuPort> gp_port;
-   GCriticalSectionLock lock(&map_lock);
-   GPosition pos=cont_map.contains(port);
-   if (pos && cont_map[pos] && ((DjVuPort *) port)->get_count()>0)
-      gp_port=port;
-   if (gp_port && gp_port->get_count() <= 0)
-      gp_port = 0;
-   return gp_port;
+  GCriticalSectionLock lock(&registry.lock);
+  return pin_port(registry.ports, port);
 }
 
 void
-DjVuPortcaster::add_alias(const DjVuPort * port, const GUTF8String &alias)
+DjVuPortcaster::add_alias(const DjVuPort *port, const GUTF8String &alias)
 {
-  set_binding(map_lock, a2p_map, alias, port);
+  set_binding(registry.lock, registry.aliases, alias, port);
 }
 
 void
 DjVuPortcaster::clear_all_aliases(void)
 {
-  DjVuPortcaster *p=get_portcaster();
-  GCriticalSectionLock lock(&(p->map_lock));
-  GPosition pos;
-  while((pos=p->a2p_map))
-  {
-    p->a2p_map.del(pos);
-  }
+  clear_names(get_portcaster()->registry);
 }
 
 void
-DjVuPortcaster::clear_aliases(const DjVuPort * port)
+DjVuPortcaster::clear_aliases(const DjVuPort *port)
 {
-  GCriticalSectionLock lock(&map_lock);
-  for(GPosition pos=a2p_map;pos;)
-    if (a2p_map[pos]==port)
-    {
-      GPosition this_pos=pos;
-      ++pos;
-      a2p_map.del(this_pos);
-    } else ++pos;
+  GCriticalSectionLock lock(&registry.lock);
+  remove_names(registry.aliases, port);
 }
 
 GP<DjVuPort>
 DjVuPortcaster::alias_to_port(const GUTF8String &alias)
 {
-   GCriticalSectionLock lock(&map_lock);
-   GPosition pos;
-   if (a2p_map.contains(alias, pos))
-   {
-      DjVuPort * port=(DjVuPort *) a2p_map[pos];
-      GP<DjVuPort> gp_port=is_port_alive(port);
-      if (gp_port) return gp_port;
-      else a2p_map.del(pos);
-   }
-   return 0;
+  return resolve_alias(registry, alias);
 }
 
 GPList<DjVuPort>
 DjVuPortcaster::prefix_to_ports(const GUTF8String &prefix)
 {
-  GPList<DjVuPort> list;
-  {
-    int length=prefix.length();
-    if (length)
-    {
-      GCriticalSectionLock lock(&map_lock);
-      for(GPosition pos=a2p_map;pos;++pos)
-        if (!prefix.cmp(a2p_map.key(pos), length))
-        {
-          DjVuPort * port=(DjVuPort *) a2p_map[pos];
-          GP<DjVuPort> gp_port=is_port_alive(port);
-          if (gp_port) list.append(gp_port);
-        }
-    }
-  }
-  return list;
+  return matching_ports(registry, prefix);
 }
 
 void
-DjVuPortcaster::del_port(const DjVuPort * port)
+DjVuPortcaster::del_port(const DjVuPort *port)
 {
-  GCriticalSectionLock lock(&map_lock);
-  
-  GPosition pos;
-  
-  // Update the "aliases map"
-  clear_aliases(port);
-  
-  // Update "contents map"
-  if (cont_map.contains(port, pos)) cont_map.del(pos);
-  
-  // Update "route map"
-  if (route_map.contains(port, pos))
-  {
-    delete_destinations(route_map, pos);
-    route_map.del(pos);
-  }
-  for (pos = route_map; pos; )
-    {
-      GPosition route = pos;
-      ++pos;
-      remove_destination(route_map, route, port);
-    }
+  unregister_port(registry, port);
 }
 
 void
-DjVuPortcaster::add_route(const DjVuPort * src, DjVuPort * dst)
-      // Adds route src->dst
+DjVuPortcaster::add_route(const DjVuPort *src, DjVuPort *dst)
 {
-   GCriticalSectionLock lock(&map_lock);
-   if (cont_map.contains(src) && src->get_count()>0 &&
-       cont_map.contains(dst) && dst->get_count()>0)
-   {
-      add_destination(route_map, src, dst);
-   }
+  GCriticalSectionLock lock(&registry.lock);
+  if (active(registry.ports, src) && active(registry.ports, dst))
+    add_destination(registry.routes, src, dst);
 }
 
 void
-DjVuPortcaster::del_route(const DjVuPort * src, DjVuPort * dst)
-// Deletes route src->dst
+DjVuPortcaster::del_route(const DjVuPort *src, DjVuPort *dst)
 {
-  GCriticalSectionLock lock(&map_lock);
-  
-  GPosition route = route_map.contains(src);
-  if (route)
-    remove_destination(route_map, route, dst);
+  GCriticalSectionLock lock(&registry.lock);
+  disconnect(registry.routes, src, dst);
 }
 
 void
-DjVuPortcaster::copy_routes(DjVuPort * dst, const DjVuPort * src)
+DjVuPortcaster::copy_routes(DjVuPort *dst, const DjVuPort *src)
 {
-  GCriticalSectionLock lock(&map_lock);
-  if (active(cont_map, dst))
-    copy_links(route_map, cont_map, dst, src);
+  copy_connections(registry, dst, src);
 }
 
 void
 DjVuPortcaster::add_to_closure(Distances &set, const DjVuPort *dst, int distance)
 {
-  walk_routes(route_map, set, dst, distance, true);
+  walk_routes(registry.routes, set, dst, distance, true);
 }
 
 void
 DjVuPortcaster::compute_closure(const DjVuPort *src, GPList<DjVuPort> &list, bool sorted)
 {
-   GCriticalSectionLock lock(&map_lock);
-   Distances set;
-   walk_routes(route_map, set, src, 0, false);
-   if (sorted)
-     append_by_distance(*this, list, set);
-   else
-     for (GPosition pos = set; pos; ++pos)
-       append_live_port(*this, list, set.key(pos));
+  collect_targets(registry, src, list, sorted);
 }
 
 GURL
 DjVuPortcaster::id_to_url(const DjVuPort * source, const GUTF8String &id)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list, true);
-   GURL url;
-   for(GPosition pos=list;pos;++pos)
-   {
-      url=list[pos]->id_to_url(source, id);
-      if (!url.is_empty()) break;
-   }
-   return url;
+  GPList<DjVuPort> list;
+  compute_closure(source, list, true);
+  return first_answer<GURL>(list, [&](DjVuPort &port) {
+    return port.id_to_url(source, id);
+  });
 }
 
 GP<DjVuFile>
 DjVuPortcaster::id_to_file(const DjVuPort * source, const GUTF8String &id)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list, true);
-   GP<DjVuFile> file;
-   for(GPosition pos=list;pos;++pos)
-      if ((file=list[pos]->id_to_file(source, id))) break;
-   return file;
+  GPList<DjVuPort> list;
+  compute_closure(source, list, true);
+  return first_answer<GP<DjVuFile>>(list, [&](DjVuPort &port) {
+    return port.id_to_file(source, id);
+  });
 }
 
 GP<DataPool>
 DjVuPortcaster::request_data(const DjVuPort * source, const GURL & url)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list, true);
-   GP<DataPool> data;
-   for(GPosition pos=list;pos;++pos)
-     if ((data = list[pos]->request_data(source, url)))
-       break;
-   return data;
+  GPList<DjVuPort> list;
+  compute_closure(source, list, true);
+  return first_answer<GP<DataPool>>(list, [&](DjVuPort &port) {
+    return port.request_data(source, url);
+  });
 }
 
 bool
 DjVuPortcaster::notify_error(const DjVuPort * source, const GUTF8String &msg)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list, true);
-   for(GPosition pos=list;pos;++pos)
-     if (list[pos]->notify_error(source, msg))
-       return 1;
-   return 0;
+  GPList<DjVuPort> list;
+  compute_closure(source, list, true);
+  return first_answer<bool>(list, [&](DjVuPort &port) {
+    return port.notify_error(source, msg);
+  });
 }
 
 bool
 DjVuPortcaster::notify_status(const DjVuPort * source, const GUTF8String &msg)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list, true);
-   for(GPosition pos=list;pos;++pos)
-     if (list[pos]->notify_status(source, msg))
-       return 1;
-   return 0;
+  GPList<DjVuPort> list;
+  compute_closure(source, list, true);
+  return first_answer<bool>(list, [&](DjVuPort &port) {
+    return port.notify_status(source, msg);
+  });
 }
 
 void
 DjVuPortcaster::notify_redisplay(const DjVuImage * source)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list);
-   for(GPosition pos=list; pos; ++pos)
-     list[pos]->notify_redisplay(source);
+  GPList<DjVuPort> list;
+  compute_closure(source, list);
+  broadcast(list, [&](DjVuPort &port) { port.notify_redisplay(source); });
 }
 
 void
 DjVuPortcaster::notify_relayout(const DjVuImage * source)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list);
-   for(GPosition pos=list; pos; ++pos)
-     list[pos]->notify_relayout(source);
+  GPList<DjVuPort> list;
+  compute_closure(source, list);
+  broadcast(list, [&](DjVuPort &port) { port.notify_relayout(source); });
 }
 
 void
 DjVuPortcaster::notify_chunk_done(const DjVuPort * source, const GUTF8String &name)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list);
-   for(GPosition pos=list; pos; ++pos)
-     list[pos]->notify_chunk_done(source, name);
+  GPList<DjVuPort> list;
+  compute_closure(source, list);
+  broadcast(list, [&](DjVuPort &port) { port.notify_chunk_done(source, name); });
 }
 
 void
 DjVuPortcaster::notify_file_flags_changed(const DjVuFile * source,
 					  long set_mask, long clr_mask)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list);
-   for(GPosition pos=list; pos; ++pos)
-     list[pos]->notify_file_flags_changed(source, set_mask, clr_mask);
+  GPList<DjVuPort> list;
+  compute_closure(source, list);
+  broadcast(list, [&](DjVuPort &port) {
+    port.notify_file_flags_changed(source, set_mask, clr_mask);
+  });
 }
 
 void
 DjVuPortcaster::notify_doc_flags_changed(const DjVuDocument * source,
 					 long set_mask, long clr_mask)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list);
-   for(GPosition pos=list; pos; ++pos)
-     list[pos]->notify_doc_flags_changed(source, set_mask, clr_mask);
+  GPList<DjVuPort> list;
+  compute_closure(source, list);
+  broadcast(list, [&](DjVuPort &port) {
+    port.notify_doc_flags_changed(source, set_mask, clr_mask);
+  });
 }
 
 void
 DjVuPortcaster::notify_decode_progress(const DjVuPort * source, float done)
 {
-   GPList<DjVuPort> list;
-   compute_closure(source, list);
-   for(GPosition pos=list; pos; ++pos)
-     list[pos]->notify_decode_progress(source, done);
+  GPList<DjVuPort> list;
+  compute_closure(source, list);
+  broadcast(list, [&](DjVuPort &port) { port.notify_decode_progress(source, done); });
 }
 
 //****************************************************************************
@@ -745,8 +793,6 @@ DjVuSimplePort::request_data(const DjVuPort * source, const GURL & url)
   G_TRY {
     if (url.is_local_file_url())
     {
-//      GUTF8String fname=GOS::url_to_filename(url);
-//      if (GOS::basename(fname)=="-") fname="-";
       return DataPool::create(url);
     }
   } G_CATCH_ALL {} G_ENDCATCH;
@@ -783,21 +829,20 @@ DjVuSimplePort::notify_status(const DjVuPort * source, const GUTF8String &msg)
 bool
 DjVuMemoryPort::inherits(const GUTF8String &class_name) const
 {
-   return
-      (class_name == "DjVuMemoryPort") || DjVuPort::inherits(class_name);
+   return djvu_port_detail::matches(class_name, "DjVuMemoryPort");
 }
 #endif
 
 GP<DataPool>
 DjVuMemoryPort::request_data(const DjVuPort * source, const GURL & url)
 {
-  return lookup_pool(lock, map, url);
+  return lookup_pool(bindings, url);
 }
 
 void
 DjVuMemoryPort::add_data(const GURL & url, const GP<DataPool> & pool)
 {
-  set_binding(lock, map, url, pool);
+  store_pool(bindings, url, pool);
 }
 
 

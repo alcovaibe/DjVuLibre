@@ -181,8 +181,8 @@ class EventLog : public DjVuPort
 public:
   int layouts, repaints;
   EventLog() : layouts(0), repaints(0) {}
-  virtual void notify_relayout(const DjVuImage *) { ++layouts; }
-  virtual void notify_redisplay(const DjVuImage *) { ++repaints; }
+  void notify_relayout(const DjVuImage *) override { ++layouts; }
+  void notify_redisplay(const DjVuImage *) override { ++repaints; }
 };
 
 static void image_updates()
@@ -211,6 +211,18 @@ static void image_updates()
   doc->wait_for_complete_init();
   image = doc->get_page(0, true);
   check(!!image, "Document page decode");
+  // Check routing from the underlying file, including the first INFO
+  // on a new listener and disconnecting a destination between events.
+  GP<DjVuFile> source = image->get_djvu_file();
+  GP<DjVuImage> listener = DjVuImage::create(source);
+  GP<EventLog> events = new EventLog;
+  DjVuPortcaster *caster = DjVuPort::get_portcaster();
+  caster->add_route(listener, events);
+  caster->notify_chunk_done(source, "INFO");
+  caster->notify_chunk_done(source, "BM44");
+  caster->del_route(listener, events);
+  caster->notify_chunk_done(source, "PM44");
+  check(events->layouts == 1 && events->repaints == 1, "File to image event routing");
   GP<ByteStream> annotations = image->get_anno(), metadata = image->get_meta();
   check(annotations && metadata && !annotations->tell() && !metadata->tell() &&
         !image->get_text(), "Rewound page layers");
@@ -234,7 +246,7 @@ public:
   int count;
   long masks[3];
   DocumentLog() : count(0) {}
-  virtual void notify_doc_flags_changed(const DjVuDocument *, long added, long)
+  void notify_doc_flags_changed(const DjVuDocument *, long added, long) override
   {
     if (count < 3)
       masks[count] = added;

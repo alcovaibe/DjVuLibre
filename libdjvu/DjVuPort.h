@@ -315,8 +315,12 @@ public:
 	  be returning the #pool# */
    void		add_data(const GURL & url, const GP<DataPool> & pool);
 private:
-   GCriticalSection	lock;
-   GPMap<GURL, DataPool>map;
+   // Protect each URL binding through the lookup and acquisition of a GP.
+   struct Bindings
+   {
+      GCriticalSection lock;
+      GPMap<GURL, DataPool> map;
+   } bindings;
 };
 
 
@@ -474,12 +478,16 @@ public:
    virtual void		notify_decode_progress(const DjVuPort * source, float done);
 
 private:
-      // We use these 'void *' to minimize template instantiations.
    friend class DjVuPort;
-   GCriticalSection		map_lock;
-   GMap<const void *, void *>	route_map;	// GMap<DjVuPort *, GList<DjVuPort *> *>
-   GMap<const void *, void *>	cont_map;	// GMap<DjVuPort *, DjVuPort *>
-   GMap<GUTF8String, const void *>	a2p_map;	// GMap<GUTF8String, DjVuPort *>
+   // One lock guards registration, routing and aliases as a unit.
+   // Preserve the original storage types, order and offsets.
+   struct Registry
+   {
+      GCriticalSection lock;
+      GMap<const void *, void *> routes;  // source to destination list
+      GMap<const void *, void *> ports;   // reserved or constructed ports
+      GMap<GUTF8String, const void *> aliases;
+   } registry;
    void add_to_closure(GMap<const void*, void*> & set,
                        const DjVuPort *dst, int distance);
    void compute_closure(const DjVuPort *src, GPList<DjVuPort> &list,
@@ -487,25 +495,37 @@ private:
 };
 
 
+namespace djvu_port_detail {
+// Connections are directed from the object publishing events to the
+// listener. The registry owns neither endpoint.
+inline void subscribe(DjVuPort &listener, const DjVuPort *source)
+{
+   DjVuPort::get_portcaster()->add_route(source, &listener);
+}
+
+inline bool matches(const GUTF8String &name, const char *derived = nullptr)
+{
+   return (derived && name == derived) || name == "DjVuPort";
+}
+}
+
 inline bool
 DjVuPort::inherits(const GUTF8String &class_name) const
 {
-   return (class_name == "DjVuPort");
+   return djvu_port_detail::matches(class_name);
 }
 
 inline bool
 DjVuSimplePort::inherits(const GUTF8String &class_name) const
 {
-   return
-      (class_name == "DjVuSimplePort") || DjVuPort::inherits(class_name);
+   return djvu_port_detail::matches(class_name, "DjVuSimplePort");
 }
 
 #ifndef _WIN32
 inline bool
 DjVuMemoryPort::inherits(const GUTF8String &class_name) const
 {
-   return
-      (class_name == "DjVuMemoryPort") || DjVuPort::inherits(class_name);
+   return djvu_port_detail::matches(class_name, "DjVuMemoryPort");
 }
 #endif
 

@@ -99,7 +99,7 @@ void
 DjVuImage::connect(const GP<DjVuFile> & xfile)
 {
    file=xfile;
-   DjVuPort::get_portcaster()->add_route(file, this);
+   djvu_port_detail::subscribe(*this, file);
 }
 
 
@@ -363,32 +363,23 @@ DjVuImage::get_long_description() const
 
 // PM and BM chunks carry both geometry and pixels. Give the first
 // layout notification priority over a redisplay for the same chunk.
-namespace {
-enum ImageUpdate { NoUpdate, Relayout, Redisplay };
-}
-
-static ImageUpdate
-chunk_update(const GUTF8String &name, bool layout_sent)
+static void
+deliver_image_update(DjVuImage &image, const GUTF8String &name, bool &layout_sent)
 {
   const bool bitmap = !name.cmp("PM", 2) || !name.cmp("BM", 2);
   if (!layout_sent && (bitmap || !name.cmp("INFO", 4)))
-    return Relayout;
-  if (bitmap || !name.cmp("S", 1) || !name.cmp("BG", 2) || !name.cmp("FG", 2))
-    return Redisplay;
-  return NoUpdate;
+    {
+      DjVuPort::get_portcaster()->notify_relayout(&image);
+      layout_sent = true;
+    }
+  else if (bitmap || !name.cmp("S", 1) || !name.cmp("BG", 2) || !name.cmp("FG", 2))
+    DjVuPort::get_portcaster()->notify_redisplay(&image);
 }
 
 void
 DjVuImage::notify_chunk_done(const DjVuPort *, const GUTF8String &name)
 {
-  const ImageUpdate update = chunk_update(name, relayout_sent);
-  if (update == Relayout)
-    {
-      DjVuPort::get_portcaster()->notify_relayout(this);
-      relayout_sent = true;
-    }
-  else if (update == Redisplay)
-    DjVuPort::get_portcaster()->notify_redisplay(this);
+  deliver_image_update(*this, name, relayout_sent);
 }
 
 
