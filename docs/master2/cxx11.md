@@ -269,7 +269,7 @@ handwritten instructions. On other targets the compiler emits the
 original member calls. Keep that fallback unless the target calling
 convention and old client binaries have been checked.
 
-The shared-library `--layout` check above now compiles two extra programs
+The shared-library `--layout` check above compiles three extra programs
 against the original source tree and links each once against the old
 library. Use the original C++98 tree for the first layout argument.
 The test checks the unresolved references with `nm`, confirms the loaded
@@ -283,6 +283,27 @@ library with `ldd`, then runs each program against both installations.
   four chroma modes, with and without a mask. Each run compares the
   encoded bytes and rendered pixels. The two outputs matched across
   all eight calls, totaling 1,800 bytes per library.
+
+### Legacy annotation calls
+
+At `76764cb` ten private methods in `DjVuANT` mentioned `GLParser`.
+Old programs can import those methods even though the parser itself
+is defined in [DjVuAnno.cpp](../../libdjvu/DjVuAnno.cpp). New reads
+use the same decoder for a fresh annotation and a merge.
+
+On the Linux x86-64 ABI selected above, the nine static methods retain
+their original parameter and result types. This lets the compiler
+handle caller-provided storage for lists, maps and strings. The remaining
+method, `decode(GLParser &)`, returns void and receives the annotation
+object first. The same source keeps ordinary member definitions on
+other targets. No data member or virtual function changed.
+
+The [ABI test](../../tests/master2/abi-check.py) extracts the old parser
+declaration and compiles a C++98 caller with the old annotation header.
+The test requires all ten imports, calls every accessor, removes two zoom
+records and checks the resulting default. It runs the same executable
+against both libraries and compares the serialized annotation. This
+covers the calling convention as well as the exported names.
 
 ## Results on 30 December 2026
 

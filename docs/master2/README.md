@@ -187,6 +187,12 @@ the [inline functions](cxx11.md#miniexp-integer-compatibility) to get the fix.
 
 ## Local static analysis
 
+The [thirteenth dependency review](dependencies.md#thirteenth-pass-after-76764cb)
+covers all five types that had twelve dependencies. `DjVuANT` and
+`GUTF8String` each fell to eleven. All 25 findings remain open.
+See the [old annotation caller](cxx11.md#legacy-annotation-calls)
+and [regressions for IFF, XML and C messages](dependencies.md#preserving-exposed-types).
+
 The [twelfth dependency review](dependencies.md#twelfth-pass-after-8729e8a)
 covers the four classes that had eleven dependencies. The Linux x86-64
 run went from 27 to 25 findings. See the [old binary tests](cxx11.md#legacy-zone-and-pixmap-calls)

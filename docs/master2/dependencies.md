@@ -2,6 +2,134 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Thirteenth pass after 76764cb
+
+The starting point is [76764cb](https://github.com/alcovaibe/DjVuLibre/commit/76764cb92b7972179e2f4f3f310c2f634acb0ac3).
+While the checks ran, [57d4fb7](https://github.com/alcovaibe/DjVuLibre/commit/57d4fb72be00e6b907020e2bf4d17a0b827c41a5)
+added the Windows build matrix and distribution entries. It changed
+neither library nor tool sources. The final build includes that commit.
+The [same five queries](../../tests/master2/quality.qls) ran on both
+Linux x86-64 builds with CodeQL CLI 2.27.7, C++ queries 1.10.2 and
+GCC 14.2 in C++11 mode. All **25 findings remain open**. The rule
+`cpp/architecture/classes-with-many-dependencies` reports a type above
+ten source dependencies. The sum for the same 25 types fell from
+**496 to 494**. The other 23 findings kept their previous counts. The query suite and threshold
+are unchanged and no finding was suppressed.
+
+| Type with 12 dependencies at the start | Before | After | Remaining connections |
+| --- | ---: | ---: | --- |
+| `DjVuANT` | 12 | 11 | Public map, list, text and stream types, factory and base |
+| `GUTF8String` | 12 | 11 | String conversions, mapping and decoder state in the interface |
+| `GIFFManager` | 12 | 12 | Array and stream overloads, chunk handles, names, factory and base |
+| `lt_XMLParser` | 12 | 12 | Eleven in declarations and the concrete parser in the factory |
+| `ddjvu_message_s` | 12 | 12 | Union itself and eleven named alternatives in the installed C header |
+
+CodeQL counts a template and its specialization separately. For example,
+the array overload alone mentions both `TArray<TYPE>` and `TArray<char>`.
+Even a different implementation of the XML factory would still leave
+eleven dependencies. Further work on these five types needs to account
+for existing member pointers, inline callers, virtual functions and
+direct access to data members.
+
+### Reading annotations and text
+
+* [DjVuAnno.cpp](../../libdjvu/DjVuAnno.cpp) decodes the top-level list
+  in one pass instead of searching it separately for eight fields.
+  The parser owns the nodes until the last background, zoom, mode and
+  alignment records have been converted. A malformed final scalar resets
+  that option. Each alignment axis has its own fallback. Links and
+  metadata accumulate in order, and the first usable XMP string wins
+  even if empty. Merge still parses the existing and incoming bytes
+  separately. [Mixed records](../../tests/master2/lizard-text.cpp) test
+  these choices and reuse the object for a fresh empty decode. The
+  [legacy adapters](cxx11.md#legacy-annotation-calls) preserve ten
+  previously exported methods on Linux x86-64. Other targets keep the
+  original member declarations and can report a different count.
+* [GString.cpp](../../libdjvu/GString.cpp) shares UTF-8 slicing,
+  concatenation and formatting across value constructors and operators.
+  Appending a byte no longer needs a temporary string representation.
+  The abstract representation supplies decoder state by virtual dispatch.
+  A partial character can exist even when the visible string is empty.
+  [The Unicode test](../../tests/master2/switch-unicode.cpp) resumes
+  UTF-16 after copying a partial string and releasing the owners.
+  It also checks negative lengths, appending an aliased range, NUL,
+  numeric conversion and UTF-16 and UTF-32 input.
+
+### Preserving exposed types
+
+* [GIFFManager.cpp](../../libdjvu/GIFFManager.cpp) now uses the first
+  logical byte of a nonempty array for both file input and payload
+  output. The old pointer conversion addressed index zero. The
+  [regression](../../tests/master2/iff-manager.cpp) failed on the old
+  library when writing bytes at indices 2 through 4. A separate read
+  starting at index −2 also failed. Tests cover both directions, empty
+  arrays, and resuming a caller-owned stream after a nested FORM.
+* [XMLParser.cpp](../../libdjvu/XMLParser.cpp) separates OCR registration
+  from handling a request. Each request copies the callback and its
+  argument under one lock, then releases the lock before creating an
+  image or calling user code. No image is created without a handler.
+  Callers own the argument until outstanding calls finish. The
+  [XML session test](../../tests/master2/xml-session.cpp) replaces the
+  callback from a second thread during a request, verifies the next
+  call uses the replacement, then disables OCR for two existing sessions.
+* [ddjvuapi.cpp](../../libdjvu/ddjvuapi.cpp) shares one queue reader
+  between peek and wait. Marking a job as released and removing its
+  undelivered messages use the same monitor as publication. A borrowed
+  message retains its text until pop, with all matching origin pointers
+  cleared. The [C client](../../tests/master2/print-options.c) checks
+  both forms of the message header and the order of pending messages
+  for a different document in the same context.
+
+### Verification against 76764cb
+
+* Full and minimal builds passed `make check` before and after the
+  changes, with 81 and 74 PASS lines respectively. Installed smoke
+  tests passed 20 and 16 groups. The [build guide](README.md) lists
+  the test commands. Run the XML regression with `--build` for the
+  session test and the shared [ABI check](cxx11.md#legacy-annotation-calls)
+  with `--layout` and the original C++98 sources for the old calls.
+* The two installed headers, SONAME, 2,865 dynamic and 2,868 distinct
+  static symbol names and types matched. C++11 and C++17 checks covered
+  76 virtual tables, 285 original layouts and 16 storage layouts.
+  Checks also covered 38 headers, 68 protected paths and 231 fields in
+  23 types. A C++98 client called all ten annotation entry points using
+  the original declarations and produced identical bytes.
+* Additional local comparisons matched 60,480 combinations of annotation
+  output options and 12,000 decode and merge operations. The output
+  test and a 65,098-byte UTF-8 comparison each matched in eight
+  combinations of C++11 or C++17, old or new headers, and old or new
+  shared libraries.
+  The five changed library objects retained their global symbol sets
+  when compiled without namespaces.
+* LLVM-MinGW cross-builds produced the DLL, 17 tools and a C client for
+  x86, x64 and ARM64. Each resolved 281 imports. The export sets matched
+  at 3,052, 3,053 and 3,052 names respectively. Field offsets and sizes
+  matched on all three targets.
+* Native [MSVC core builds](windows-build.md) passed for x86, x64
+  and ARM64 in Debug and Release, both [before the library changes](https://github.com/alcovaibe/DjVuLibre/actions/runs/53042454869)
+  and [at 2871c6d](https://github.com/alcovaibe/DjVuLibre/actions/runs/53044068179).
+  Each ran the C11 reader and a lossless PBM round trip. Comparing
+  `dumpbin /exports` reports by architecture and configuration gave
+  identical names and ordinals for all six pairs, with 1,794 entries
+  in each Debug DLL and 1,793 in each Release DLL. These native tests
+  cover the core without optional JPEG and TIFF libraries.
+* Clang-tidy passed for 80 production units, ten changed C and C++ units
+  including tests, and C++11 and C++17 header probes. ShellCheck passed
+  for five scripts. Lizard reported a maximum complexity of 15 across
+  4,472 production functions.
+* Automake `distcheck` passed. The gzip, bzip2 and xz archives had
+  identical contents with 495 files each, including 472 tracked files.
+* Both profiles passed with fatal UBSan diagnostics. Rendered pixels,
+  extracted text and XML matched for 219 pages in six documents.
+  CLI, document, annotation and XML regressions passed, with two
+  optional codec checks skipped in the minimal profile. All 14
+  [benchmark operations](#measuring-the-cost-of-each-operation)
+  matched in result, allocation count and requested bytes.
+* The upstream 3.5.30.1 comparison passed for 16 C layouts, 152 C
+  definitions and 25 C++ MiniExp definitions. The same 90 historical
+  differences outside that installed interface remain. See the
+  [scope of the comparison](cxx11.md#limits-of-the-upstream-comparison).
+
 ## Twelfth pass after 8729e8a
 
 The starting point is [8729e8a](https://github.com/alcovaibe/DjVuLibre/commit/8729e8a16f2b7fbf57b0a9bdd27fb356fe15ab25).
