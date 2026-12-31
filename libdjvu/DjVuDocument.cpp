@@ -161,6 +161,25 @@ connect_document(DjVuDocument *document, GP<DjVuPort> &port,
   return caster;
 }
 
+// Transfer a reference to the worker before it can start. On launch
+// failure, keep the document alive until both sets of waiters can wake.
+template<class Worker>
+static void
+launch_initialization(Worker &worker, DjVuDocument *document, void (*run)(void *),
+                      GSafeFlags &state, GSafeFlags &flags)
+{
+  state=DjVuDocument::STARTED;
+  worker.life_saver=document;
+  if (worker.thread.create(run, document) != 0)
+    {
+      GP<DjVuDocument> keep_alive=document;
+      worker.life_saver=0;
+      flags|=DjVuDocument::DOC_INIT_FAILED;
+      state|=DjVuDocument::FINISHED;
+      G_THROW("DjVuDocument: cannot create initialization thread");
+    }
+}
+
 void
 DjVuDocument::start_init(
   const GURL & url, GP<DjVuPort> xport, DjVuFileCache * xcache)
@@ -210,17 +229,7 @@ DjVuDocument::start_init(
       // Now we say it is ready
    init_started=true;
 
-   init_thread_flags=STARTED;
-   worker.life_saver=this;
-   if (worker.thread.create(static_init_thread, this) != 0)
-     {
-       // Otherwise wait_for_complete_init() would hang
-       GP<DjVuDocument> life_saver=this;
-       worker.life_saver=0;
-       flags |= DOC_INIT_FAILED;
-       init_thread_flags |= FINISHED;
-       G_THROW("DjVuDocument: cannot create initialization thread");
-     }
+   launch_initialization(worker, this, static_init_thread, init_thread_flags, flags);
 }
 
 // A file can keep itself alive until its decoding thread exits.
@@ -442,6 +451,29 @@ single_page_directory(const GURL &url, bool bundled, const GUTF8String &first_pa
   return nav;
 }
 
+// A type notification may itself request a page. Publish each directory
+// only after installing the data required to resolve those requests.
+template<class Legacy, class Publish>
+static void
+read_document_directories(DataPool &pool, int &type, GP<DjVmDir> &directory,
+                          GP<DjVmNav> &outline, Legacy &legacy, Publish publish)
+{
+  DocumentHeader header;
+  type=read_document_header(header, pool, directory);
+  if (type==DjVuDocument::BUNDLED || type==DjVuDocument::INDIRECT)
+    {
+      publish(DjVuDocument::DOC_TYPE_KNOWN | DjVuDocument::DOC_DIR_KNOWN);
+      read_document_outline(header, outline);
+      return;
+    }
+  publish(DjVuDocument::DOC_TYPE_KNOWN);
+  if (type==DjVuDocument::OLD_BUNDLED)
+    {
+      read_legacy_directory(header, legacy.directory, legacy.first_page_name);
+      publish(DjVuDocument::DOC_DIR_KNOWN);
+    }
+}
+
 void
 DjVuDocument::init_thread(void)
 {
@@ -449,23 +481,13 @@ DjVuDocument::init_thread(void)
    DEBUG_MAKE_INDENT(3);
 
    DjVuPortcaster *pcaster=get_portcaster();
-   DocumentHeader header;
-   properties.type=read_document_header(header, *init_data_pool, djvm_dir);
-   const bool modern=(properties.type==BUNDLED || properties.type==INDIRECT);
-   const int known=modern ? DOC_TYPE_KNOWN | DOC_DIR_KNOWN : DOC_TYPE_KNOWN;
-   flags|=known;
-   pcaster->notify_doc_flags_changed(this, known, 0);
-   check_unnamed_files();
-
-   if (modern)
-     read_document_outline(header, djvm_nav);
-   else if (properties.type==OLD_BUNDLED)
-     {
-       read_legacy_directory(header, legacy.directory, legacy.first_page_name);
-       flags|=DOC_DIR_KNOWN;
-       pcaster->notify_doc_flags_changed(this, DOC_DIR_KNOWN, 0);
-       check_unnamed_files();
-     }
+   const auto publish=[this,pcaster](int changed) {
+     flags|=changed;
+     pcaster->notify_doc_flags_changed(this, changed, 0);
+     check_unnamed_files();
+   };
+   read_document_directories(*init_data_pool, properties.type, djvm_dir,
+                             djvm_nav, legacy, publish);
 
    if (properties.type==OLD_BUNDLED || properties.type==SINGLE_PAGE)
      {
@@ -478,14 +500,10 @@ DjVuDocument::init_thread(void)
                                                  legacy.first_page_name);
        else if (properties.type==SINGLE_PAGE)
          properties.type=OLD_INDEXED;
-       flags|=DOC_NDIR_KNOWN;
-       pcaster->notify_doc_flags_changed(this, DOC_NDIR_KNOWN, 0);
-       check_unnamed_files();
+       publish(DOC_NDIR_KNOWN);
      }
-   
-   flags |= DOC_INIT_OK;
-   pcaster->notify_doc_flags_changed(this, DOC_INIT_OK, 0);
-   check_unnamed_files();
+
+   publish(DOC_INIT_OK);
    init_thread_flags|=FINISHED;
    DEBUG_MSG("DOCUMENT IS FULLY INITIALIZED now: doc_type='" <<
 	     (properties.type==BUNDLED ? "BUNDLED" :
@@ -817,7 +835,7 @@ DjVuDocument::page_to_url(int page_num) const
 	    if (page_num<0) 
               page_num=0;
 	    if (page_num==0 && (flags & DOC_DIR_KNOWN))
-              url=GURL::UTF8(legacy.first_page_name,init_url);
+              url=component_url(legacy.first_page_name, init_url, true);
 	    else if (flags & DOC_NDIR_KNOWN)
               url=legacy.navigation->page_to_url(page_num);
 	    break;
@@ -1026,7 +1044,7 @@ DjVuDocument::invent_url(const GUTF8String &name) const
 {
    GUTF8String buffer;
    buffer.format("djvufileurl://%p/%s", this, (const char *)name);
-   return GURL::UTF8(buffer);
+   return GURL(buffer);
 }
 
 GP<DjVuFile>
@@ -1889,34 +1907,41 @@ xml_page_info(const GP<DjVuFile> &file)
   G_ENDCATCH;
 }
 
+// Keep the metadata-only path and its decoder fallback together. The
+// document supplies the private page writer without exposing it as API.
+template<class PageWriter>
+static void
+write_xml_page(const DjVuDocument &document, int page, ByteStream &out,
+               int flags, PageWriter write)
+{
+  const GP<DjVuFile> file=document.get_djvu_file(page);
+  const GP<DjVuInfo> info=xml_page_info(file);
+  if (info)
+    {
+      const GP<DjVuImage> image=DjVuImage::create(file);
+      ((*image).*write)(out, document.get_init_url(), flags, info,
+                       info->orientation, "image/x.djvu");
+      return;
+    }
+  const GP<DjVuImage> image=document.get_page(page, true);
+  if (!image)
+    G_THROW( ERR_MSG("DjVuToText.decode_failed") );
+  image->writeXML(out, document.get_init_url(), flags);
+}
+
 void
 DjVuDocument::writeDjVuXML(const GP<ByteStream> &gstr_out,
                            int flags, int page) const
 {
-  ByteStream &str_out=*gstr_out;
-  str_out.writestring(
-    prolog+get_init_url().get_string().toEscaped()+start_xml);
+  ByteStream &out=*gstr_out;
+  out.writestring(prolog+get_init_url().get_string().toEscaped()+start_xml);
   const int pages=wait_get_pages_num();
-  int pstart = (page < 0) ? 0 : page;
-  int pend = (page < 0) ? pages : page+1;
-  for(int page_num=pstart; page_num<pend; ++page_num)
-  {
-    const GP<DjVuFile> file(get_djvu_file(page_num));
-    const GP<DjVuInfo> info(xml_page_info(file));
-    if (info)
-    {
-      const GP<DjVuImage> image(DjVuImage::create(file));
-      image->writeXMLPage(str_out,get_init_url(),flags,info,info->orientation,"image/x.djvu");
-    }
-    else
-    {
-      const GP<DjVuImage> image(get_page(page_num,true));
-      if (!image)
-        G_THROW( ERR_MSG("DjVuToText.decode_failed") );
-      image->writeXML(str_out,get_init_url(),flags);
-    }
-  }
-  str_out.writestring(GUTF8String(end_xml));
+  if (page>=0)
+    write_xml_page(*this, page, out, flags, &DjVuImage::writeXMLPage);
+  else
+    for (int i=0; i<pages; ++i)
+      write_xml_page(*this, i, out, flags, &DjVuImage::writeXMLPage);
+  out.writestring(GUTF8String(end_xml));
 }
 
 

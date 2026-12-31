@@ -15,6 +15,7 @@
 #include "GBitmap.h"
 #include "IW44Image.h"
 #include "IFFByteStream.h"
+#include <limits.h>
 #include <stdio.h>
 
 static void check(bool ok, const char *why)
@@ -272,6 +273,60 @@ static void initialization(const char *path)
   puts("PASS document initialization order for single and bundled pages");
 }
 
+static GUTF8String export_xml(const DjVuDocument &doc, int page, int flags = 0)
+{
+  GP<ByteStream> out = ByteStream::create();
+  doc.writeDjVuXML(out, flags, page);
+  out->seek(0);
+  return out->getAsUTF8();
+}
+
+static bool rejects_page(const DjVuDocument &doc, int page)
+{
+  G_TRY
+    {
+      export_xml(doc, page);
+    }
+  G_CATCH(ex)
+    {
+      return !ex.cmp_cause(ERR_MSG("DjVuDocument.big_num"));
+    }
+  G_ENDCATCH;
+  return false;
+}
+
+static void xml_pages(const char *path)
+{
+  GP<DjVuDocument> single = DjVuDocument::create(page_stream(true));
+  single->wait_for_complete_init();
+  GP<DjVuFile> file = single->get_djvu_file(0);
+  const GUTF8String first = export_xml(*single, 0);
+  check(first == export_xml(*single, -1) && first.search("height=\"29\" width=\"47\"") >= 0 &&
+        first.search("<title>test</title>") >= 0, "Single page XML geometry and metadata");
+  check(!file->info && !file->is_decode_ok(), "XML selection started the page decoder");
+  const GUTF8String plain = export_xml(*single, 0, DjVuImage::NOMETA | DjVuImage::NOMAP);
+  check(plain.search("usemap=") < 0 && plain.search("<title>") < 0, "XML layer selection");
+  GP<DjVuImage> decoded = single->get_page(0, true);
+  check(decoded && file->is_decode_ok() && first == export_xml(*single, 0),
+        "Identical XML after decoding");
+  check(rejects_page(*single, 1) && rejects_page(*single, INT_MAX), "Out of range XML page");
+
+  GP<DjVuDocument> book = DjVuDocument::create_wait(GURL::Filename::UTF8(path));
+  const GUTF8String all = export_xml(*book, -1);
+  const GUTF8String begin("<BODY>\n"), end("</BODY>");
+  GUTF8String combined;
+  for (int i = 0; i < 2; ++i)
+    {
+      const GUTF8String one = export_xml(*book, i);
+      const int start = one.search(begin) + begin.length();
+      const int stop = one.search(end);
+      check(start >= (int)begin.length() && stop > start, "Missing XML body");
+      combined += GUTF8String(one, start, stop - start);
+    }
+  check(all.search(begin + combined + end) >= 0, "Two-page XML order");
+  puts("PASS XML selection, metadata, decoding and page order");
+}
+
 struct PrintLog
 {
   int count;
@@ -321,6 +376,7 @@ int main(int argc, char **argv)
   G_TRY
     {
       initialization(argv[1]);
+      xml_pages(argv[1]);
       chunks();
       layer_round_trip();
       file_paths();
