@@ -84,6 +84,15 @@ retain their original roles. No installed C declaration changed.
   `csepdjvu` decodes each PostScript string after reconstructing the
   escaped bytes. Binary masks and image data never enter the decoder.
 
+The wide `GStringRep::substr` overloads take an exclusive end index
+in input units. The regular UTF-16 and UTF-32 constructors pass a zero
+start and a unit count. For a nonnegative bound the buffer need not
+have a trailing zero. An unfinished pair at that boundary stops the
+legacy conversion. Use the streaming decoder above for fragmented
+input. `getbuf` detaches a writable copy before returning its address.
+The XML parser associates text after a tag with the last child seen,
+preserving the order of mixed content across a write and read.
+
 ## Regression checks
 
 Run `make check` in both [native build profiles](README.md). The tests

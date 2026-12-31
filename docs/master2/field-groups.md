@@ -1,6 +1,6 @@
 # Grouping related fields on master2
 
-30 December 2026 · [Build guide](README.md) · [Starting revision ec464d8](https://github.com/alcovaibe/DjVuLibre/commit/ec464d858c42f09eee99ed77cb991b0e635c9014)
+31 December 2026 · [Build guide](README.md) · [Starting revision ec464d8](https://github.com/alcovaibe/DjVuLibre/commit/ec464d858c42f09eee99ed77cb991b0e635c9014)
 
 CodeQL reported seven types with more than 15 direct fields in the
 full Linux build. The recommendations concern how state is organized.
@@ -25,7 +25,7 @@ pages. The adjustment is in thousandths of a point. The test checks
 defaults, independent copies, signed alignment, ignored negative
 settings and rounding on either side of half a point.
 
-## DataPool · 19 to 15
+## DataPool · 19 to 15, then 12
 
 `read_state` distinguishes EOF, a request to stop every reader and a
 request to stop only blocked readers. `range` records the sequential
@@ -115,8 +115,8 @@ members. The installed C headers require no migration.
 
 Run the following on Linux with GCC for each configured build. The
 probe compiles two small executables with the same configuration. It
-compares 194 member offsets and sizes and checks the size and alignment
-of thirteen types and the derived editor. The [fifth dependency review](dependencies.md#fifth-pass-after-aeb6b0d)
+compares 210 member offsets and sizes and checks the size and alignment
+of seventeen types and the derived editor. The [fifth dependency review](dependencies.md#fifth-pass-after-aeb6b0d)
 added nine checks to the original 158. They cover the bookmark lock
 and list in `DjVmNav`, five fields in `DjVuNavDir` including both page
 lookups, and both file indexes in `DjVmDir0`. The
@@ -124,8 +124,19 @@ lookups, and both file indexes in `DjVmDir0`. The
 checks. They cover the two polygon axes and three scalar fields in
 `GMapPoly`, five dictionary fields, four JB2 image fields and the
 thirteen MMR fields, including both scanline buffers and the bit input.
-These private storage
-changes leave the 68 protected paths above intact. Private access is
+The [seventh review](dependencies.md#seventh-pass-after-3f9930c) adds
+16 fields in four types. The five reader and trigger fields of `DataPool`
+were already covered. The new paths are listed below.
+
+| Type | In-place storage | Members checked in the type |
+| --- | --- | ---: |
+| `DataPool` | `readers.list`, `readers.lock`, `triggers.list`, `triggers.lock`, `triggers.callback_lock` | 19 |
+| `DjVuMemoryPort` | `bindings.lock`, `bindings.map` | 2 |
+| `DjVuPortcaster` | `registry.lock`, `registry.routes`, `registry.ports`, `registry.aliases` | 4 |
+| `DjVmDir` | `indexes.pages`, `indexes.by_name`, `indexes.by_id`, existing lock and file list | 5 |
+| `DjVuPalette` | `hist.entries` and `pmap.entries` plus existing color data, mask and palette | 5 |
+
+These private storage changes leave the 68 protected paths above intact. Private access is
 enabled only for the offset probes.
 
 ```sh

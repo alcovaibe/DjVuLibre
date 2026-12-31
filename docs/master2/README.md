@@ -184,10 +184,16 @@ It executes the existing native regression checks without changing the shipped l
 
 ## Local static analysis
 
+The [seventh dependency review](dependencies.md#seventh-pass-after-3f9930c)
+tracks all 30 remaining locations from 3f9930c. Three reached ten or
+fewer dependencies and 17 others improved. All 27 open locations exceed
+ten in their declarations. The report lists the mandatory regressions,
+header probes, ABI checks and cross-build results.
+
 The [sixth dependency review](dependencies.md#sixth-pass-after-1db94a1)
 measures the 13 closest partial reductions. Four reached ten dependencies
 or fewer, eight improved and one kept the same count. The full quality
-suite reports 30 locations. See the [UTF-8 migration tests](encoding.md#regression-checks)
+suite reported 30 locations at that revision. See the [UTF-8 migration tests](encoding.md#regression-checks)
 when comparing older OCR and XML output.
 
 The [fifth dependency review](dependencies.md#fifth-pass-after-aeb6b0d)
