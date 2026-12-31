@@ -205,13 +205,57 @@ public:
   void decode(GP<ByteStream> bs);
 
 private:
+  // Both maps are transient. Keep each owner the size of the original
+  // pointer so that previously compiled inline accessors still agree.
+  struct ColorMap
+  {
+    GMap<int,int> *entries;
+    ColorMap() : entries(nullptr) {}
+    ColorMap(const ColorMap &) = delete;
+    ColorMap &operator=(const ColorMap &) = delete;
+#if defined(__GNUC__) || defined(__clang__)
+    // Keep this private destructor out of the library export table.
+    __attribute__((always_inline))
+#endif
+    ~ColorMap() { delete entries; }
+
+    void clear()
+    {
+      delete entries;
+      entries = nullptr;
+    }
+    void initialize()
+    {
+      if (!entries)
+        entries = new GMap<int,int>;
+    }
+    bool needs_reduction() const
+    {
+      return !entries || entries->size() >= 0x4000;
+    }
+    void add(int key, int weight)
+    {
+      (*entries)[key] += weight;
+    }
+    void cache(int key, int index)
+    {
+      if (entries && entries->size() < 0x8000)
+        (*entries)[key] = index;
+    }
+    int lookup(int key) const
+    {
+      GPosition p = entries->contains(key);
+      return p ? (*entries)[p] : -1;
+    }
+  };
+
   // Histogram
   int mask;
-  GMap<int,int> *hist;
+  ColorMap hist;
   // Quantization data
   struct PColor { unsigned char p[4]; };
   GTArray<PColor> palette;
-  GMap<int,int> *pmap;
+  ColorMap pmap;
   // Helpers
   void allocate_hist();
   void allocate_pmap();
@@ -234,8 +278,7 @@ private: // dummy functions
 inline void 
 DjVuPalette::histogram_clear()
 {
-  delete hist;
-  hist = 0;
+  hist.clear();
   mask = 0;
 }
 
@@ -244,10 +287,10 @@ DjVuPalette::histogram_add(const unsigned char *bgr, int weight)
 {
   if (weight > 0)
     {
-      if (!hist || hist->size()>=0x4000) 
+      if (hist.needs_reduction())
         allocate_hist();
       int key = (bgr[0]<<16)|(bgr[1]<<8)|(bgr[2])|(mask);
-      (*hist)[key] += weight;
+      hist.add(key, weight);
     }
 }  
 
@@ -265,10 +308,10 @@ DjVuPalette::histogram_norm_and_add(const int *bgr, int weight)
       int p0 = bgr[0]/weight; if (p0>255) p0=255;
       int p1 = bgr[1]/weight; if (p1>255) p1=255;
       int p2 = bgr[2]/weight; if (p2>255) p2=255;
-      if (!hist || hist->size()>=0x4000) 
+      if (hist.needs_reduction())
         allocate_hist();
       int key = (p0<<16)|(p1<<8)|(p2)|(mask);
-      (*hist)[key] += weight;
+      hist.add(key, weight);
     }
 }
 
@@ -281,12 +324,12 @@ DjVuPalette::size() const
 inline int 
 DjVuPalette::color_to_index(const unsigned char *bgr)
 {
-  if (! pmap)
+  if (!pmap.entries)
     allocate_pmap();
   int key = (bgr[0]<<16)|(bgr[1]<<8)|(bgr[2]);
-  GPosition p = pmap->contains(key);
-  if ( p)
-    return (*pmap)[p];
+  const int index = pmap.lookup(key);
+  if (index >= 0)
+    return index;
   return color_to_index_slow(bgr);
 }
 

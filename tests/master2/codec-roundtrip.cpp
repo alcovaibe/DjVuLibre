@@ -226,6 +226,64 @@ void palette_indices()
     }
 }
 
+void palette_reuse()
+{
+  // Exercise the same lookup key across replacement, correction and assignment.
+  const unsigned char original[] = {255,255,255, 0,0,0};
+  const unsigned char tones[] = {64,64,64, 196,196,196};
+  GP<DjVuPalette> pal = DjVuPalette::create();
+  pal->decode_rgb_entries(*ByteStream::create(original, sizeof(original)), 2);
+  check(pal->color_to_index(GPixel::BLACK) == 1, "Initial palette lookup");
+  pal->decode_rgb_entries(*ByteStream::create(tones, sizeof(tones)), 2);
+  check(pal->color_to_index(GPixel::BLACK) == 0, "Lookup after RGB replacement");
+  const unsigned char gray[] = {148,148,148};
+  check(pal->color_to_index(gray) == 1, "Initial gray lookup");
+  pal->color_correct(2.0);
+  check(pal->color_to_index(gray) == 0, "Lookup after gamma correction");
+
+  GP<DjVuPalette> other = DjVuPalette::create();
+  other->decode_rgb_entries(*ByteStream::create(original, sizeof(original)), 2);
+  GP<ByteStream> colors = ByteStream::create();
+  other->encode(colors);
+  colors->seek(0);
+  pal->colordata.resize(0, 0);
+  pal->colordata[0] = 0;
+  pal->decode(colors);
+  check(!pal->colordata.size(), "Full decode without indices resets old sequence");
+
+  pal->histogram_add(GPixel::GREEN, 7);
+  check(pal->color_to_index(GPixel::BLACK) == 1, "Repopulate color cache");
+  other->decode_rgb_entries(*ByteStream::create(tones, sizeof(tones)), 2);
+  *pal = *other;
+  check(pal->color_to_index(GPixel::BLACK) == 0, "Lookup after assignment");
+  pal->histogram_add(GPixel::RED, 2);
+  pal->compute_palette(2);
+  GPixel actual;
+  pal->index_to_color(0, actual);
+  check(pal->size() == 1 && actual == GPixel::RED, "Fresh histogram after assignment");
+
+  bool truncated = false;
+  try { pal->decode_rgb_entries(*ByteStream::create(tones, sizeof(tones)-1), 2); }
+  catch (const GException &) { truncated = true; }
+  check(truncated, "Short RGB palette entry");
+  pal->index_to_color(0, actual);
+  check(pal->size() == 1 && actual == GPixel::RED, "Incomplete RGB input keeps palette");
+
+  // Exactly 16K distinct colors trigger coarsening on the next insertion.
+  // The merged bins retain every sample weight and set the low bit of each channel.
+  pal->histogram_clear();
+  for (int i = 0; i < 0x4000; ++i)
+    {
+      const unsigned char color[] = {0, static_cast<unsigned char>(i >> 8),
+                                     static_cast<unsigned char>(i)};
+      pal->histogram_add(color, 1);
+    }
+  pal->histogram_add(GPixel::RED, 0x8000);
+  pal->compute_palette(1);
+  pal->index_to_color(0, actual);
+  check(actual.b == 1 && actual.g == 11 && actual.r == 212, "Merged histogram weights");
+}
+
 void check_tile_crop(const JB2Image &image)
 {
   GP<GBitmap> full = image.get_bitmap(2, 4);
@@ -604,6 +662,7 @@ int main()
       mmr_tiles();
       bitmap_formats();
       palette_indices();
+      palette_reuse();
       encoder_state(false);
       encoder_state(true);
       pixmap();

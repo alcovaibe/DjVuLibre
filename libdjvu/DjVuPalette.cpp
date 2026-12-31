@@ -64,6 +64,7 @@
 #include "ByteStream.h"
 #include "BSByteStream.h"
 #include "DjVuPalette.h"
+#include <utility>
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -109,24 +110,19 @@ fmin(float a, float b)
 
 
 DjVuPalette::DjVuPalette()
-  : mask(0), hist(0), pmap(0)
+  : mask(0)
 {
 }
 
-DjVuPalette::~DjVuPalette()
-{
-  delete hist;
-  delete pmap;
-}
+DjVuPalette::~DjVuPalette() = default;
 
 DjVuPalette& 
 DjVuPalette::operator=(const DjVuPalette &ref)
 {
   if (this != &ref)
     {
-      delete hist;
-      delete pmap;
-      mask = 0;
+      histogram_clear();
+      pmap.clear();
       palette = ref.palette;
       colordata = ref.colordata;
     }
@@ -134,7 +130,7 @@ DjVuPalette::operator=(const DjVuPalette &ref)
 }
 
 DjVuPalette::DjVuPalette(const DjVuPalette &ref)
-  : mask(0), hist(0), pmap(0)
+  : mask(0)
 {
   this->operator=(ref);
 }
@@ -143,27 +139,30 @@ DjVuPalette::DjVuPalette(const DjVuPalette &ref)
 
 // -------- HISTOGRAM ALLOCATION
 
+// Merge adjacent color bins without invalidating the old histogram if
+// allocating a bucket fails. The mask and entries must change together.
+static void
+merge_bins(const GMap<int,int> &source, GMap<int,int> &dest, int mask)
+{
+  for (GPosition p = source; p; ++p)
+    dest[source.key(p) | mask] += source[p];
+}
+
 void
 DjVuPalette::allocate_hist()
 {
-  if (! hist)
+  if (!hist.entries)
     {
-      hist = new GMap<int,int>;
+      hist.initialize();
       mask = 0;
+      return;
     }
-  else
-    {
-      GMap<int,int> *old = hist;
-      hist = new GMap<int,int>;
-      mask = (mask<<1)|(0x010101);
-      for (GPosition p = *old; p; ++p)
-        {
-          int k = old->key(p);
-          int w = (*old)[p];
-          (*hist)[k | mask] += w;
-        }
-      delete old;
-    }
+  const int next_mask = (mask << 1) | 0x010101;
+  ColorMap reduced;
+  reduced.initialize();
+  merge_bins(*hist.entries, *reduced.entries, next_mask);
+  std::swap(hist.entries, reduced.entries);
+  mask = next_mask;
 }
 
 
@@ -346,20 +345,19 @@ median_cut(GMap<int,int> &hist, int maxcolors, int minboxsize,
 int
 DjVuPalette::compute_palette(int maxcolors, int minboxsize)
 {
-  if (!hist)
+  if (!hist.entries)
     G_THROW( ERR_MSG("DjVuPalette.no_color") );
   if (maxcolors<1 || maxcolors>MAXPALETTESIZE)
     G_THROW( ERR_MSG("DjVuPalette.many_colors") );
   const CompareChannel compare[] = {bcomp, gcomp, rcomp};
-  median_cut(*hist, maxcolors, minboxsize, compare, palette);
+  median_cut(*hist.entries, maxcolors, minboxsize, compare, palette);
   // Save dominant color
   PColor dcolor = palette[0];
   // Sort palette colors in luminance order
   qsort((PColor*)palette, palette.size(), sizeof(PColor), lcomp);
   // Clear invalid data
   colordata.empty();
-  delete pmap;
-  pmap = 0;
+  pmap.clear();
   // Return dominant color
   return color_to_index_slow(dcolor.p);
 }
@@ -395,8 +393,7 @@ DjVuPalette::compute_pixmap_palette(const GPixmap &pm, int ncolors, int minboxsi
 void
 DjVuPalette::allocate_pmap()
 {
-  if (! pmap)
-    pmap = new GMap<int,int>;
+  pmap.initialize();
 }
 
 int 
@@ -423,13 +420,7 @@ DjVuPalette::color_to_index_slow(const unsigned char *bgr)
         }
     }
   }
-  // Store in pmap
-  if (pmap && pmap->size()<0x8000)
-    {
-      int key = (bgr[0]<<16)|(bgr[1]<<8)|(bgr[2]);
-      (*pmap)[key] = found;
-    }
-  // Return
+  pmap.cache((bgr[0]<<16)|(bgr[1]<<8)|bgr[2], found);
   return found;
 }
 
@@ -482,7 +473,10 @@ void
 DjVuPalette::color_correct(double corr)
 {
   if (palette.size() > 0)
-    correct_colors(&palette[0], palette.size(), corr);
+    {
+      correct_colors(&palette[0], palette.size(), corr);
+      pmap.clear();
+    }
 }
 
 #endif
@@ -492,20 +486,49 @@ DjVuPalette::color_correct(double corr)
 
 #define DJVUPALETTEVERSION 0
 
+// Standalone RGB triples and the BGR triples in a palette chunk share
+// the same in-memory layout. The fourth byte is never serialized.
+enum class ChannelOrder { RGB, BGR };
+
+template<class Colors>
+static void
+write_entries(ByteStream &bs, const Colors &colors, ChannelOrder order)
+{
+  const int first = order == ChannelOrder::RGB ? 2 : 0;
+  for (int c = 0; c < colors.size(); ++c)
+    {
+      const unsigned char *p = colors[c].p;
+      const unsigned char triple[] = {p[first], p[1], p[2-first]};
+      bs.writall(triple, sizeof(triple));
+    }
+}
+
+template<class Colors>
+static void
+read_entries(ByteStream &bs, Colors &colors, int count, ChannelOrder order)
+{
+  if (count < 0)
+    G_THROW(ERR_MSG("DjVuPalette.bad_palette"));
+  colors.resize(0, count-1);
+  const int first = order == ChannelOrder::RGB ? 2 : 0;
+  for (int c = 0; c < count; ++c)
+    {
+      unsigned char p[3];
+      if (bs.readall(p, sizeof(p)) != sizeof(p))
+        G_THROW(ERR_MSG("DjVuPalette.bad_palette"));
+      unsigned char *entry = colors[c].p;
+      entry[0] = p[first];
+      entry[1] = p[1];
+      entry[2] = p[2-first];
+      // Preserve the legacy ordering byte, computed in stream order.
+      entry[3] = (p[0]*BMUL+p[1]*GMUL+p[2]*RMUL)/SMUL;
+    }
+}
+
 void
 DjVuPalette::encode_rgb_entries(ByteStream &bs) const
 {
-  const int palettesize = palette.size();
-  { // extra nesting for windows
-    for (int c=0; c<palettesize; c++)
-    {
-      unsigned char p[3];
-      p[2] = palette[c].p[0];
-      p[1] = palette[c].p[1];
-      p[0] = palette[c].p[2];
-      bs.writall((const void*)p, 3);
-    }
-  }
+  write_entries(bs, palette, ChannelOrder::RGB);
 }
 
 // The index count is uncompressed. The following indices form a single
@@ -548,16 +571,7 @@ DjVuPalette::encode(GP<ByteStream> gbs) const
   bs.write8(version);
   // Code palette
   bs.write16(palettesize);
-  { // extra nesting for windows
-    for (int c=0; c<palettesize; c++)
-    {
-      unsigned char p[3];
-      p[0] = palette[c].p[0];
-      p[1] = palette[c].p[1];
-      p[2] = palette[c].p[2];
-      bs.writall((const void*)p, 3);
-    }
-  }
+  write_entries(bs, palette, ChannelOrder::BGR);
   if (datasize > 0)
     write_indices(gbs, colordata);
 }
@@ -565,52 +579,31 @@ DjVuPalette::encode(GP<ByteStream> gbs) const
 void 
 DjVuPalette::decode_rgb_entries(ByteStream &bs, const int palettesize)
 {
-  palette.resize(0,palettesize-1);
-  { // extra nesting for windows
-    for (int c=0; c<palettesize; c++)
-    {
-      unsigned char p[3];
-      bs.readall((void*)p, 3);
-      palette[c].p[0] = p[2];
-      palette[c].p[1] = p[1];
-      palette[c].p[2] = p[0];
-      palette[c].p[3] = (p[0]*BMUL+p[1]*GMUL+p[2]*RMUL)/SMUL;
-    }
-  }
+  GTArray<PColor> replacement;
+  read_entries(bs, replacement, palettesize, ChannelOrder::RGB);
+  pmap.clear();
+  palette.steal(replacement);
 }
 
-void 
+void
 DjVuPalette::decode(GP<ByteStream> gbs)
 {
-  ByteStream &bs=*gbs;
-  // Make sure that everything is clear
-  delete hist;
-  delete pmap;
-  hist = 0;
-  pmap = 0;
-  mask = 0;
-  // Code version
-  int version = bs.read8();
-  if ( (version & 0x7f) != DJVUPALETTEVERSION)
-    G_THROW( ERR_MSG("DjVuPalette.bad_version") );
-  // Code palette
-  const int palettesize = bs.read16();
-  if (palettesize<0 || palettesize>MAXPALETTESIZE)
-    G_THROW( ERR_MSG("DjVuPalette.bad_palette") );
-  palette.resize(0,palettesize-1);
-  { // extra nesting for windows
-    for (int c=0; c<palettesize; c++)
-    {
-      unsigned char p[3];
-      bs.readall((void*)p, 3);
-      palette[c].p[0] = p[0];
-      palette[c].p[1] = p[1];
-      palette[c].p[2] = p[2];
-      palette[c].p[3] = (p[0]*BMUL+p[1]*GMUL+p[2]*RMUL)/SMUL;
-    }
-  }
+  ByteStream &bs = *gbs;
+  const int version = bs.read8();
+  if ((version & 0x7f) != DJVUPALETTEVERSION)
+    G_THROW(ERR_MSG("DjVuPalette.bad_version"));
+  const int count = bs.read16();
+  if (count > MAXPALETTESIZE)
+    G_THROW(ERR_MSG("DjVuPalette.bad_palette"));
+  GTArray<PColor> colors;
+  GTArray<short> indices;
+  read_entries(bs, colors, count, ChannelOrder::BGR);
   if (version & 0x80)
-    read_indices(gbs, palettesize, colordata);
+    read_indices(gbs, count, indices);
+  histogram_clear();
+  pmap.clear();
+  palette.steal(colors);
+  colordata.steal(indices);
 }
 
 #ifdef HAVE_NAMESPACES
