@@ -10,6 +10,7 @@
 #include "IFFByteStream.h"
 #include <stdio.h>
 #include <string.h>
+#include <string>
 #ifdef UNIX
 #if HAVE_PTHREAD
 #include <atomic>
@@ -411,6 +412,90 @@ static void directory(bool legacy, bool bundled, bool bom)
         "Directory offsets and sizes");
 }
 
+// Feed raw DIRM strings so that legacy missing terminators and padding
+// are independent of what the current writer happens to produce.
+static GP<ByteStream> directory_strings(const std::string &names)
+{
+  GP<ByteStream> stream = ByteStream::create();
+  stream->write8(1);
+  stream->write16(2);
+  {
+    GP<ByteStream> body = BSByteStream::create(stream, 10);
+    body->write24(7);
+    body->write24(23);
+    body->write8(0);
+    body->write8(0xc1);
+    body->writall(names.data(), names.size());
+  }
+  stream->seek(0);
+  return stream;
+}
+
+static void directory_boundaries()
+{
+  const auto dir = DjVmDir::create();
+  for (int length : {4094, 4095, 4096, 4097, 10313})
+    {
+      std::string id(length, 'd');
+      std::string names = id + '\0' + "page" + '\0' + "p.djvu" + '\0';
+      std::string title(12773, 't');
+      names += "\357\273\277" + title;
+      if (length % 2)
+        names += '\0' + std::string(12003, 'p');
+      dir->decode(directory_strings(names));
+      auto page = dir->id_to_file("page");
+      check(dir->id_to_file(id.c_str()) && page && page == dir->page_to_file(0) &&
+            page == dir->name_to_file("p.djvu") && page->get_title() == title.c_str() &&
+            page->size == 23, "DIRM boundary, long final field and padding");
+    }
+  dir->decode(directory_strings(std::string("dict\0page", 9)));
+  auto page = dir->page_to_file(0);
+  check(page && page->get_title() == "page" && page->get_save_name() == "page",
+        "DIRM tolerates omitted final optional strings");
+
+  bool missing = false;
+  try { dir->decode(directory_strings(std::string("dict\0", 5))); }
+  catch (const GException &error) { missing = !strcmp(error.get_cause(), ByteStream::EndOfFile); }
+  check(missing, "DIRM still requires the next component ID");
+  check(!dir->get_files_num() && !dir->get_pages_num(), "No partial DIRM after missing ID");
+  bool duplicate = false;
+  try { dir->decode(directory_strings(std::string("dict\0page\0dict\0Title", 20))); }
+  catch (const GException &error) { duplicate = strstr(error.get_cause(), "DjVmDir.dupl_name"); }
+  check(duplicate && !dir->get_files_num() && !dir->get_pages_num() &&
+        !dir->name_to_file("dict") && !dir->id_to_file("page"),
+        "Discard partial page and name indexes after a duplicate");
+  dir->decode(directory_strings(std::string("dict\0page\0file\0Title", 20)));
+  check(dir->get_files_num() == 2 && dir->page_to_file(0) == dir->name_to_file("file"),
+        "Retry the same directory after a failed decode");
+}
+
+static void page_positions()
+{
+  using File = DjVmDir::File;
+  auto dir = DjVmDir::create();
+  auto a = File::create("a", "", "Title", File::PAGE);
+  auto b = File::create("b", "", "Title", File::PAGE);
+  dir->insert_file(a);
+  dir->insert_file(b);
+  int page = -1;
+  check(dir->get_page_pos(1) == 1 && dir->pos_to_file(1, &page) == b && page == 1 &&
+        dir->get_page_pos(2) == -1 && !dir->pos_to_file(2, &page) && page == 1,
+        "Page-only directory positions and out-of-range lookup");
+  auto extra = File::create("dict", "", "Title", File::INCLUDE);
+  dir->insert_file(extra, 0);
+  check(dir->get_page_pos(1) == 2 && dir->pos_to_file(2, &page) == b && page == 1 &&
+        dir->title_to_file("Title") == a, "First page wins, even after a matching dictionary");
+  dir->delete_file("dict");
+  // The same record may have a different position in another document.
+  auto other = DjVmDir::create();
+  other->insert_file(b);
+  other->insert_file(a);
+  check(a->get_page_num() == 1, "Shared page number was overwritten");
+  dir->delete_file("a");
+  check(dir->title_to_file("Title") == b && dir->get_page_pos(0) == 0,
+        "Indexed lookup after reverting to page-only order");
+}
+
 static void directory_insertion()
 {
   typedef DjVmDir::File File;
@@ -514,7 +599,9 @@ int main(int argc, char **argv)
               directory(format & 1, format & 2, true);
             }
           puts("PASS DIRM versions 0 and 1, bundled and indirect, plain and BOM titles");
+          directory_boundaries();
           directory_insertion();
+          page_positions();
           selection(false);
           selection(true);
           puts("PASS single and multi-line OCR with and without paragraphs");

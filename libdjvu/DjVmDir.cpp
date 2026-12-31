@@ -67,6 +67,9 @@
 #include "debug.h"
 
 #include <ctype.h>
+#include <climits>
+#include <cstring>
+#include <string>
 
 
 #ifdef HAVE_NAMESPACES
@@ -235,25 +238,6 @@ DjVmDir::File::get_str_type(void) const
 
 const int DjVmDir::version=1;
 
-static int
-read_directory_strings(ByteStream &stream, GTArray<char> &strings)
-{
-  char buffer[1024];
-  int length;
-  while ((length = stream.read(buffer, sizeof(buffer))))
-    {
-      const int start = strings.size();
-      strings.resize(start + length - 1);
-      memcpy((char *)strings + start, buffer, length);
-    }
-  const int size = strings.size();
-  DEBUG_MSG("size of decompressed names block=" << size << "\n");
-  // Terminate the final ID and its optional name and title.
-  strings.resize(size + 3);
-  memset((char *)strings + size, 0, 4);
-  return size;
-}
-
 static void
 read_directory_records(ByteStream &input, GPList<DjVmDir::File> &files, int count,
                        bool bundled, int version)
@@ -276,46 +260,117 @@ read_directory_records(ByteStream &input, GPList<DjVmDir::File> &files, int coun
 }
 
 namespace {
+// Read the NUL-delimited name block incrementally. Most fields fit in one
+// buffer. Only a field crossing a refill needs temporary storage.
 class DirectoryStrings
 {
-  GTArray<char> data;
-  const char *ptr;
-  const char *end;
+  ByteStream &body;
+  char buffer[4096];
+  const char *ptr = buffer;
+  const char *end = buffer;
+  std::string partial;
 
-  void take(GUTF8String &value)
+  bool available()
   {
-    value = ptr;
-    ptr += value.length() + 1;
+    if (ptr == end)
+      {
+        ptr = buffer;
+        end = buffer + body.read(buffer, sizeof(buffer));
+      }
+    return ptr != end;
+  }
+
+  void append(const char *start, size_t count)
+  {
+    // DjVu string lengths and their trailing NUL must fit an int.
+    if (count > INT_MAX - 1 - partial.size())
+      G_THROW(ERR_MSG("DjVmDir.corrupt"));
+    partial.append(start, count);
+  }
+
+  GUTF8String take()
+  {
+    partial.clear();
+    while (available())
+      {
+        const auto *zero = static_cast<const char *>(std::memchr(ptr, 0, end-ptr));
+        const char *begin = ptr;
+        if (zero)
+          {
+            ptr = zero + 1;
+            if (partial.empty())
+              return GUTF8String(begin);
+            append(begin, zero-begin);
+            break;
+          }
+        append(ptr, end-ptr);
+        ptr = end;
+      }
+    // Older writers may omit the last terminator or optional strings.
+    return GUTF8String(partial.c_str());
   }
 
 public:
-  explicit DirectoryStrings(ByteStream &body)
-  {
-    const int size = read_directory_strings(body, data);
-    ptr = data;
-    end = ptr + size;
-  }
+  explicit DirectoryStrings(ByteStream &stream) : body(stream) {}
 
   void read(GUTF8String &id, GUTF8String &name, GUTF8String &title,
             bool has_name, bool has_title)
   {
-    if (ptr >= end)
+    if (!available())
       G_THROW(ByteStream::EndOfFile);
-    take(id);
-    if (has_name)
-      take(name);
-    else
-      name = id;
+    id = take();
+    name = has_name ? take() : id;
     if (has_title)
       {
-        take(title);
+        const GUTF8String raw = take();
         // Keep component IDs and file names byte-exact for lookup.
-        title = TextCodec::decode((const char *)title, title.length());
+        title = TextCodec::decode((const char *)raw, raw.length());
       }
     else
       title = id;
   }
+
+  void finish()
+  {
+    // Consume any padding and the compressed stream terminator as before.
+    while (body.read(buffer, sizeof(buffer))) {}
+  }
 };
+
+using DirectoryFile = DjVmDir::File;
+using DirectoryFiles = GPList<DirectoryFile>;
+
+int read_directory_header(ByteStream &input, DirectoryFiles &files)
+{
+  const int header = input.read8();
+  const int ver = header & 0x7f;
+  if (ver > DjVmDir::version)
+    G_THROW(ERR_MSG("DjVmDir.version_error") "\t"
+            + GUTF8String(DjVmDir::version) + "\t" + GUTF8String(ver));
+  const int count = input.read16();
+  read_directory_records(input, files, count, (header & 0x80) != 0, ver);
+  return ver;
+}
+
+// The compressed section stores each column together, in record order.
+// Only the directory knows how to update the private fields of a File.
+template<class ReadFlags, class ReadNames>
+void read_directory_body(const GP<ByteStream> &stream, const DirectoryFiles &files,
+                         int version, ReadFlags read_flags, ReadNames read_names)
+{
+  if (files.isempty())
+    return;
+  const auto body = BSByteStream::create(stream);
+  if (version)
+    for (GPosition pos = files; pos; ++pos)
+      files[pos]->size = body->read24();
+  for (GPosition pos = files; pos; ++pos)
+    read_flags(*files[pos], body->read8());
+  DirectoryStrings strings(*body);
+  for (GPosition pos = files; pos; ++pos)
+    read_names(*files[pos], strings);
+  strings.finish();
+}
 }
 
 static int
@@ -407,9 +462,52 @@ page_at(const GPArray<DjVmDir::File> &pages, int number)
   return nullptr;
 }
 
-template<class Indexes>
-void clear_indexes(Indexes &indexes)
+// A page-only directory has identical physical and logical positions.
+// Use the directory's own index, never a page number cached in a shared file.
+GP<DirectoryFile>
+component_at(const DirectoryFiles &files, const GPArray<DirectoryFile> &pages,
+             int number, int *page)
 {
+  if (number >= files.size())
+    return nullptr;
+  if (number >= 0 && files.size() == pages.size())
+    {
+      if (page)
+        *page = number;
+      return pages[number];
+    }
+  int preceding;
+  const GPosition pos = locate_component(files, number, preceding);
+  if (!pos)
+    return nullptr;
+  if (page)
+    *page = preceding;
+  return files[pos];
+}
+
+int page_position(const DirectoryFiles &files, const GPArray<DirectoryFile> &pages, int number)
+{
+  if (number >= 0 && pages.size() == files.size())
+    return number < pages.size() ? number : -1;
+  const auto file = page_at(pages, number);
+  return file ? component_position(files, file) : -1;
+}
+
+GP<DirectoryFile>
+find_page_title(const GPArray<DirectoryFile> &pages, const GUTF8String &title,
+                GUTF8String DirectoryFile::*field)
+{
+  if (!!title)
+    for (int i = 0; i < pages.size(); ++i)
+      if ((*pages[i]).*field == title)
+        return pages[i];
+  return nullptr;
+}
+
+template<class Indexes>
+void reset_directory(DirectoryFiles &files, Indexes &indexes)
+{
+  files.empty();
   indexes.pages.resize(-1);
   indexes.by_name.empty();
   indexes.by_id.empty();
@@ -455,12 +553,12 @@ void
 remove_page(GPArray<DjVmDir::File> &pages, const GP<DjVmDir::File> &file,
             int DjVmDir::File::*number)
 {
-  // A file can be shared by multiple directories. Its cached page number
-  // is not a reliable position in this particular array.
-  int at = 0;
-  while (at < pages.size() && pages[at] != file)
-    ++at;
-  if (at == pages.size())
+  // Check the tail first for descending removals. Only consult this
+  // directory's index as another directory can renumber a shared File.
+  int at = pages.size()-1;
+  while (at >= 0 && pages[at] != file)
+    --at;
+  if (at < 0)
     return;
   for (int i = at; i+1 < pages.size(); ++i)
     {
@@ -538,77 +636,36 @@ DjVmDir::decode(const GP<ByteStream> &gstr)
   DEBUG_MSG("DjVmDir::decode(): decoding contents of 'DIRM' chunk...\n");
   DEBUG_MAKE_INDENT(3);
   GCriticalSectionLock lock(&class_lock);
-  files_list.empty();
-  clear_indexes(indexes);
-
-  const int header = gstr->read8();
-  const bool bundled = (header & 0x80) != 0;
-  const int ver = header & 0x7f;
-  DEBUG_MSG("DIRM version=" << ver << ", our version=" << version << "\n");
-  if (ver > version)
-    G_THROW( ERR_MSG("DjVmDir.version_error") "\t"
-             + GUTF8String(version) + "\t" + GUTF8String(ver));
-  DEBUG_MSG("bundled directory=" << bundled << "\n");
-  DEBUG_MSG("reading the directory records...\n");
-  const int count = gstr->read16();
-  DEBUG_MSG("number of files=" << count << "\n");
-  if (!count)
-    return;
-
-  DEBUG_MSG("reading offsets (and sizes for ver==0)\n");
-  read_directory_records(*gstr, files_list, count, bundled, ver);
-  GP<ByteStream> body = BSByteStream::create(gstr);
-
-  // Version 1 stores sizes together, ahead of the flag bytes.
-  if (ver)
+  reset_directory(files_list, indexes);
+  try
     {
-      DEBUG_MSG("reading and decompressing sizes...\n");
-      for (GPosition pos = files_list; pos; ++pos)
-        files_list[pos]->size = body->read24();
+      const int ver = read_directory_header(*gstr, files_list);
+      DEBUG_MSG("DIRM version=" << ver << ", files=" << files_list.size() << "\n");
+      const auto set_flags = [ver](File &file, unsigned char flags) {
+        if (!ver)
+          {
+            const unsigned char old = flags;
+            flags = old & File::IS_PAGE_0 ? File::PAGE : File::INCLUDE;
+            if (old & File::HAS_NAME_0)
+              flags |= File::HAS_NAME;
+            if (old & File::HAS_TITLE_0)
+              flags |= File::HAS_TITLE;
+          }
+        file.flags = flags;
+      };
+      read_directory_body(gstr, files_list, ver, set_flags, [](File &file, DirectoryStrings &strings) {
+        strings.read(file.id, file.name, file.title,
+                     file.flags & File::HAS_NAME, file.flags & File::HAS_TITLE);
+      });
+
+      index_components(indexes, files_list, &File::page_num, &File::name, &File::id);
     }
-  DEBUG_MSG("reading and decompressing flags...\n");
-  for (GPosition pos = files_list; pos; ++pos)
-    files_list[pos]->flags = body->read8();
-  if (!ver)
+  catch (...)
     {
-      DEBUG_MSG("converting flags from version 0...\n");
-      for (GPosition pos = files_list; pos; ++pos)
-        {
-          const unsigned char old = files_list[pos]->flags;
-          unsigned char flags = old & File::IS_PAGE_0 ? File::PAGE : File::INCLUDE;
-          if (old & File::HAS_NAME_0)
-            flags |= File::HAS_NAME;
-          if (old & File::HAS_TITLE_0)
-            flags |= File::HAS_TITLE;
-          files_list[pos]->flags = flags;
-        }
+      // A failure can occur after some indexes have already been populated.
+      reset_directory(files_list, indexes);
+      throw;
     }
-
-  DEBUG_MSG("reading and decompressing names...\n");
-  DirectoryStrings strings(*body);
-  for (GPosition pos = files_list; pos; ++pos)
-    {
-      File &file = *files_list[pos];
-      strings.read(file.id, file.name, file.title,
-                   file.flags & File::HAS_NAME, file.flags & File::HAS_TITLE);
-    }
-
-  index_components(indexes, files_list, &File::page_num, &File::name, &File::id);
-}
-
-void
-DjVmDir::encode(const GP<ByteStream> &gstr, const bool do_rename) const
-{
-  bool bundled = true;
-  GPosition pos = files_list;
-  if (files_list.size() && !files_list[pos]->offset)
-    bundled = false;
-  for (pos=files_list; pos; ++pos)
-    if ( !bundled !=  !files_list[pos]->offset)
-      //  There directory contains both indirect and bundled records.
-      G_THROW( ERR_MSG("DjVmDir.bad_dir") );
-  // Do the real work
-  encode(gstr, bundled, do_rename);
 }
 
 // Offsets must remain uncompressed. The second pass replaces the
@@ -656,53 +713,77 @@ write_directory_names(ByteStream &stream, const GUTF8String &id,
     write_directory_string(stream, title);
 }
 
+namespace {
+bool bundled_directory(const DirectoryFiles &files)
+{
+  GPosition pos = files;
+  if (!pos)
+    return true;
+  const bool bundled = files[pos]->offset != 0;
+  for (++pos; pos; ++pos)
+    if (bundled != (files[pos]->offset != 0))
+      G_THROW(ERR_MSG("DjVmDir.bad_dir"));
+  return bundled;
+}
+
+template<class WriteFlags, class WriteNames>
+void write_directory(const GP<ByteStream> &stream, const DirectoryFiles &files, bool bundled,
+                     WriteFlags write_flags, WriteNames write_names)
+{
+  stream->write8(DjVmDir::version | (int(bundled) << 7));
+  stream->write16(files.size());
+  if (files.isempty())
+    return;
+  int shared = 0;
+  for (GPosition pos = files; pos; ++pos)
+    shared += files[pos]->is_shared_anno();
+  if (shared > 1)
+    G_THROW(ERR_MSG("DjVmDir.multi_save"));
+  if (bundled)
+    write_directory_offsets(*stream, files);
+
+  const auto body = BSByteStream::create(stream, 50);
+  for (GPosition pos = files; pos; ++pos)
+    body->write24(files[pos]->size);
+  for (GPosition pos = files; pos; ++pos)
+    body->write8(write_flags(*files[pos]));
+  for (GPosition pos = files; pos; ++pos)
+    write_names(*body, *files[pos]);
+}
+}
+
+void
+DjVmDir::encode(const GP<ByteStream> &gstr, const bool do_rename) const
+{
+  GCriticalSectionLock lock((GCriticalSection *) &class_lock);
+  encode(gstr, bundled_directory(files_list), do_rename);
+}
+
 void
 DjVmDir::encode(const GP<ByteStream> &gstr, const bool bundled, const bool do_rename) const
 {
   DEBUG_MSG("DjVmDir::encode(): encoding contents of the 'DIRM' chunk do_rename=" << do_rename << "\n");
   DEBUG_MAKE_INDENT(3);
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  gstr->write8(version | ((int)bundled << 7));
-  gstr->write16(files_list.size());
-  if (!files_list.size())
-    return;
-
-  int shared=0;
-  for (GPosition pos=files_list; pos; ++pos)
-    shared += files_list[pos]->is_shared_anno();
-  if (shared>1)
-    G_THROW( ERR_MSG("DjVmDir.multi_save") );
-  if (bundled)
-    write_directory_offsets(*gstr, files_list);
-
-  const GP<ByteStream> body=BSByteStream::create(gstr, 50);
-  for (GPosition pos=files_list; pos; ++pos)
-    body->write24(files_list[pos]->size);
-
-  // DIRM stores all flags before the first string.
-  const bool rename=do_rename || !bundled;
-  for (GPosition pos=files_list; pos; ++pos)
-    {
-      File &file=*files_list[pos];
-      if (directory_has_name(file.id, file.name, file.oldname, rename,
-                             file.flags & File::HAS_NAME))
-        file.flags |= File::HAS_NAME;
-      else
-        file.flags &= ~File::HAS_NAME;
-      if (file.title.length() && file.title!=file.id)
-        file.flags |= File::HAS_TITLE;
-      else
-        file.flags &= ~File::HAS_TITLE;
-      body->write8(file.flags);
-    }
-  for (GPosition pos=files_list; pos; ++pos)
-    {
-      const File &file=*files_list[pos];
-      const GUTF8String &id=rename && !!file.name ? file.name : file.id;
-      const GUTF8String &name=rename ? file.oldname : file.name;
-      write_directory_names(*body, id, name, file.title,
-                            file.flags & File::HAS_NAME, file.flags & File::HAS_TITLE);
-    }
+  const bool rename = do_rename || !bundled;
+  const auto set_flags = [rename](File &file) {
+    if (directory_has_name(file.id, file.name, file.oldname, rename,
+                           file.flags & File::HAS_NAME))
+      file.flags |= File::HAS_NAME;
+    else
+      file.flags &= ~File::HAS_NAME;
+    if (file.title.length() && file.title != file.id)
+      file.flags |= File::HAS_TITLE;
+    else
+      file.flags &= ~File::HAS_TITLE;
+    return file.flags;
+  };
+  write_directory(gstr, files_list, bundled, set_flags, [rename](ByteStream &out, const File &file) {
+    const GUTF8String &id = rename && !!file.name ? file.name : file.id;
+    const GUTF8String &name = rename ? file.oldname : file.name;
+    write_directory_names(out, id, name, file.title,
+                          file.flags & File::HAS_NAME, file.flags & File::HAS_TITLE);
+  });
 }
 
 GP<DjVmDir::File>
@@ -728,32 +809,18 @@ DjVmDir::id_to_file(const GUTF8String &id) const
 }
 
 GP<DjVmDir::File>
-DjVmDir::title_to_file(const GUTF8String &title, GPosition spos) const
+DjVmDir::title_to_file(const GUTF8String &title, GPosition) const
 {
-  if (! title)
-    return 0;
+  // Preserve first-match semantics. The legacy position was never used.
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  if (! spos)
-    for (GPosition pos = spos; pos; ++pos)
-      if (files_list[pos]->is_page() && files_list[pos]->title == title)
-        return files_list[pos];
-  for (GPosition pos = files_list; pos; ++pos)
-    if (files_list[pos]->is_page() && files_list[pos]->title == title)
-      return files_list[pos];
-  return 0;
+  return find_page_title(indexes.pages, title, &File::title);
 }
 
 GP<DjVmDir::File>
 DjVmDir::pos_to_file(int fileno, int *ppageno) const
 {
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  int pageno;
-  const GPosition pos = locate_component(files_list, fileno, pageno);
-  if (!pos)
-    return 0;
-  if (ppageno)
-    *ppageno = pageno;
-  return files_list[pos];
+  return component_at(files_list, indexes.pages, fileno, ppageno);
 }
 
 GPList<DjVmDir::File>
@@ -788,8 +855,7 @@ int
 DjVmDir::get_page_pos(int page_num) const
 {
   GCriticalSectionLock lock((GCriticalSection *) &class_lock);
-  GP<File> file = page_at(indexes.pages, page_num);
-  return file ? component_position(files_list, file) : -1;
+  return page_position(files_list, indexes.pages, page_num);
 }
 
 GP<DjVmDir::File>
