@@ -344,6 +344,42 @@ static void waiting_readers()
 }
 #endif
 
+static void file_windows()
+{
+#ifdef UNIX
+  char path[] = "pool-window-XXXXXX";
+  const int fd = mkstemp(path);
+  check(fd >= 0, "Create file window fixture");
+  const bool written = write(fd, "0123456789", 10) == 10;
+  close(fd);
+  const GURL::Filename::UTF8 file(path);
+  check(written, "Write file window fixture");
+  auto slice = DataPool::create(file, 3, 4);
+  auto tail = DataPool::create(file, 8, 7);
+  auto empty = DataPool::create(file, 2, 0);
+  auto nested = DataPool::create(slice, 1, 2);
+  auto none = DataPool::create(slice, 1, 0);
+  char bytes[10];
+  const bool ready = slice->get_size() == 4 && slice->has_data(0, 4) &&
+                     !slice->has_data(1, 4) && nested->get_size() == 2;
+  const bool at_end = empty->get_data(bytes, 0, 1) == 0;
+  const bool bounded = DataPool::create(nested, 0, 10)->get_size() == 2 && !nested->has_data(0, 3) &&
+                       none->get_size() == 0 && !none->has_data(0, 1) &&
+                       none->get_data(bytes, 0, 1) == 0;
+  DataPool::load_file(file);
+  check(!file.deletefile(), "Remove detached file");
+  check(ready, "File window availability uses relative offsets");
+  check(bounded, "Nested windows honor empty and explicit bounds");
+  check(at_end && !empty->get_size(), "Empty file window stays empty");
+  check(!slice->is_connected() && slice->get_data(bytes, 0, 10) == 4 &&
+        !memcmp(bytes, "3456", 4), "Detach only the selected file window");
+  check(nested->get_data(bytes, 0, 10) == 2 && !memcmp(bytes, "45", 2),
+        "Nested file window survives detachment");
+  check(tail->get_data(bytes, 0, 10) == 2 && !memcmp(bytes, "89", 2),
+        "Clip detached file window at EOF");
+#endif
+}
+
 static void descriptors()
 {
 #ifdef UNIX
@@ -592,6 +628,7 @@ int main(int argc, char **argv)
 #if defined(UNIX) && HAVE_PTHREAD
           waiting_readers();
 #endif
+          file_windows();
           descriptors();
           for (int format = 0; format < 4; ++format)
             {

@@ -66,6 +66,7 @@
 #include "GOS.h"
 #include "GURL.h"
 #include "debug.h"
+#include <cstring>
 
 #ifndef macintosh
 # include <sys/types.h>
@@ -817,10 +818,13 @@ void signal_readers(const Queue &queue, const DataPool::BlockList *filter,
     }
 }
 
-template<class State>
+template<class State, class Queue>
 void await_data(const DataPool &source, const State &state,
-                const DataPool::BlockList &blocks, Reader &reader)
+                const DataPool::BlockList &blocks, Queue &queue,
+                const GP<Reader> &pending)
 {
+  WaitingReader<Queue> waiting(queue, pending);
+  Reader &reader = *pending;
   for (;;)
     {
       if (state.stop)
@@ -988,6 +992,36 @@ DataPool::create(void)
   return retval;
 }
 
+// A negative length consumes the input to EOF. A zero length is an
+// empty window, even when the underlying file has more bytes.
+static void
+read_pool_bytes(DataPool &target, ByteStream &input, int remaining = -1)
+{
+  char buffer[1024];
+  while (remaining)
+    {
+      const int count = remaining < 0 || remaining > int(sizeof(buffer))
+                        ? int(sizeof(buffer)) : remaining;
+      const int length = input.read(buffer, count);
+      if (!length)
+        break;
+      target.add_data(buffer, length);
+      if (remaining > 0)
+        remaining -= length;
+    }
+  target.set_eof();
+}
+
+static bool
+read_standard_input(DataPool &target, const GURL &url)
+{
+  if (url.name() != "-")
+    return false;
+  const GP<ByteStream> input = ByteStream::create(url, "rb");
+  read_pool_bytes(target, *input);
+  return true;
+}
+
 GP<DataPool> 
 DataPool::create(const GP<ByteStream> &gstr)
 {
@@ -1000,12 +1034,7 @@ DataPool::create(const GP<ByteStream> &gstr)
   // It's nice to have IFF data analyzed in this case too.
   pool->add_trigger(0, 32, static_trigger_cb, pool);
 
-  char buffer[1024];
-  int length;
-  while((length=gstr->read(buffer, 1024)))
-    pool->add_data(buffer, length);
-  pool->set_eof();
-
+  read_pool_bytes(*pool, *gstr);
   return retval;
 }
 
@@ -1115,6 +1144,20 @@ DataPool::connect(const GP<DataPool> & pool_in, int start_in, int length_in)
    });
 }
 
+// All queries use offsets relative to their pool. Only the seek needs
+// the absolute file offset.
+static int
+bounded_read_size(int offset, int size, int length)
+{
+  if (length < 0)
+    return size;
+  if (offset >= length)
+    return 0;
+  if (offset < 0)
+    G_THROW(ERR_MSG("DataPool.neg_start"));
+  return size < 0 || size > length - offset ? length - offset : size;
+}
+
 void
 DataPool::connect(const GURL &furl_in, int start_in, int length_in)
 {
@@ -1129,18 +1172,9 @@ DataPool::connect(const GURL &furl_in, int start_in, int length_in)
      G_THROW( ERR_MSG("DataPool.neg_start") );
 
 
-   if (furl_in.name() == "-")
-   {
-      DEBUG_MSG("This is stdin => just read the data...\n");
-      DEBUG_MAKE_INDENT(3);
-      char buffer[1024];
-      int length;
-      GP<ByteStream> gstr=ByteStream::create(furl_in, "rb");
-      ByteStream &str=*gstr;
-      while((length=str.read(buffer, 1024)))
-	 add_data(buffer, length);
-      set_eof();
-   } else if(furl_in.is_local_file_url())
+   if (read_standard_input(*this, furl_in))
+     return;
+   if (furl_in.is_local_file_url())
    {
 	 // Open the stream (just in this function) too see if
 	 // the file is accessible. In future we will be using 'OpenFiles'
@@ -1151,12 +1185,8 @@ DataPool::connect(const GURL &furl_in, int start_in, int length_in)
 
       furl=furl_in;
       range.start=start_in;
-      range.length=length_in;
-      if (range.start>=file_size)
-        range.length=0;
-      else if (range.length<0 || range.start+range.length>=file_size)
-        range.length=file_size-range.start;
-      
+      range.length=bounded_read_size(start_in, length_in, file_size);
+
       read_state.eof=true;
       data=0;
       
@@ -1190,28 +1220,26 @@ DataPool::get_length(void) const
 int
 DataPool::get_size(int dstart, int dlength) const
 {
-   if (dlength<0 && range.length>0)
-   {
-      dlength=range.length-dstart;
-      if (dlength<0) return 0;
-   }
-   
-   GP<DataPool> pool = this->pool;
-   if (pool) 
-     return pool->get_size(range.start+dstart, dlength);
-   else if (furl.is_local_file_url())
-   {
-      if (range.start+dstart+dlength>range.length) return range.length-(range.start+dstart);
-      else return dlength;
-   } else
-   {
-      if (dlength<0)
-      {
-	 GCriticalSectionLock lock((GCriticalSection *) &data_lock);
-	 dlength=data->size()-dstart;
-      }
-      return (dlength<0)?0:(block_list->get_bytes(dstart, dlength));
-   }
+   GP<DataPool> master = pool;
+   if (master)
+     {
+       const int size=bounded_read_size(dstart, dlength, range.length);
+       return size ? master->get_size(range.start+dstart, size) : 0;
+     }
+   if (furl.is_local_file_url())
+     return bounded_read_size(dstart, dlength, range.length);
+
+   if (dlength<0)
+     {
+       if (range.length>0)
+         dlength=range.length-dstart;
+       else
+         {
+           GCriticalSectionLock lock((GCriticalSection *) &data_lock);
+           dlength=data->size()-dstart;
+         }
+     }
+   return dlength<0 ? 0 : block_list->get_bytes(dstart, dlength);
 }
 
 void
@@ -1280,12 +1308,19 @@ DataPool::added_data(const int offset, const int size)
 bool
 DataPool::has_data(int dstart, int dlength)
 {
+   const bool file=furl.is_local_file_url();
+   if (file || (pool && range.length>=0))
+     {
+       if (dstart<0 || dstart>range.length || dlength>range.length-dstart)
+         return false;
+       if (file || dstart==range.length)
+         return true;
+     }
    if (dlength<0 && range.length>0)
      dlength=range.length-dstart;
-   return (pool?(pool->has_data(range.start+dstart, dlength))
-     :((furl.is_local_file_url())?(range.start+dstart+dlength<=range.length)
-       :((dlength<0)?is_eof()
-         :(block_list->get_bytes(dstart, dlength)==dlength))));
+   if (pool)
+     return pool->has_data(range.start+dstart, dlength);
+   return dlength<0 ? is_eof() : block_list->get_bytes(dstart, dlength)==dlength;
 }
 
 int
@@ -1308,14 +1343,6 @@ public:
    ~Incrementor() {counter.dec();}
 };
 
-static int
-bounded_read_size(int offset, int size, int length)
-{
-  if (length > 0 && offset + size > length)
-    return offset < length ? length - offset : 0;
-  return size;
-}
-
 static void
 check_read_stop(DataPool &source, bool stop, bool blocked, int offset, int size)
 {
@@ -1323,19 +1350,26 @@ check_read_stop(DataPool &source, bool stop, bool blocked, int offset, int size)
     G_THROW(DataPool::Stop);
 }
 
+// The caller holds class_stream_lock. Detaching a file needs to retain
+// that lock through the copy, while an ordinary read can release it early.
+static GP<DataPool::OpenFiles_File>
+ensure_pool_stream(DataPool &owner, const GURL &url,
+                   GP<DataPool::OpenFiles_File> &cached)
+{
+  if (!cached)
+    cached=DataPool::OpenFiles::get()->request_stream(url, &owner);
+  return cached;
+}
+
 static GP<DataPool::OpenFiles_File>
 open_pool_stream(DataPool &owner, const GURL &url,
                  GP<DataPool::OpenFiles_File> &cached, GCriticalSection &lock)
 {
   GP<DataPool::OpenFiles_File> file=cached;
-  if (!file)
-    {
-      GCriticalSectionLock guard(&lock);
-      file=cached;
-      if (!file)
-        cached=file=DataPool::OpenFiles::get()->request_stream(url, &owner);
-    }
-  return file;
+  if (file)
+    return file;
+  GCriticalSectionLock guard(&lock);
+  return ensure_pool_stream(owner, url, cached);
 }
 
 int
@@ -1354,6 +1388,8 @@ DataPool::get_data(void *buffer, int offset, int sz, int level)
   if (master)
     {
       sz=bounded_read_size(offset, sz, range.length);
+      if (!sz)
+        return 0;
       int result=0;
       G_TRY
         {
@@ -1364,7 +1400,7 @@ DataPool::get_data(void *buffer, int offset, int sz, int level)
         {
           master->clear_stream(true);
           // Only the top level consumes a reentry request.
-          if (exc.get_cause() != GUTF8String(ERR_MSG("DataPool.reenter")) || level)
+          if (level || std::strcmp(exc.get_cause(), ERR_MSG("DataPool.reenter")))
             G_RETHROW;
         }
       G_ENDCATCH;
@@ -1374,6 +1410,8 @@ DataPool::get_data(void *buffer, int offset, int sz, int level)
   if (furl.is_local_file_url())
     {
       sz=bounded_read_size(offset, sz, range.length);
+      if (!sz)
+        return 0;
       GP<OpenFiles_File> file=open_pool_stream(*this, furl, fstream, class_stream_lock);
       GCriticalSectionLock guard(&file->stream_lock);
       file->stream->seek(range.start+offset, SEEK_SET);
@@ -1395,10 +1433,7 @@ DataPool::get_data(void *buffer, int offset, int sz, int level)
       return 0;
     }
   GP<Reader> reader=new Reader(offset, sz);
-  {
-    WaitingReader<ReaderQueue> waiting(readers, reader);
-    wait_for_data(reader);
-  }
+  wait_for_data(reader);
   return get_data(buffer, reader->offset, reader->size, level);
 }
 
@@ -1411,7 +1446,7 @@ DataPool::wait_for_data(const GP<Reader> & reader)
 	     ", length=" << reader->size << "\n");
    DEBUG_MAKE_INDENT(3);
 
-   await_data(*this, read_state, *block_list, *reader);
+   await_data(*this, read_state, *block_list, readers, reader);
    DEBUG_MSG("Got some data to read\n");
 }
 
@@ -1507,28 +1542,21 @@ DataPool::load_file(void)
       DEBUG_MSG("loading the data from \""<<(const char *)furl<<"\".\n");
 
       GCriticalSectionLock lock1(&class_stream_lock);
-      GP<OpenFiles_File> f=fstream;
-      if (!f)
-      {
-        fstream=f=OpenFiles::get()->request_stream(furl, this);
-      }
+      GP<OpenFiles_File> f=ensure_pool_stream(*this, furl, fstream);
       {  // Scope to de-allocate lock2 before stream gets released
          GCriticalSectionLock lock2(&(f->stream_lock));
 
+         const GP<ByteStream> input=f->stream;
+         if (range.length)
+           input->seek(range.start, SEEK_SET);
          data=ByteStream::create();
          block_list->clear();
          FCPools::get()->del_pool(furl, this);
          furl=GURL();
+         range.start=0;
+         range.add_at=0;
+         read_pool_bytes(*this, *input, range.length);
 
-         const GP<ByteStream> gbs = f->stream;
-         gbs->seek(0, SEEK_SET);
-         
-         char buffer[1024];
-         int length;
-         while((length = f->stream->read(buffer, 1024)))
-           add_data(buffer, length);
-         set_eof();
-         
          OpenFiles::get()->stream_released(f->stream, this);
       }
       fstream=0;
