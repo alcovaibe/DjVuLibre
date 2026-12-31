@@ -415,21 +415,26 @@ void clear_indexes(Indexes &indexes)
   indexes.by_id.empty();
 }
 
-void
-index_pages(const GPList<DjVmDir::File> &files, GPArray<DjVmDir::File> &pages,
-            int DjVmDir::File::*number)
+// A decoded directory owns all three indexes. Complete the page index
+// before validating names, and all names before IDs, in legacy error order.
+template<class Indexes>
+void index_components(Indexes &indexes, const GPList<DjVmDir::File> &files,
+                      int DjVmDir::File::*number, GUTF8String DjVmDir::File::*name,
+                      GUTF8String DjVmDir::File::*id)
 {
-  pages.resize(count_directory_pages(files) - 1);
+  indexes.pages.resize(count_directory_pages(files) - 1);
   int next = 0;
   for (GPosition pos = files; pos; ++pos)
     {
-      GP<DjVmDir::File> file = files[pos];
+      const GP<DjVmDir::File> &file = files[pos];
       if (file->is_page())
         {
-          pages[next] = file;
+          indexes.pages[next] = file;
           (*file).*number = next++;
         }
     }
+  index_directory(files, indexes.by_name, name, ERR_MSG("DjVmDir.dupl_name") "\t");
+  index_directory(files, indexes.by_id, id, ERR_MSG("DjVmDir.dupl_id") "\t");
 }
 
 void
@@ -466,9 +471,9 @@ remove_page(GPArray<DjVmDir::File> &pages, const GP<DjVmDir::File> &file,
 }
 
 template<class Indexes>
-void register_component(Indexes &indexes, const GPList<DjVmDir::File> &files,
-                        const GP<DjVmDir::File> &file, const GUTF8String &id,
-                        const GUTF8String &name)
+void insert_component(Indexes &indexes, GPList<DjVmDir::File> &files,
+                      const GP<DjVmDir::File> &file, const GUTF8String &id,
+                      const GUTF8String &name, int position, int DjVmDir::File::*number)
 {
   // Validate all constraints before making the file visible in either map.
   if (indexes.by_id.contains(id))
@@ -479,6 +484,19 @@ void register_component(Indexes &indexes, const GPList<DjVmDir::File> &files,
     G_THROW(ERR_MSG("DjVmDir.multi_save2"));
   indexes.by_name[name] = file;
   indexes.by_id[id] = file;
+
+  // Appending is the usual path when assembling a document. The page
+  // count already excludes dictionaries, thumbnails and shared annotations.
+  int page = indexes.pages.size();
+  if (position >= files.size())
+    files.append(file);
+  else
+    {
+      const GPosition pos = locate_component(files, position, page);
+      files.insert_before(pos, file);
+    }
+  if (file->is_page())
+    insert_page(indexes.pages, page, file, number);
 }
 
 template<class Indexes>
@@ -575,11 +593,7 @@ DjVmDir::decode(const GP<ByteStream> &gstr)
                    file.flags & File::HAS_NAME, file.flags & File::HAS_TITLE);
     }
 
-  index_pages(files_list, indexes.pages, &File::page_num);
-
-  // Validate all names before IDs so duplicate errors retain their priority.
-  index_directory(files_list, indexes.by_name, &File::name, ERR_MSG("DjVmDir.dupl_name") "\t");
-  index_directory(files_list, indexes.by_id, &File::id, ERR_MSG("DjVmDir.dupl_id") "\t");
+  index_components(indexes, files_list, &File::page_num, &File::name, &File::id);
 }
 
 void
@@ -793,15 +807,7 @@ DjVmDir::insert_file(const GP<File> &file, int pos_num)
   GCriticalSectionLock lock(&class_lock);
   if (pos_num < 0)
     pos_num = files_list.size();
-  register_component(indexes, files_list, file, file->id, file->name);
-  int page;
-  const GPosition pos = locate_component(files_list, pos_num, page);
-  if (pos)
-    files_list.insert_before(pos, file);
-  else
-    files_list.append(file);
-  if (file->is_page())
-    insert_page(indexes.pages, page, file, &File::page_num);
+  insert_component(indexes, files_list, file, file->id, file->name, pos_num, &File::page_num);
   return pos_num;
 }
 

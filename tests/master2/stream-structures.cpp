@@ -411,6 +411,44 @@ static void directory(bool legacy, bool bundled, bool bom)
         "Directory offsets and sizes");
 }
 
+static void directory_insertion()
+{
+  typedef DjVmDir::File File;
+  GP<DjVmDir> dir = DjVmDir::create();
+  for (int i = 0; i < 128; ++i)
+    {
+      const GUTF8String id(i);
+      GP<File> file = File::create(id, id, id, i % 2 ? File::PAGE : File::INCLUDE);
+      check(dir->insert_file(file, i % 3 ? -1 : i) == i, "Append position");
+      check(dir->pos_to_file(i) == file && dir->id_to_file(id) == file &&
+            dir->name_to_file(id) == file, "Append component indexes");
+      if (i % 2)
+        check(dir->page_to_file(i / 2) == file && file->get_page_num() == i / 2,
+              "Append page index");
+    }
+
+  // An explicit position beyond the end is returned unchanged.
+  GP<File> last = File::create("last", "tail", "", File::PAGE);
+  check(dir->insert_file(last, 999) == 999 && dir->pos_to_file(128) == last &&
+        last->get_page_num() == 64, "Append beyond end");
+  GP<File> middle = File::create("middle", "insert", "", File::PAGE);
+  check(dir->insert_file(middle, 3) == 3 && dir->get_page_pos(1) == 3 &&
+        dir->page_to_file(1) == middle && last->get_page_num() == 65,
+        "Interior insertion between include and page");
+  dir->delete_file("middle");
+  dir->delete_file("last");
+  check(dir->insert_file(last) == 128 && dir->get_pages_num() == 65 &&
+        dir->page_to_file(64) == last, "Append after deletion");
+
+  GP<ByteStream> encoded = ByteStream::create();
+  dir->encode(encoded);
+  encoded->seek(0);
+  dir->decode(encoded);
+  check(dir->get_files_num() == 129 && dir->get_pages_num() == 65 &&
+        dir->page_to_file(64) == dir->id_to_file("tail") &&
+        dir->page_to_file(63)->get_load_name() == "127", "Rebuild directory indexes");
+}
+
 static DjVuTXT::Zone *child(DjVuTXT::Zone &parent, DjVuTXT::ZoneType type, const GRect &rect)
 {
   DjVuTXT::Zone *zone = parent.append_child();
@@ -476,6 +514,7 @@ int main(int argc, char **argv)
               directory(format & 1, format & 2, true);
             }
           puts("PASS DIRM versions 0 and 1, bundled and indirect, plain and BOM titles");
+          directory_insertion();
           selection(false);
           selection(true);
           puts("PASS single and multi-line OCR with and without paragraphs");
