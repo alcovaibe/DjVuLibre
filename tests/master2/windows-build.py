@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ SOLUTION = ROOT / "win32" / "djvulibre"
 VENDORS = {"libjpeg", "libtiff", "libz"}
 CONFIGS = ("Debug", "Release")
 CORE = ("libdjvulibre", "cjb2", "ddjvu")
+MACHINES = {"x86": 0x014c, "x64": 0x8664, "arm64": 0xaa64}
 CODEC_DLLS = ("jpeg62.dll", "tiff.dll", "libz.dll")
 CODEC_LIBS = ("jpeg.lib", "tiff.lib", "libz.lib")
 
@@ -23,6 +25,20 @@ CODEC_LIBS = ("jpeg.lib", "tiff.lib", "libz.lib")
 def require(ok, message):
     if not ok:
         raise SystemExit(message)
+
+
+def check_machine(path, arch):
+    """Check the PE signature and actual machine type, independent of host architecture."""
+    with path.open("rb") as binary:
+        header = binary.read(64)
+        require(len(header) == 64 and header[:2] == b"MZ", f"{path}: invalid DOS header")
+        offset = struct.unpack_from("<I", header, 60)[0]
+        require(offset >= 64, f"{path}: invalid PE offset")
+        binary.seek(offset)
+        pe = binary.read(6)
+    require(len(pe) == 6 and pe[:4] == b"PE\0\0", f"{path}: invalid PE signature")
+    machine = struct.unpack_from("<H", pe, 4)[0]
+    require(machine == MACHINES[arch], f"{path}: unexpected PE machine 0x{machine:04x}")
 
 
 def automake_sources():
@@ -168,7 +184,7 @@ def check_imports(directory):
         require(expected <= imports, f"{binary}: missing imports {sorted(expected - imports)}")
 
 
-def build(sources, defines, arch, config, directory, codecs=None):
+def build(sources, defines, arch, config, directory, codecs=None, report=None):
     # The developer prompt selects the compiler. /MACHINE also checks the target at link time.
     flags = ["/nologo", "/EHsc", "/std:c++14", "/Zc:__cplusplus", "/DHAVE_NAMESPACES", "/wd4996",
              "/wd4251", "/wd4275", f"/I{ROOT}", f"/I{ROOT / 'libdjvu'}", f"/I{ROOT / 'tools'}"]
@@ -187,6 +203,7 @@ def build(sources, defines, arch, config, directory, codecs=None):
         command = ["cl.exe", *flags, *settings, f"/Fe{output}", *sources[name],
                    "/link", f"/MACHINE:{arch}", *libs]
         subprocess.run(command, cwd=directory, check=True)
+        check_machine(directory / output, arch)
     exports = subprocess.check_output(["dumpbin.exe", "/nologo", "/exports", "libdjvulibre.dll"],
                                       cwd=directory)
     for symbol in (b"miniexp_lstring", b"miniexp_to_lstr"):
@@ -194,19 +211,35 @@ def build(sources, defines, arch, config, directory, codecs=None):
     if codecs:
         check_imports(directory)
     smoke_test(directory, bool(codecs))
-    print(f"{config} {arch}: DLL, {len(targets) - 1} tools and round trips passed")
+    # A C11 application links the installed public interface and executes on Windows.
+    subprocess.run(["cl.exe", "/nologo", "/std:c11",
+                    "/MDd" if config == "Debug" else "/MD", f"/I{ROOT}",
+                    str(ROOT / "tests/master2/read.c"), "/Fe:read.exe",
+                    "/link", f"/MACHINE:{arch}", "libdjvulibre.lib"],
+                   cwd=directory, check=True)
+    check_machine(directory / "read.exe", arch)
+    subprocess.run([directory / "read.exe", "image.djvu", "1"],
+                   cwd=directory, check=True, timeout=60)
+    if report:
+        (report / f"{config.lower()}-exports.txt").write_bytes(exports)
+        (report / f"{config.lower()}-result.txt").write_text(
+            f"{config} {arch}: native PE, C11 API and PBM round trip passed\n",
+            encoding="utf-8")
+    print(f"{config} {arch}: DLL, {len(targets) - 1} tools, C11 client and round trips passed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--with-dependencies", action="store_true",
                         help="also check local JPEG, TIFF and zlib source files")
-    parser.add_argument("--build", choices=["x86", "x64"],
+    parser.add_argument("--build", choices=MACHINES,
                         help="build in a matching VS developer prompt")
     parser.add_argument("--codecs", type=Path, metavar="PREFIX",
                         help="build all Release tools with installed JPEG, TIFF and zlib")
     parser.add_argument("--output", type=Path, metavar="DIR",
                         help="new directory for the tested --codecs binaries")
+    parser.add_argument("--report", type=Path, metavar="DIR",
+                        help="new directory for export listings and native results")
     parser.add_argument("--sdk", type=Path, metavar="ZIP",
                         help="also test and package the x64 Release DLL with CPython")
     args = parser.parse_args()
@@ -219,6 +252,10 @@ def main():
         require(sys.maxsize > 2**32 and sys.implementation.name == "cpython",
                 "Use 64-bit CPython for the Windows x64 SDK")
         require(not args.sdk.exists(), f"Refusing to overwrite {args.sdk}")
+    if args.report:
+        require(args.build and not args.report.exists(),
+                "--report requires --build and a fresh directory")
+        args.report.mkdir(parents=True)
     sources, defines = check_projects(args.with_dependencies)
     if args.build:
         require(os.name == "nt" and shutil.which("cl.exe") and
@@ -227,7 +264,7 @@ def main():
         for config in (("Release",) if args.codecs else CONFIGS):
             with tempfile.TemporaryDirectory(prefix="djvulibre-") as tmp:
                 build(sources, defines, args.build, config, Path(tmp),
-                      args.codecs.resolve() if args.codecs else None)
+                      args.codecs.resolve() if args.codecs else None, args.report)
                 if args.codecs:
                     args.output.mkdir()
                     for name in (*CODEC_DLLS, "libdjvulibre.dll", "libdjvulibre.lib",

@@ -45,6 +45,40 @@ decodes it. The entire PBM must match byte for byte. Temporary outputs are
 removed when the test ends. This covers the core DLL and two command-line
 tools. It does not exercise JPEG, TIFF, PDF output or the full MSBuild graph.
 
+## Hosted native Windows CI (master2)
+
+The branch-only workflow [Windows native core](../../.github/workflows/windows.yml)
+runs on source, Windows build or core test changes pushed to `master2`. It
+does not run on upstream branches, pull requests from forks, or documentation-only
+changes. It uses standard GitHub-hosted runners and selects the installed MSVC
+compiler and SDK using Visual Studio's developer command environment. The chosen
+versions and host architecture are recorded in CI logs.
+
+| Target | GitHub image | Execution |
+| --- | --- | --- |
+| x86 | `windows-2025` | 32-bit process through WoW64 |
+| x64 | `windows-2025` | native x64 Windows Server |
+| ARM64 | `windows-11-arm` | native Windows on Arm |
+
+Each job independently checks the project manifests, builds Debug and Release,
+checks the PE machine fields, verifies the two length-aware MiniExp exports,
+runs the lossless generated PBM round trip, and compiles and executes the public
+C11 reader against the freshly generated single-page DjVu. Export listings are
+saved as small, seven-day artifacts. The synthetic PE-validator tests run on any
+host via `python3 tests/master2/windows-ci-test.py`.
+
+This smoke matrix is not a full historical ABI comparison, does not build the
+optional codecs or prove the complete MSBuild solution on ARM64, and does not
+test Windows 7 or 10. The full cross-build and offline licensed guest procedures
+below remain independent. Manual `workflow_dispatch` requires a workflow in the
+default branch; upstream branches remain read-only, so the first run is a
+master2 push. Commits marked `[skip ci]` do not start a push workflow.
+
+On the appropriate native tools prompt, use
+`py -3 tests/master2/windows-build.py --build arm64` for the ARM64 core,
+or add `--report DIR` to any build to save the export listings locally.
+The report directory must be new.
+
 ## Build all tools with installed Windows codec libraries
 
 Use the Native Tools prompt for one architecture at a time. Install

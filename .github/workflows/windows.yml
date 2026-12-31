@@ -1,0 +1,88 @@
+name: Windows native core
+
+on:
+  push:
+    branches: [master2]
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'libdjvu/**'
+      - 'tools/**'
+      - 'xmltools/**'
+      - 'win32/**'
+      - 'tests/master2/windows-build.py'
+      - 'tests/master2/windows-ci-test.py'
+      - 'tests/master2/read.c'
+      - 'config*'
+      - 'Makefile.am'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-core-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    name: Windows ${{ matrix.target }} (MSVC)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86
+            host: x64
+            runner: windows-2025
+            component: Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+          - target: x64
+            host: x64
+            runner: windows-2025
+            component: Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+          - target: arm64
+            host: arm64
+            runner: windows-11-arm
+            component: Microsoft.VisualStudio.Component.VC.Tools.ARM64
+    env:
+      TARGET_ARCH: ${{ matrix.target }}
+      HOST_ARCH: ${{ matrix.host }}
+      VC_COMPONENT: ${{ matrix.component }}
+    steps:
+      - name: Checkout tested revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Check manifest and PE validator
+        shell: pwsh
+        run: |
+          python tests/master2/windows-build.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/master2/windows-ci-test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and execute Debug and Release
+        shell: cmd
+        run: |
+          @echo off
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          if not exist "%VSWHERE%" exit /b 1
+          set "VSINSTALL="
+          for /f "usebackq delims=" %%I in (`"%VSWHERE%" -latest -products * -requires %VC_COMPONENT% -property installationPath`) do set "VSINSTALL=%%I"
+          if not defined VSINSTALL exit /b 1
+          call "%VSINSTALL%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=%TARGET_ARCH% -host_arch=%HOST_ARCH%
+          if errorlevel 1 exit /b 1
+          echo MSVC %VCToolsVersion%, SDK %WindowsSDKVersion%, target %VSCMD_ARG_TGT_ARCH%
+          python -c "import platform; print(platform.platform(), platform.machine())"
+          if errorlevel 1 exit /b 1
+          python tests\master2\windows-build.py --build %TARGET_ARCH% --report "%RUNNER_TEMP%\djvu-windows-report"
+          exit /b %errorlevel%
+
+      - name: Preserve export and test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-core-${{ matrix.target }}-${{ github.sha }}
+          path: ${{ runner.temp }}/djvu-windows-report/
+          if-no-files-found: warn
+          retention-days: 7
