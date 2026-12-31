@@ -663,6 +663,49 @@ public:
   }
 };
 
+// A previous client can call both the virtual slot and the qualified
+// implementation. The latter must enumerate the stored vertices, even
+// when a subclass exports a different list through the virtual interface.
+void polygon_coordinate_dispatch()
+{
+  CustomPolygon poly;
+  poly.add_vertex(1, 2);
+  poly.add_vertex(3, 5);
+  poly.add_vertex(7, 4);
+  GMapArea &area = poly;
+  GList<int> overridden;
+  area.get_coords(overridden);
+  check(poly.calls == 1 && overridden.size() == 5 && overridden[overridden.firstpos()] == INT_MIN,
+        "Override coordinates through the map area interface");
+
+  const auto copy = area.get_copy();
+  GRectMapper mapper;
+  mapper.set_input(GRect(0, 0, 10, 10));
+  mapper.set_output(GRect(-5, 1, 20, 30));
+  area.map(mapper);
+  GList<int> stored;
+  stored.append(42);
+  poly.GMapPoly::get_coords(stored);
+  const int expected[] = {42, -3, 7, 1, 16, 9, 13};
+  check(poly.calls == 1 && stored.size() == 7, "Append actual vertices after mapping");
+  GPosition pos = stored;
+  for (int value : expected)
+    {
+      check(stored[pos] == value, "Coordinate order in the qualified polygon call");
+      ++pos;
+    }
+  check(poly.get_x(0) == -3 && poly.get_y(1) == 16 &&
+        area.get_bound_rect() == GRect(-3, 7, 13, 10),
+        "Inline access and bounding box agree after mapping");
+  GList<int> original;
+  copy->get_coords(original);
+  check(original.size() == 6 && original[original.firstpos()] == 1 && original[original.lastpos()] == 4,
+        "A polygon copy retains its own coordinates");
+  area.unmap(mapper);
+  check(poly.get_x(1) == 3 && poly.get_y(1) == 5 &&
+        area.get_bound_rect() == copy->get_bound_rect(), "Restore vertices and cached bounds");
+}
+
 void polygon_text()
 {
   CustomPolygon custom;
@@ -739,6 +782,7 @@ int main()
     annotation_encoding();
     invalid_annotation_options();
     polygon_map();
+    polygon_coordinate_dispatch();
     polygon_text();
     print_inputs();
   } G_CATCH(ex) {
