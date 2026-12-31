@@ -318,10 +318,18 @@ save_children(IFFByteStream &stream, const GPList<GIFFChunk> &children)
       children[pos]->save(stream);
 }
 
+// TArray's pointer conversion addresses index zero, even when the first
+// logical byte has a different index. Empty arrays have no valid subscript.
+static const char *
+array_bytes(const TArray<char> &data)
+{
+  return data.size() ? &data[data.lbound()] : nullptr;
+}
+
 static void
 save_payload(IFFByteStream &stream, const TArray<char> &data)
 {
-  stream.get_bytestream()->writall((const char *)data, data.size());
+  stream.get_bytestream()->writall(array_bytes(data), data.size());
 }
 
 // Plain IDs have no type separator in the on-disk header.
@@ -574,7 +582,7 @@ GIFFManager::load_chunk(IFFByteStream &stream, GP<GIFFChunk> chunk)
 static GP<ByteStream>
 array_input(const TArray<char> &data)
 {
-  return ByteStream::create((const char *)data, data.size());
+  return ByteStream::create(array_bytes(data), data.size());
 }
 
 void

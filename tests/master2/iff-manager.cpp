@@ -12,6 +12,7 @@
 #include "GException.h"
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 void check(bool ok, const char *why)
@@ -94,6 +95,76 @@ void paths_and_io()
   expect_error([] { GIFFChunk::create("X:Y:Z"); }, "GIFFManager.one_colon");
   tree->del_chunk(".DJVM");
   check(tree->get_chunks_number() == 0, "root deletion");
+}
+
+void load_open_form()
+{
+  GP<GIFFManager> tree = GIFFManager::create("FORM:TEST");
+  tree->add_chunk("FORM:PAGE", leaf("DATA", 'a'));
+  tree->add_chunk("", leaf("TAIL", 'b'));
+  GP<ByteStream> bytes = ByteStream::create();
+  tree->save_file(bytes);
+  bytes->seek(0);
+  GP<IFFByteStream> input = IFFByteStream::create(bytes);
+  GUTF8String id;
+  check(input->get_chunk(id) && id == "FORM:TEST" &&
+        input->get_chunk(id) && id == "FORM:PAGE", "open nested FORM");
+
+  GP<GIFFManager> reader = GIFFManager::create("FORM:KEEP");
+  GP<GIFFChunk> page = GIFFChunk::create(id);
+  using LoadChunk = void (GIFFManager::*)(IFFByteStream &, GP<GIFFChunk>);
+  static_assert(std::is_same<decltype(&GIFFManager::load_chunk), LoadChunk>::value,
+                "preserve public load_chunk member type");
+  reader->load_chunk(*input, page);
+  GP<GIFFChunk> child = page->get_chunk("DATA");
+  check(child && child->get_data().size() == 3 && child->get_data()[0] == 'a' &&
+        reader->get_chunk(".KEEP") && !reader->get_chunks_number(),
+        "load_chunk fills only the caller's destination");
+  input->close_chunk();
+  check(input->get_chunk(id) == 3 && id == "TAIL" &&
+        input->get_bytestream()->read8() == 'b', "caller can read the next sibling");
+  input->close_chunk();
+  input->close_chunk();
+}
+
+void array_bounds()
+{
+  TArray<char> data(4);
+  data[0] = data[1] = 'x';
+  data[2] = 'a';
+  data[3] = 0;
+  data[4] = '!';
+  data.resize(2, 4);
+  GP<GIFFManager> tree = GIFFManager::create("FORM:TEST");
+  tree->add_chunk("", GIFFChunk::create("DATA", data));
+  TArray<char> bytes;
+  tree->save_file(bytes);
+  GP<GIFFManager> reference = GIFFManager::create("FORM:TEST");
+  reference->add_chunk("", leaf("DATA", 'a'));
+  TArray<char> expected;
+  reference->save_file(expected);
+  check(bytes.size() == expected.size() && !std::memcmp(&bytes[0], &expected[0], bytes.size()),
+        "save payload starting at the array lower bound");
+
+  TArray<char> shifted(-2, expected.hbound());
+  for (int i = 0; i < expected.size(); ++i)
+    shifted[i - 2] = expected[i];
+  shifted.resize(-2, expected.hbound() - 2);
+  GP<GIFFManager> loaded = GIFFManager::create();
+  void (GIFFManager::*load)(const TArray<char> &) = &GIFFManager::load_file;
+  ((*loaded).*load)(shifted);
+  GP<GIFFChunk> child = loaded->get_chunk(".TEST.DATA");
+  check(child && child->get_data().size() == 3 &&
+        !std::memcmp(&child->get_data()[0], "a\0!", 3),
+        "read file starting at the array lower bound");
+
+  TArray<char> empty(2, 1);
+  tree->load_file(empty);
+  check(tree->get_chunks_number() == 1, "empty input leaves the tree intact");
+  tree->add_chunk("", GIFFChunk::create("ZERO", empty));
+  tree->save_file(bytes);
+  check(bytes.size() > expected.size() && !std::memcmp(&bytes[bytes.size() - 8], "ZERO\0\0\0\0", 8),
+        "empty payload has a zero length");
 }
 
 void child_deletion()
@@ -351,6 +422,8 @@ int main()
 {
   G_TRY {
     paths_and_io();
+    load_open_form();
+    array_bounds();
     short_ids();
     container_types();
     root_paths();
