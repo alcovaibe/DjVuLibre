@@ -98,6 +98,7 @@ namespace DJVU {
 #endif
 
 class ByteStream;
+class GLParser;
 
 // -------- DJVUANT --------
 
@@ -205,18 +206,21 @@ public:
       /// Write the XML flags for the default specifications.
    void writeParam(ByteStream &out_str) const;
 private:
-   void	decode(class GLParser & parser);
    static GUTF8String read_raw(ByteStream & str);
    static unsigned char	decode_comp(char ch1, char ch2);
-   static unsigned long int get_bg_color(class GLParser & parser);
-   static int get_zoom(class GLParser & parser);
-   static int get_mode(class GLParser & parser);
-   static alignment get_hor_align(class GLParser & parser);
-   static alignment get_ver_align(class GLParser & parser);
-   static GPList<GMapArea> get_map_areas(class GLParser & parser);
-   static GMap<GUTF8String, GUTF8String>get_metadata(GLParser & parser);
-   static GUTF8String get_xmpmetadata(GLParser & parser);
-   static void del_all_items(const char * name, class GLParser & parser);
+#if !DJVU_LEGACY_ITANIUM_X64
+   // Previous private entry points on targets with native member linkage.
+   void decode(GLParser &parser);
+   static unsigned long int get_bg_color(GLParser &parser);
+   static int get_zoom(GLParser &parser);
+   static int get_mode(GLParser &parser);
+   static alignment get_hor_align(GLParser &parser);
+   static alignment get_ver_align(GLParser &parser);
+   static GPList<GMapArea> get_map_areas(GLParser &parser);
+   static GMap<GUTF8String, GUTF8String> get_metadata(GLParser &parser);
+   static GUTF8String get_xmpmetadata(GLParser &parser);
+   static void del_all_items(const char *name, GLParser &parser);
+#endif
 };
 
 // -------- DJVUANNO --------

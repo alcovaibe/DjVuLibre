@@ -214,6 +214,60 @@ def check_zone_calls(tree, build, old, new):
         print("PASS old Zone::encode and Zone::decode calls with both libraries")
 
 
+def check_annotation_calls(tree, build, old, new):
+    # GLParser was defined in DjVuAnno.cpp. Only borrow its class declaration.
+    source = (tree / "libdjvu/DjVuAnno.cpp").read_text()
+    parser = re.search(r"class GLParser\s*\{.*?\n\};", source, re.S)
+    require(parser and "get_object(" in parser[0], "Expected the original GLParser declaration")
+    caller = r'''
+#include "config.h"
+#include "DjVuAnno.h"
+#include <cstdio>
+#ifdef HAVE_NAMESPACES
+namespace DJVU {
+#endif
+class GLObject;
+class GLToken;
+''' + parser[0] + r'''
+#ifdef HAVE_NAMESPACES
+}
+using namespace DJVU;
+#endif
+int main()
+{
+  GLParser p("(zoom d125)(align right bottom)(mode bw)(background #123ABC)"
+             "(metadata (Title \"Old\"))(xmp \"first\")"
+             "(maparea \"#1\" \"go\" (rect 1 2 3 4))");
+  GP<DjVuANT> a = DjVuANT::create();
+  a->decode(p);
+  if (a->zoom != 125 || a->bg_color != 0x123abc || a->mode != DjVuANT::MODE_BW ||
+      a->hor_align != DjVuANT::ALIGN_RIGHT || a->ver_align != DjVuANT::ALIGN_BOTTOM ||
+      a->map_areas.size() != 1 || a->metadata["Title"] != "Old" || a->xmpmetadata != "first")
+    return 1;
+  if (a->get_zoom(p) != a->zoom || a->get_mode(p) != a->mode ||
+      a->get_bg_color(p) != a->bg_color || a->get_hor_align(p) != a->hor_align ||
+      a->get_ver_align(p) != a->ver_align || a->get_xmpmetadata(p) != a->xmpmetadata ||
+      a->get_metadata(p)["Title"] != "Old" || a->get_map_areas(p).size() != 1)
+    return 2;
+  std::puts(a->encode_raw());
+  p.parse("(zoom width)");
+  a->del_all_items("zoom", p);
+  return a->get_zoom(p) == DjVuANT::ZOOM_UNSPEC ? 0 : 3;
+}
+'''
+    names = ("decode", "get_zoom", "get_mode", "get_bg_color", "get_hor_align",
+             "get_ver_align", "get_xmpmetadata", "get_metadata", "get_map_areas", "del_all_items")
+    with tempfile.TemporaryDirectory() as work:
+        client = Path(work) / "old-annotation"
+        subprocess.run([*shlex.split(os.environ.get("CXX", "g++")), "-std=c++98",
+                        "-DHAVE_CONFIG_H", "-fno-access-control", "-I", build, "-I", tree / "libdjvu",
+                        *shlex.split(os.environ.get("CPPFLAGS", "")), "-x", "c++", "-",
+                        f"-L{old / 'lib'}", "-ldjvulibre", "-o", client],
+                       input=caller, text=True, check=True)
+        check_old_binary(client, old, new, tuple(f"DjVuANT::{name}(" for name in names))
+        print("PASS ten legacy DjVuANT parser calls with both libraries")
+
+
 def check_pixmap_calls(tree, build, old, new):
     # The protected nested class had no definition in an installed header.
     # Compile only the original declaration, never an old implementation.
@@ -528,6 +582,7 @@ def main():
         check_layout(*args.layout)
         if not args.static:
             check_zone_calls(*args.layout, old, new)
+            check_annotation_calls(*args.layout, old, new)
             check_pixmap_calls(*args.layout, old, new)
     if not args.static:
         soname(before)

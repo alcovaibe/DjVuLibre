@@ -538,6 +538,36 @@ void annotation_fields()
   check(anno->get_paramtags().search("value=\"width\"") >= 0, "Named zoom parameter");
 }
 
+void interleaved_annotations()
+{
+  const char mixed[] =
+    "(zoom width)(metadata (Title \"first\") (Bad 2) (Skip \"ignored\"))"
+    "(maparea \"#a\" \"first\" (rect 1 2 3 4))(xmp 2)(mode color)"
+    "(align right bottom)(zoom 9)(xmp \"\")(metadata (Author \"A\"))"
+    "(maparea \"#bad\" \"skip\" (unknown 1 2))(align left 2)(xmp \"later\")"
+    "(maparea \"#b\" \"second\" (oval 1 2 3 4))(metadata (Title \"last\"))";
+  auto anno = DjVuANT::create();
+  anno->decode(*ByteStream::create(mixed, sizeof(mixed)-1));
+  check(anno->zoom == DjVuANT::ZOOM_UNSPEC && anno->mode == DjVuANT::MODE_COLOR &&
+        anno->hor_align == DjVuANT::ALIGN_LEFT && anno->ver_align == DjVuANT::ALIGN_UNSPEC,
+        "Last record wins even when only one alignment axis is valid");
+  check(!anno->xmpmetadata.length() && anno->metadata.size() == 2 &&
+        anno->metadata["Author"] == "A" && anno->metadata["Title"] == "last",
+        "Empty XMP wins and a bad metadata item only ends its group");
+  const auto &links = anno->map_areas;
+  GPosition pos = links;
+  check(links.size() == 2 && links[pos]->url == "#a", "Keep first valid link");
+  ++pos;
+  check(links[pos]->url == "#b", "Keep second valid link after bad record");
+  const char more[] = "(align 7 top)(zoom page)(metadata (Title \"merged\"))";
+  anno->merge(*ByteStream::create(more, sizeof(more)-1));
+  check(anno->zoom == DjVuANT::ZOOM_PAGE && anno->hor_align == DjVuANT::ALIGN_UNSPEC &&
+        anno->ver_align == DjVuANT::ALIGN_TOP && anno->map_areas.size() == 2 &&
+        anno->metadata["Title"] == "merged", "Merge preserves unrelated records");
+  anno->decode(*ByteStream::create());
+  check(anno->is_empty(), "A fresh decode clears all previous records");
+}
+
 void annotation_encoding()
 {
   auto anno = DjVuANT::create();
@@ -779,6 +809,7 @@ int main()
     wide_segments();
     polygon_edits();
     annotation_fields();
+    interleaved_annotations();
     annotation_encoding();
     invalid_annotation_options();
     polygon_map();

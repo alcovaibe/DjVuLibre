@@ -782,47 +782,6 @@ DjVuANT::read_raw(ByteStream & str)
   return str.getAsUTF8();
 }
 
-void
-DjVuANT::decode(class GLParser & parser)
-{
-   bg_color=get_bg_color(parser);
-   zoom=get_zoom(parser);
-   mode=get_mode(parser);
-   hor_align=get_hor_align(parser);
-   ver_align=get_ver_align(parser);
-   map_areas=get_map_areas(parser);
-   metadata=get_metadata(parser); 
-   xmpmetadata=get_xmpmetadata(parser);
-}
-
-
-// Parse the current records first for merge, before consuming input.
-// The parser checks compatibility separately for each byte sequence.
-template<class Read>
-static void
-read_annotations(GLParser &parser, Read read, const DjVuANT *previous = nullptr)
-{
-  if (previous)
-    parser.parse(previous->encode_raw());
-  parser.parse(read());
-}
-
-void
-DjVuANT::decode(ByteStream &str)
-{
-  GLParser parser;
-  read_annotations(parser, [&]() { return read_raw(str); });
-  decode(parser);
-}
-
-void
-DjVuANT::merge(ByteStream &str)
-{
-  GLParser parser;
-  read_annotations(parser, [&]() { return read_raw(str); }, this);
-  decode(parser);
-}
-
 unsigned int 
 DjVuANT::get_memory_usage() const
 {
@@ -892,11 +851,11 @@ DjVuANT::cvt_color(const char * color, unsigned long int def)
 // resets that option, including a single axis of an alignment pair.
 template<class Value, class Convert>
 static Value
-read_option(GLParser &parser, const char *tag, int arity, int index,
+read_option(GLObject *obj, const char *tag, int arity, int index,
             Value fallback, Convert convert)
 {
+  (void)tag; // Only used in debug builds.
   G_TRY {
-    GP<GLObject> obj = parser.get_object(tag);
     if (obj && obj->get_list().size() == arity)
       {
         const GUTF8String value = (*obj)[index]->get_symbol();
@@ -927,23 +886,23 @@ parse_zoom(const GUTF8String &zoom)
   return zoom.substr(1, zoom.length()).toInt();
 }
 
-unsigned long int
-DjVuANT::get_bg_color(GLParser &parser)
+static unsigned long int
+read_bg_color(GLObject *obj)
 {
-  return read_option(parser, BACKGROUND_TAG, 1, 0, default_bg_color,
-                     [](const GUTF8String &color) { return cvt_color(color, 0xffffff); });
+  return read_option(obj, BACKGROUND_TAG, 1, 0, default_bg_color,
+                     [](const GUTF8String &color) { return DjVuANT::cvt_color(color, 0xffffff); });
 }
 
-int
-DjVuANT::get_zoom(GLParser &parser)
+static int
+read_zoom(GLObject *obj)
 {
-  return read_option(parser, ZOOM_TAG, 1, 0, int(ZOOM_UNSPEC), parse_zoom);
+  return read_option(obj, ZOOM_TAG, 1, 0, int(DjVuANT::ZOOM_UNSPEC), parse_zoom);
 }
 
-int
-DjVuANT::get_mode(GLParser &parser)
+static int
+read_mode(GLObject *obj)
 {
-  return read_option(parser, MODE_TAG, 1, 0, int(MODE_UNSPEC), [](const GUTF8String &mode) {
+  return read_option(obj, MODE_TAG, 1, 0, int(DjVuANT::MODE_UNSPEC), [](const GUTF8String &mode) {
     return option_index(mode, mode_strings, mode_strings_size);
   });
 }
@@ -984,40 +943,20 @@ legal_valign(const int i)
   return retval;
 }
 
-DjVuANT::alignment
-DjVuANT::get_hor_align(GLParser &parser)
+static DjVuANT::alignment
+read_hor_align(GLObject *obj)
 {
-  return read_option(parser, ALIGN_TAG, 2, 0, ALIGN_UNSPEC, [](const GUTF8String &align) {
+  return read_option(obj, ALIGN_TAG, 2, 0, DjVuANT::ALIGN_UNSPEC, [](const GUTF8String &align) {
     return legal_halign(option_index(align, align_strings, align_strings_size));
   });
 }
 
-DjVuANT::alignment
-DjVuANT::get_ver_align(GLParser &parser)
+static DjVuANT::alignment
+read_ver_align(GLObject *obj)
 {
-  return read_option(parser, ALIGN_TAG, 2, 1, ALIGN_UNSPEC, [](const GUTF8String &align) {
+  return read_option(obj, ALIGN_TAG, 2, 1, DjVuANT::ALIGN_UNSPEC, [](const GUTF8String &align) {
     return legal_valign(option_index(align, align_strings, align_strings_size));
   });
-}
-
-// Repeated records are processed in file order. A bad record ends only
-// its own processing. Returning true stops after the first usable record.
-template<class Visit>
-static void
-visit_annotations(GLParser &parser, const char *name, Visit visit)
-{
-  const GPList<GLObject> &list = parser.get_list();
-  for (GPosition pos = list; pos; ++pos)
-    {
-      GLObject &record = *list[pos];
-      if (named_annotation(record, name))
-        {
-          G_TRY {
-            if (visit(record))
-              break;
-          } G_CATCH_ALL {} G_ENDCATCH;
-        }
-    }
 }
 
 typedef GMap<GUTF8String, GUTF8String> AnnotationMetadata;
@@ -1035,30 +974,6 @@ read_metadata_record(GLObject &record, AnnotationMetadata &result)
           result[name] = item[0]->get_string();
         }
     }
-}
-
-GMap<GUTF8String, GUTF8String>
-DjVuANT::get_metadata(GLParser &parser)
-{
-  AnnotationMetadata result;
-  visit_annotations(parser, METADATA_TAG, [&](GLObject &record) {
-    read_metadata_record(record, result);
-    return false;
-  });
-  return result;
-}
-
-GUTF8String
-DjVuANT::get_xmpmetadata(GLParser &parser)
-{
-  GUTF8String xmp;
-  visit_annotations(parser, XMP_TAG, [&](GLObject &record) {
-    if (!record.get_list().size())
-      return false;
-    xmp = record[0]->get_string();
-    return true;
-  });
-  return xmp;
 }
 
 static GP<GMapArea>
@@ -1177,15 +1092,102 @@ append_link(GLObject &record, GPList<GMapArea> &areas)
     areas.append(area);
 }
 
-GPList<GMapArea>
-DjVuANT::get_map_areas(GLParser &parser)
+// The parser owns all nodes until the conversion finishes. Retain the last
+// scalar record even if it is malformed. Earlier values must not resurface.
+namespace {
+struct ViewRecords
 {
+  GLObject *background = nullptr;
+  GLObject *zoom = nullptr;
+  GLObject *mode = nullptr;
+  GLObject *align = nullptr;
+};
+}
+
+static void
+remember_option(ViewRecords &view, const GUTF8String &name, GLObject &record)
+{
+  if (name == BACKGROUND_TAG)
+    view.background = &record;
+  else if (name == ZOOM_TAG)
+    view.zoom = &record;
+  else if (name == MODE_TAG)
+    view.mode = &record;
+  else if (name == ALIGN_TAG)
+    view.align = &record;
+}
+
+// Scan the outer list once. Collections accumulate in file order. A bad
+// item ends only its own record. An empty XMP string is a successful read.
+// Legacy single-field callers can request just one collection.
+static void
+scan_annotations(GLParser &parser, ViewRecords *view, GPList<GMapArea> *areas,
+                 AnnotationMetadata *metadata, GUTF8String *xmp)
+{
+  const auto &list = parser.get_list();
+  for (GPosition pos = list; pos; ++pos)
+    {
+      GLObject &record = *list[pos];
+      if (record.get_type() != GLObject::LIST)
+        continue;
+      const GUTF8String name = record.get_name();
+      G_TRY {
+        if (areas && name == GMapArea::MAPAREA_TAG)
+          append_link(record, *areas);
+        else if (metadata && name == METADATA_TAG)
+          read_metadata_record(record, *metadata);
+        else if (xmp && name == XMP_TAG && record.get_list().size())
+          {
+            *xmp = record[0]->get_string();
+            xmp = nullptr;
+          }
+        else if (view)
+          remember_option(*view, name, record);
+      } G_CATCH_ALL {} G_ENDCATCH;
+    }
+}
+
+static void
+decode_annotations(DjVuANT &dest, GLParser &parser)
+{
+  ViewRecords view;
   GPList<GMapArea> areas;
-  visit_annotations(parser, GMapArea::MAPAREA_TAG, [&](GLObject &record) {
-    append_link(record, areas);
-    return false;
-  });
-  return areas;
+  AnnotationMetadata metadata;
+  GUTF8String xmp;
+  scan_annotations(parser, &view, &areas, &metadata, &xmp);
+  dest.bg_color = read_bg_color(view.background);
+  dest.zoom = read_zoom(view.zoom);
+  dest.mode = read_mode(view.mode);
+  dest.hor_align = read_hor_align(view.align);
+  dest.ver_align = read_ver_align(view.align);
+  dest.map_areas = areas;
+  dest.metadata = metadata;
+  dest.xmpmetadata = xmp;
+}
+
+// Parse the current records first for merge, before consuming input.
+// The parser checks compatibility separately for each byte sequence.
+template<class Read>
+static void
+read_annotations(DjVuANT &dest, Read read, bool merge)
+{
+  GLParser parser;
+  if (merge)
+    parser.parse(dest.encode_raw());
+  parser.parse(read());
+  decode_annotations(dest, parser);
+}
+
+void
+DjVuANT::decode(ByteStream &str)
+{
+  read_annotations(*this, [&]() { return read_raw(str); }, false);
+}
+
+void
+DjVuANT::merge(ByteStream &str)
+{
+  read_annotations(*this, [&]() { return read_raw(str); }, true);
 }
 
 static void
@@ -1201,8 +1203,82 @@ erase_annotations(GPList<GLObject> &items, const char *name)
     }
 }
 
-void
-DjVuANT::del_all_items(const char *name, GLParser &parser)
+// Private parser methods were exported by older libraries. Static methods
+// keep their exact parameter and return types (including indirect returns).
+// Only decode takes an implicit object pointer. Keep compiler-generated
+// member linkage on all other ABIs.
+#if DJVU_LEGACY_ITANIUM_X64
+namespace legacy_ant {
+unsigned long get_bg_color(GLParser &) __asm__("_ZN4DJVU7DjVuANT12get_bg_colorERNS_8GLParserE");
+int get_zoom(GLParser &) __asm__("_ZN4DJVU7DjVuANT8get_zoomERNS_8GLParserE");
+int get_mode(GLParser &) __asm__("_ZN4DJVU7DjVuANT8get_modeERNS_8GLParserE");
+DjVuANT::alignment get_hor_align(GLParser &) __asm__("_ZN4DJVU7DjVuANT13get_hor_alignERNS_8GLParserE");
+DjVuANT::alignment get_ver_align(GLParser &) __asm__("_ZN4DJVU7DjVuANT13get_ver_alignERNS_8GLParserE");
+GPList<GMapArea> get_map_areas(GLParser &) __asm__("_ZN4DJVU7DjVuANT13get_map_areasERNS_8GLParserE");
+AnnotationMetadata get_metadata(GLParser &) __asm__("_ZN4DJVU7DjVuANT12get_metadataERNS_8GLParserE");
+GUTF8String get_xmpmetadata(GLParser &) __asm__("_ZN4DJVU7DjVuANT15get_xmpmetadataERNS_8GLParserE");
+void del_all_items(const char *, GLParser &) __asm__("_ZN4DJVU7DjVuANT13del_all_itemsEPKcRNS_8GLParserE");
+void decode(DjVuANT *, GLParser &) __asm__("_ZN4DJVU7DjVuANT6decodeERNS_8GLParserE");
+void decode(DjVuANT *dest, GLParser &parser)
+{
+  decode_annotations(*dest, parser);
+}
+}
+#else
+using legacy_ant = DjVuANT;
+void DjVuANT::decode(GLParser &parser)
+{
+  decode_annotations(*this, parser);
+}
+#endif
+
+unsigned long legacy_ant::get_bg_color(GLParser &parser)
+{
+  return read_bg_color(parser.get_object(BACKGROUND_TAG));
+}
+
+int legacy_ant::get_zoom(GLParser &parser)
+{
+  return read_zoom(parser.get_object(ZOOM_TAG));
+}
+
+int legacy_ant::get_mode(GLParser &parser)
+{
+  return read_mode(parser.get_object(MODE_TAG));
+}
+
+DjVuANT::alignment legacy_ant::get_hor_align(GLParser &parser)
+{
+  return read_hor_align(parser.get_object(ALIGN_TAG));
+}
+
+DjVuANT::alignment legacy_ant::get_ver_align(GLParser &parser)
+{
+  return read_ver_align(parser.get_object(ALIGN_TAG));
+}
+
+GPList<GMapArea> legacy_ant::get_map_areas(GLParser &parser)
+{
+  GPList<GMapArea> areas;
+  scan_annotations(parser, nullptr, &areas, nullptr, nullptr);
+  return areas;
+}
+
+AnnotationMetadata legacy_ant::get_metadata(GLParser &parser)
+{
+  AnnotationMetadata metadata;
+  scan_annotations(parser, nullptr, nullptr, &metadata, nullptr);
+  return metadata;
+}
+
+GUTF8String legacy_ant::get_xmpmetadata(GLParser &parser)
+{
+  GUTF8String xmp;
+  scan_annotations(parser, nullptr, nullptr, nullptr, &xmp);
+  return xmp;
+}
+
+void legacy_ant::del_all_items(const char *name, GLParser &parser)
 {
   erase_annotations(parser.get_list(), name);
 }
@@ -1262,11 +1338,14 @@ write_links(GLParser &parser, const GPList<GMapArea> &areas)
 // Use the records actually emitted by the encoder, including its rules
 // for omitted defaults and unsupported options. Every record has a tag.
 static bool
-collect_annotations(GLParser &parser, const DjVuANT &ant)
+collect_annotations(const DjVuANT &ant, ByteStream *output)
 {
+  GLParser parser;
   write_view_options(parser, ant);
   write_metadata(parser, ant.metadata, ant.xmpmetadata);
   write_links(parser, ant.map_areas);
+  if (output)
+    parser.print(*output, 1);
   return !parser.get_list().isempty();
 }
 
@@ -1276,10 +1355,8 @@ template<class Emit>
 static void
 print_annotations(const DjVuANT &ant, Emit emit)
 {
-  GLParser parser;
-  collect_annotations(parser, ant);
   const auto stream = ByteStream::create();
-  parser.print(*stream, 1);
+  collect_annotations(ant, stream);
   stream->seek(0);
   emit(*stream, stream->size());
 }
@@ -1306,8 +1383,7 @@ DjVuANT::encode_raw(void) const
 bool
 DjVuANT::is_empty(void) const
 {
-  GLParser parser;
-  return !collect_annotations(parser, *this);
+  return !collect_annotations(*this, nullptr);
 }
 
 static void
