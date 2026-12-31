@@ -19,6 +19,12 @@ compare all pages across three export settings. The
 [JB2 checks](cxx11.md#shared-jb2-reading-order) cover the shared C++11
 sorter and compare output from the three encoders.
 
+## Document text and compatibility
+
+See [Reading document text as UTF-8](encoding.md) for recognized
+encodings, BOM handling, legacy OCR offsets, validation and the
+migration checks for the six sample documents.
+
 ## Branches and synchronization
 
 - Only bring [SourceForge](https://sourceforge.net/p/djvu/djvulibre-git/) changes into branches with upstream names. Preserve existing history and tags. Keep the GitHub landing page already present on `master`.
@@ -177,6 +183,12 @@ Use the [ASan, UBSan and LSan driver](sanitizers.md) in a separate Linux build.
 It executes the existing native regression checks without changing the shipped library.
 
 ## Local static analysis
+
+The [sixth dependency review](dependencies.md#sixth-pass-after-1db94a1)
+measures the 13 closest partial reductions. Four reached ten dependencies
+or fewer, eight improved and one kept the same count. The full quality
+suite reports 30 locations. See the [UTF-8 migration tests](encoding.md#regression-checks)
+when comparing older OCR and XML output.
 
 The [fifth dependency review](dependencies.md#fifth-pass-after-aeb6b0d)
 tracks all 50 locations. Sixteen reached ten dependencies or fewer and

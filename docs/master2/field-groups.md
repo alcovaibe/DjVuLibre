@@ -115,11 +115,16 @@ members. The installed C headers require no migration.
 
 Run the following on Linux with GCC for each configured build. The
 probe compiles two small executables with the same configuration. It
-compares 167 member offsets and sizes and checks the size and alignment
-of nine types and the derived editor. The [fifth dependency review](dependencies.md#fifth-pass-after-aeb6b0d)
+compares 194 member offsets and sizes and checks the size and alignment
+of thirteen types and the derived editor. The [fifth dependency review](dependencies.md#fifth-pass-after-aeb6b0d)
 added nine checks to the original 158. They cover the bookmark lock
 and list in `DjVmNav`, five fields in `DjVuNavDir` including both page
-lookups, and both file indexes in `DjVmDir0`. These private storage
+lookups, and both file indexes in `DjVmDir0`. The
+[sixth review](dependencies.md#sixth-pass-after-1db94a1) adds 27 more
+checks. They cover the two polygon axes and three scalar fields in
+`GMapPoly`, five dictionary fields, four JB2 image fields and the
+thirteen MMR fields, including both scanline buffers and the bit input.
+These private storage
 changes leave the 68 protected paths above intact. Private access is
 enabled only for the offset probes.
 

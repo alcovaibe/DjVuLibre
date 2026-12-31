@@ -2,6 +2,136 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Sixth pass after 1db94a1
+
+The [before build](https://github.com/alcovaibe/DjVuLibre/commit/1db94a1241217d107e8b663c027bb20839cb26d9)
+had 34 results in the [same five quality queries](../../tests/master2/quality.qls).
+The candidate has **30**, all from `cpp/architecture/classes-with-many-dependencies`.
+Four declarations left the report. None entered it. No query, exclusion
+or threshold changed. These local runs measure architecture and
+maintainability. They do not measure vulnerabilities.
+
+The selection is the first 13 entries in the previous table of 23
+partial reductions, ordered by proximity to ten. `DjVuToPS` and
+`DjVuPort` tied at 19, so the existing order broke the tie. As in the
+previous pass, take the highest measurement per template location.
+The sum for these 13 locations fell from **199 to 158** (20.6%).
+
+| Class | Before | After | In declarations after |
+| --- | ---: | ---: | ---: |
+| `IWPixmap::Encode` | 11 | 11 | 11 |
+| `DataPool::OpenFiles` | 11 | **10** | 10 |
+| `GMapTemplate` | 12 | **10** | 6 |
+| `GIFFManager` | 13 | 12 | 12 |
+| `DjVuTXT` | 14 | 13 | 12 |
+| `DjVuTXT::Zone` | 15 | 11 | 11 |
+| `GMapPoly` | 15 | 11 | 11 |
+| `JB2Image` | 17 | 12 | 12 |
+| `DjVuErrorList` | 18 | 14 | 13 |
+| `JB2Dict` | 18 | **10** | 10 |
+| `GBitmap` | 18 | 17 | 15 |
+| `MMRDecoder` | 18 | **10** | 10 |
+| `DjVuToPS` | 19 | 17 | 17 |
+
+Four reached the threshold. Eight others improved. All nine remaining
+locations already exceed ten in declarations alone. The code still
+exposes the original method signatures, including the mask, pixmap,
+stream and encoder parameters of `IWPixmap::Encode`. Reducing the
+count further requires a separate study of interfaces, inheritance
+and storage. The complete header probes also remove duplicate smart
+pointer dependencies elsewhere in this extraction. `DjVuDocument`
+went from 66 to 65, `DjVuImage` from 30 to 29 and `JB2Dict::JB2Codec`
+from 34 to 33. Those three results are outside the 13 above.
+
+### Responsibilities and regression coverage
+
+* The open-file registry owns the service object, list and lock in
+  one process-lifetime allocation. C++11 local initialization guards
+  the first use of both registries reached by `DataPool::close_all`.
+  [Cache tests](../../tests/master2/cache-port.cpp) exercise concurrent
+  close, sharing, eviction, reopening, port routing and the independent
+  error and status queues. The simple port handles local file requests.
+* Map storage handles key iteration, count, deletion and copying.
+  [Container and bitmap tests](../../tests/master2/lizard-codecs.cpp)
+  cover collisions, copies, data donation, RLE and cropping. The
+  bitmap ownership helpers accept byte buffers only.
+  [IFF tests](../../tests/master2/iff-manager.cpp) cover nested and
+  empty chunks. The parent attaches a child after reading it.
+* [Text conversion](encoding.md) shares zone traversal and preserves
+  original byte offsets until the entire tree is available. Polygon
+  axes now own their coordinate arrays and transformations.
+  [Annotation tests](../../tests/master2/annotation-io.cpp) exercise
+  copies, bounds, translation, scaling and the C annotation reader.
+* JB2 groups local shapes with their bounding boxes and gives blits
+  their own list. MMR separates run buffers from bit input and decoding
+  tables. [Codec checks](../../tests/master2/codec-roundtrip.cpp)
+  include inherited shapes, shared dictionaries, striped input and
+  malformed headers. Clients can include `JB2Image.h` or `DjVuImage.h`
+  directly and use their stream or layer types. The ABI test compiles
+  both clients separately.
+* PostScript planning separates page order, booklet sides and offsets
+  from rendering. [Print tests](../../tests/master2/print-options.c)
+  cover reversed pages, EPS and booklets. A local comparison of 80
+  invocation pairs matched all 66 successful outputs after removing
+  only `%%CreationDate`. The 14 rejected invocations matched in status
+  and message. Four included different source paths and line numbers.
+* A failed first IW44 color chunk could leave the luma encoder live
+  without both chroma planes. A retry in the allocation test produced
+  12 bytes instead of 18. Temporary owners now release the planes to
+  the session only when construction succeeds. [Progressive forms](../../tests/master2/iw44-chunks.cpp)
+  checks a second session against the complete first form. All three
+  allocation failures now allow a retry identical to a clean encoder.
+
+### Repeating the checks
+
+Use the [clean database procedure](#reproducing-the-third-pass) and
+the [metric rules](#counting-the-original-50-locations) on both trees.
+The two full builds used GCC on Linux x86-64, CodeQL CLI 2.27.7,
+`codeql/cpp-queries` 1.10.2, C++11, system libjpeg-turbo 2.1.5
+and TIFF 4.7.0. The minimal builds disabled JPEG, TIFF, XML tools
+and shared libraries. These are separate from the pinned codec matrix.
+
+Run `make check` on both native profiles and the installed `smoke.sh`
+tests. The latter passed 20 full and 16 minimal groups. See the
+[UTF-8 comparison](encoding.md#regression-checks) for the exact
+historical OCR difference and the full XML validation.
+
+To inject failures without replacing the allocator of any application
+or shared library, use a separate executable and a minimal GCC static
+build. Set `build` to the configured build directory and `prefix` to its
+install prefix. Run from the matching source tree. The class dump
+supplies the plane allocation size for this configuration.
+
+```sh
+work=$(mktemp -d)
+g++ -std=c++11 -DHAVE_CONFIG_H -I"$build" -Ilibdjvu -DNDEBUG \
+    -fdump-lang-class="$work/classes" -fsyntax-only libdjvu/IW44EncodeCodec.cpp
+size=$(awk '/^Class .*IW44Image::Codec::Encode$/ {getline; sub("size=", "", $1); print $1; exit}' "$work/classes")
+g++ -std=c++11 -DHAVE_CONFIG_H -I"$build" -Ilibdjvu -DNDEBUG \
+    tests/master2/iw44-retry.cpp "$prefix/lib/libdjvulibre.a" \
+    -lm -pthread -o "$work/retry"
+"$work/retry" "$size"
+```
+
+### Compatibility checks
+
+* Relative to 1db94a1 the installed headers, SONAME, 2,864 dynamic and
+  2,867 distinct static definitions match. The same C11 and C++98
+  clients ran with each shared library. The C++11 and C++17 probes
+  matched 74 virtual tables and 281 original class layouts against the
+  C++98 snapshot and compared nine new storage layouts. The
+  [field checks](field-groups.md#source-and-binary-compatibility)
+  verified 194 offsets and sizes plus 68 protected paths.
+* Private C++ headers in the source distribution have new storage
+  groups. Programs reaching private fields directly need to adapt.
+  The changes do not address the older differences from upstream
+  documented in the fifth pass.
+* LLVM-MinGW cross-builds used XML tools without JPEG or TIFF on all
+  three targets. DLL exports matched 3,052 on x86, 3,053 on x64 and
+  3,052 on ARM64. Imports resolved for 17 tools and one C client on
+  each target. The fifth pass used extra ARM64 codecs. Native Windows
+  execution and MSVC were not tested.
+
 ## Fifth pass after aeb6b0d
 
 The [starting revision](https://github.com/alcovaibe/DjVuLibre/commit/aeb6b0d4dec53f7fe87f6b526de290d7cf6e3df6)

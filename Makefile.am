@@ -74,7 +74,8 @@ EXTRA_DIST += tests/master2/switch-ddjvu.py
 EXTRA_DIST += tests/master2/switch-tiff.py tests/master2/switch-tiff.c
 
 EXTRA_DIST += docs/master2/field-groups.md tests/master2/field-layout.py
-EXTRA_DIST += docs/master2/dependencies.md
+EXTRA_DIST += docs/master2/dependencies.md docs/master2/encoding.md
+EXTRA_DIST += tests/master2/iw44-retry.cpp
 EXTRA_DIST += tests/master2/save-job.c
 EXTRA_DIST += tests/master2/xml-session.cpp
 
