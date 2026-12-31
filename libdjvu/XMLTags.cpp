@@ -140,17 +140,24 @@ isspaces(const GUTF8String &raw)
   return (raw.nextNonSpace() == (int)raw.length());
 }
 
-void
-lt_XMLTags::ParseValues(char const *t, GMap<GUTF8String,GUTF8String> &args,bool downcase)
+// Tag constructors and processing instructions share attribute decoding.
+static void
+parse_attributes(const char *text, GMap<GUTF8String,GUTF8String> &args, bool downcase)
 {
-  GUTF8String argn;
-  char const *tt;
-  while((argn=getargn(t,tt)).length())
-  {
-    if(downcase)
-      argn=argn.downcase();
-    args[argn]=getargv(tt,t).fromEscaped();
-  }
+  const char *value;
+  GUTF8String key;
+  while ((key = getargn(text, value)).length())
+    {
+      if (downcase)
+        key = key.downcase();
+      args[key] = getargv(value, text).fromEscaped();
+    }
+}
+
+void
+lt_XMLTags::ParseValues(const char *text, GMap<GUTF8String,GUTF8String> &args, bool downcase)
+{
+  parse_attributes(text, args, downcase);
 }
 
 lt_XMLTags::~lt_XMLTags() {}
@@ -161,14 +168,7 @@ lt_XMLTags::lt_XMLTags(const char n[]) : startline(0)
 {
   char const *t;
   name=tagtoname(n,t);
-  ParseValues(t,args);
-}
-
-void
-lt_XMLTags::init(const GP<ByteStream> &bs)
-{
-  GP<XMLByteStream> gxmlbs=XMLByteStream::create(bs);
-  init(*gxmlbs);
+  parse_attributes(t, args, true);
 }
 
 void
@@ -196,7 +196,7 @@ read_instruction(XMLByteStream &xmlbs, GUTF8String &tag,
   const GUTF8String instruction = tag.substr(2, -1);
   if (tagtoname(instruction, attributes).downcase() != "xml")
     return;
-  lt_XMLTags::ParseValues(attributes, args);
+  parse_attributes(attributes, args, true);
   // XMLByteStream selected the input encoding before any body bytes
   // were interpreted. The declaration must not trigger a second read.
 }
@@ -282,7 +282,7 @@ read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
           char const *n;
           GUTF8String xtag = tag.substr(1,-1); 
           name=tagtoname(xtag, n);
-          lt_XMLTags::ParseValues(n,args);
+          parse_attributes(n, args, true);
           t=&root;
           level.append(t);
         }else
@@ -306,6 +306,20 @@ read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
       }
     }
   }
+}
+
+static void
+read_elements(const GP<ByteStream> &source, lt_XMLTags &root, GUTF8String &name,
+              GMap<GUTF8String,GUTF8String> &args)
+{
+  const GP<XMLByteStream> xml = XMLByteStream::create(source);
+  read_elements(*xml, root, name, args);
+}
+
+void
+lt_XMLTags::init(const GP<ByteStream> &bs)
+{
+  read_elements(bs, *this, name, args);
 }
 
 void
@@ -340,21 +354,27 @@ index_children(const GPList<lt_XMLTags> &children, const char *attribute,
     }
 }
 
+static void
+index_parents(const GPList<lt_XMLTags> &list, const char *tagname, const char *attribute,
+              GMap<GUTF8String, GP<lt_XMLTags> > &index)
+{
+  for (GPosition pos = list; pos; ++pos)
+    {
+      const GP<lt_XMLTags> &parent = list[pos];
+      if (!parent)
+        continue;
+      const GPosition children = parent->contains(tagname);
+      if (children)
+        index_children((*parent)[children], attribute, index);
+    }
+}
+
 void
 lt_XMLTags::get_Maps(char const tagname[], char const argn[],
                      GPList<lt_XMLTags> list,
                      GMap<GUTF8String, GP<lt_XMLTags> > &map)
 {
-  for (GPosition pos=list; pos; ++pos)
-    {
-      const GP<lt_XMLTags> &parent = list[pos];
-      if (parent)
-        {
-          GPosition children = parent->contains(tagname);
-          if (children)
-            index_children((*parent)[children], argn, map);
-        }
-    }
+  index_parents(list, tagname, argn, map);
 }
 
 static GUTF8String
@@ -367,36 +387,36 @@ opening_tag(const GUTF8String &name, const GMap<GUTF8String,GUTF8String> &args)
   return tag;
 }
 
-void
-lt_XMLTags::write(ByteStream &bs,bool const top) const
+static void
+write_element(const lt_XMLTags &element, ByteStream &out)
 {
-  if(name.length())
-  {
-    GUTF8String tag = opening_tag(name, args);
-    GPosition tags=content;
-    if(tags||raw.length()) 
+  const GUTF8String &name = element.get_name();
+  if (!name.length())
+    return;
+  const auto &content = element.get_content();
+  const GUTF8String &text = element.get_raw();
+  GUTF8String tag = opening_tag(name, element.get_args());
+  if (content.isempty() && !text.length())
+    tag += "/>";
+  else
     {
-      tag+=">";
-      bs.writall((const char *)tag,tag.length());
-      tag="</"+name+">";
-      if(raw.length())
-      {
-        bs.writestring(raw);
-      }
-      for(;tags;++tags)
-      {
-        content[tags].write(bs);
-      }
-    }else if(!raw.length())
-    {
-      tag+="/>";
+      tag += ">";
+      out.writall((const char *)tag, tag.length());
+      if (text.length())
+        out.writestring(text);
+      for (GPosition pos = content; pos; ++pos)
+        content[pos].write(out);
+      tag = "</" + name + ">";
     }
-    bs.writall((const char *)tag,tag.length());
-  }
-  if(top)
-  {
-     bs.writall("\n",1);
-  }
+  out.writall((const char *)tag, tag.length());
+}
+
+void
+lt_XMLTags::write(ByteStream &bs, bool const top) const
+{
+  write_element(*this, bs);
+  if (top)
+    bs.writall("\n", 1);
 }
 
 void

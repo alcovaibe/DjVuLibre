@@ -265,6 +265,18 @@ void expressions()
         "read the expression after a malformed string");
 }
 
+void mixed_xml_content()
+{
+  const char xml[] = "<p>A<i/>B<b/>C<i/>D</p>";
+  GP<lt_XMLTags> root = lt_XMLTags::create(ByteStream::create(xml, sizeof(xml) - 1));
+  check(root->get_Tags("i").size() == 2 && root->get_Tags("missing").isempty() &&
+        !root->contains("missing"), "named children and missing tag lookup");
+  GP<ByteStream> result = ByteStream::create();
+  root->write(*result, false);
+  result->seek(0);
+  check(result->getAsUTF8() == xml, "text stays after its own XML element");
+}
+
 void catalogue_entries()
 {
   // Lookup must prefer the last named entry across all BODY elements.
@@ -281,8 +293,13 @@ void catalogue_entries()
   GP<ByteStream> copy = ByteStream::create();
   root->write(*copy);
   copy->seek(0);
+  const char previous[] = "<ROOT><BODY><MESSAGE name=\"title\" value=\"old\"/>"
+                          "<MESSAGE name=\"unique\" value=\"saved\"/></BODY></ROOT>";
+  DjVuMessageLite::AddByteStreamLater(ByteStream::create(previous, sizeof(previous)-1));
   DjVuMessageLite::AddByteStreamLater(copy);
   const DjVuMessageLite &messages = DjVuMessageLite::create_lite();
+  check(messages.LookUp(ERR_MSG("unique")) == "saved" &&
+        &messages == &DjVuMessageLite::create_lite(), "catalogue queue retains prior entries");
   check(messages.LookUp(ERR_MSG("title") "\titem") == "9 & item",
         "escaped value and message number survive XML serialization");
   check(messages.LookUp(ERR_MSG("plain")) == "A & B", "catalogue text without a value attribute");
@@ -469,6 +486,7 @@ int main()
     expressions();
     message_fields();
     catalogue_entries();
+    mixed_xml_content();
     links();
     annotation_geometry();
     annotation_fields();

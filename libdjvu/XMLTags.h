@@ -180,7 +180,7 @@ lt_XMLTags::addtag (GP<lt_XMLTags> x)
 inline void
 lt_XMLTags::addraw (GUTF8String r)
 {
-  GPosition pos=content;
+  GPosition pos=content.lastpos();
   if(pos)
   {
     content[pos].raw+=r;

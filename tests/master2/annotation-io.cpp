@@ -43,6 +43,34 @@ void expect_id(const GP<ByteStream> &stream, const char *id)
   stream->seek(0);
 }
 
+void annotation_copy()
+{
+  GP<DjVuANT> source = DjVuANT::create();
+  source->metadata["Title"] = "One \"page\"";
+  source->xmpmetadata = "<title>Two</title>";
+  source->mode = DjVuANT::MODE_BW;
+  for (int i = 0; i != 2; ++i)
+    {
+      GP<GMapArea> area(GMapRect::create(GRect(i + 1, 2, 10, 20)));
+      area->url = i ? "#2" : "#1";
+      source->map_areas.append(area);
+    }
+  GP<DjVuANT> copy = source->copy();
+  const GUTF8String raw = copy->encode_raw();
+  source->map_areas[source->map_areas.firstpos()]->url = "#changed";
+  source->metadata["Title"] = "Changed";
+  check(copy->encode_raw() == raw && source->encode_raw() != raw,
+        "independent hyperlinks and metadata");
+  GP<ByteStream> bytes = ByteStream::create((const char *)raw, raw.length());
+  GP<DjVuANT> result = DjVuANT::create();
+  result->decode(*bytes);
+  const auto &areas = result->map_areas;
+  check(result->mode == DjVuANT::MODE_BW && areas.size() == 2 &&
+        areas[areas.firstpos()]->url == "#1" && areas[areas.lastpos()]->url == "#2" &&
+        result->metadata["Title"] == "One \"page\"" &&
+        result->xmpmetadata == "<title>Two</title>", "annotation record order and quoting");
+}
+
 void polygon_coordinates()
 {
   const int x[] = {-4, 0, 5, 5, -4};
@@ -244,6 +272,7 @@ int main()
     empty_page();
     annotation_syntax();
     polygon_coordinates();
+    annotation_copy();
     wide_annotation("ANTa");
     wide_annotation("ANTz");
     mixed_page(false);

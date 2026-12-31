@@ -127,11 +127,41 @@ static const char numberstring[]="number";
 static const char bodystring[]="BODY";
 static const char messagestring[]="MESSAGE";
 
+namespace {
+struct PendingCatalogues
+{
+  GPList<ByteStream> &streams;
+
+  void defer(const GP<ByteStream> &stream)
+  {
+    streams.append(stream);
+  }
+
+  // Keep the head pending until its entries have been loaded. The
+  // next iteration also sees any streams queued during the callback.
+  template<class Load>
+  void drain(Load load)
+  {
+    while (GPosition pos = streams.firstpos())
+      {
+        load(streams[pos]);
+        streams.del(pos);
+      }
+  }
+};
+
+PendingCatalogues &pending_catalogues()
+{
+  static GPList<ByteStream> streams;
+  static PendingCatalogues queue{streams};
+  return queue;
+}
+}
+
 GPList<ByteStream> &
 DjVuMessageLite::getByteStream(void)
 {
-  static GPList<ByteStream> gbs;
-  return gbs;
+  return pending_catalogues().streams;
 }
 
 GP<DjVuMessageLite> &
@@ -148,26 +178,19 @@ DjVuMessageLite::getDjVuMessageLite(void)
 void
 DjVuMessageLite::AddByteStreamLater(const GP<ByteStream> &bs)
 {
-  getByteStream().append(bs);
+  pending_catalogues().defer(bs);
 }
 
-//  There is only object of class DjVuMessage in a program, and here it is:
-//DjVuMessage  DjVuMsg;
 const DjVuMessageLite &
 DjVuMessageLite::create_lite(void)
 {
-  GP<DjVuMessageLite> &static_message=getDjVuMessageLite();
-  if(!static_message)
-  {
-    static_message=new DjVuMessageLite;
-  }
-  DjVuMessageLite &m=*static_message;
-  GPList<ByteStream> &bs = getByteStream();
-  for(GPosition pos;(pos=bs);bs.del(pos))
-  {
-    m.AddByteStream(bs[pos]);
-  }
-  return m;
+  GP<DjVuMessageLite> &message = getDjVuMessageLite();
+  if (!message)
+    message = new DjVuMessageLite;
+  pending_catalogues().drain([&](const GP<ByteStream> &stream) {
+    message->AddByteStream(stream);
+  });
+  return *message;
 }
 
 // Constructor

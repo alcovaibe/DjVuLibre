@@ -1009,20 +1009,29 @@ visit_annotations(GLParser &parser, const char *name, Visit visit)
     }
 }
 
+typedef GMap<GUTF8String, GUTF8String> AnnotationMetadata;
+
+static void
+read_metadata_record(GLObject &record, AnnotationMetadata &result)
+{
+  const auto &items = record.get_list();
+  for (GPosition pos = items; pos; ++pos)
+    {
+      GLObject &item = *items[pos];
+      if (item.get_type() == GLObject::LIST)
+        {
+          const GUTF8String name = item.get_name();
+          result[name] = item[0]->get_string();
+        }
+    }
+}
+
 GMap<GUTF8String, GUTF8String>
 DjVuANT::get_metadata(GLParser &parser)
 {
-  GMap<GUTF8String, GUTF8String> result;
+  AnnotationMetadata result;
   visit_annotations(parser, METADATA_TAG, [&](GLObject &record) {
-    for (int i = 0; i < record.get_list().size(); ++i)
-      {
-        GLObject &item = *record[i];
-        if (item.get_type() == GLObject::LIST)
-          {
-            const GUTF8String name = item.get_name();
-            result[name] = item[0]->get_string();
-          }
-      }
+    read_metadata_record(record, result);
     return false;
   });
   return result;
@@ -1149,14 +1158,20 @@ annotation_link(GLObject &obj)
   return area;
 }
 
+static void
+append_link(GLObject &record, GPList<GMapArea> &areas)
+{
+  GP<GMapArea> area = annotation_link(record);
+  if (area)
+    areas.append(area);
+}
+
 GPList<GMapArea>
 DjVuANT::get_map_areas(GLParser &parser)
 {
   GPList<GMapArea> areas;
   visit_annotations(parser, GMapArea::MAPAREA_TAG, [&](GLObject &record) {
-    GP<GMapArea> area = annotation_link(record);
-    if (area)
-      areas.append(area);
+    append_link(record, areas);
     return false;
   });
   return areas;
@@ -1201,84 +1216,59 @@ print_annotations(GLParser &parser)
   return text;
 }
 
+static void
+write_view_options(GLParser &parser, const DjVuANT &ant)
+{
+  GUTF8String buffer;
+  if (ant.bg_color != default_bg_color)
+    {
+      buffer.format("(" BACKGROUND_TAG " #%06lX)", ant.bg_color & 0xffffffUL);
+      parser.parse(buffer);
+    }
+  if (ant.zoom > 0 || (ant.zoom >= DjVuANT::ZOOM_STRETCH && ant.zoom <= DjVuANT::ZOOM_PAGE))
+    {
+      GUTF8String zoom = ant.zoom < 0 ? GUTF8String(zoom_strings[-ant.zoom])
+                                      : "d" + GUTF8String(ant.zoom);
+      parser.parse("(" ZOOM_TAG " " + zoom + ")");
+    }
+  if (ant.mode > DjVuANT::MODE_UNSPEC && ant.mode < mode_strings_size)
+    parser.parse("(" MODE_TAG " " + GUTF8String(mode_strings[ant.mode]) + ")");
+  if (ant.hor_align != DjVuANT::ALIGN_UNSPEC || ant.ver_align != DjVuANT::ALIGN_UNSPEC)
+    parser.parse(GUTF8String("(" ALIGN_TAG " ") + alignment_name(ant.hor_align)
+                 + " " + alignment_name(ant.ver_align) + ")");
+}
+
+static void
+write_metadata(GLParser &parser, const AnnotationMetadata &metadata,
+               const GUTF8String &xmp)
+{
+  if (!metadata.isempty())
+    {
+      GUTF8String text("(" METADATA_TAG);
+      for (GPosition pos = metadata; pos; ++pos)
+        text += " (" + metadata.key(pos) + " " + make_c_string(metadata[pos]) + ")";
+      parser.parse(text + " )");
+    }
+  if (!!xmp)
+    parser.parse("(" XMP_TAG " " + make_c_string(xmp) + ")");
+}
+
+static void
+write_links(GLParser &parser, const GPList<GMapArea> &areas)
+{
+  for (GPosition pos = areas; pos; ++pos)
+    parser.parse(areas[pos]->print());
+}
+
 GUTF8String
 DjVuANT::encode_raw(void) const
 {
-   GUTF8String buffer;
-   GLParser parser;
-
-      //*** Background color
-   del_all_items(BACKGROUND_TAG, parser);
-   if (bg_color!=default_bg_color)
-   {
-      buffer.format("(" BACKGROUND_TAG " #%02X%02X%02X)",
-	      (unsigned int)((bg_color & 0xff0000) >> 16),
-	      (unsigned int)((bg_color & 0xff00) >> 8),
-	      (unsigned int)(bg_color & 0xff));
-      parser.parse(buffer);
-   }
-
-      //*** Zoom
-   del_all_items(ZOOM_TAG, parser);
-   if (zoom>0 || (zoom>=ZOOM_STRETCH && zoom<=ZOOM_PAGE))
-   {
-      buffer="(" ZOOM_TAG " ";
-      if (zoom < 0)
-        buffer += zoom_strings[-zoom];
-      else
-        buffer += "d"+GUTF8String(zoom);
-      buffer+=")";
-      parser.parse(buffer);
-   }
-
-      //*** Mode
-   del_all_items(MODE_TAG, parser);
-   if (mode!=MODE_UNSPEC)
-   {
-      const int i=mode-1;
-      if((i>=0)&& (i<mode_strings_size))
-      { 
-        buffer="(" MODE_TAG " " + GUTF8String(mode_strings[mode]) + ")";
-      }
-      parser.parse(buffer);
-   }
-
-      //*** Alignment
-   del_all_items(ALIGN_TAG, parser);
-   if (hor_align!=ALIGN_UNSPEC || ver_align!=ALIGN_UNSPEC)
-   {
-      buffer = GUTF8String("(" ALIGN_TAG " ") + alignment_name(hor_align)
-        + " " + alignment_name(ver_align) + ")";
-      parser.parse(buffer);
-   }
-      //*** Metadata
-   del_all_items(METADATA_TAG, parser);
-   if (!metadata.isempty())
-     {
-       GUTF8String mdatabuffer("(");
-       mdatabuffer +=  METADATA_TAG ;
-       for (GPosition pos=metadata; pos; ++pos)
-         mdatabuffer +=" (" + metadata.key(pos) + " " + make_c_string(metadata[pos]) + ")";
-       mdatabuffer += " )";
-       parser.parse(mdatabuffer);
-     }
-      //*** XMP Metadata
-   del_all_items(XMP_TAG, parser);
-   if (!!xmpmetadata)
-     {
-       GUTF8String mdatabuffer("(");
-       mdatabuffer +=  XMP_TAG;
-       mdatabuffer += " " + make_c_string(xmpmetadata) + ")";
-       parser.parse(mdatabuffer);
-     }
-     //*** Mapareas
-   del_all_items(GMapArea::MAPAREA_TAG, parser);
-   for(GPosition pos=map_areas;pos;++pos)
-     {
-       GUTF8String mapareabuffer = map_areas[pos]->print();
-       parser.parse(mapareabuffer);
-     }
-   return print_annotations(parser);
+  // Each record type is emitted once into a fresh parser, in wire order.
+  GLParser parser;
+  write_view_options(parser, *this);
+  write_metadata(parser, metadata, xmpmetadata);
+  write_links(parser, map_areas);
+  return print_annotations(parser);
 }
 
 bool
@@ -1291,15 +1281,20 @@ DjVuANT::is_empty(void) const
    return raw.length()==0;
 }
 
+static void
+clone_links(const GPList<GMapArea> &areas, GPList<GMapArea> &result)
+{
+  result.empty();
+  for (GPosition pos = areas; pos; ++pos)
+    result.append(areas[pos]->get_copy());
+}
+
 GP<DjVuANT>
 DjVuANT::copy(void) const
 {
-   GP<DjVuANT> ant=new DjVuANT(*this);
-      // Now process the list of hyperlinks.
-   ant->map_areas.empty();
-   for(GPosition pos=map_areas;pos;++pos)
-      ant->map_areas.append(map_areas[pos]->get_copy());
-   return ant;
+  GP<DjVuANT> ant = new DjVuANT(*this);
+  clone_links(map_areas, ant->map_areas);
+  return ant;
 }
 
 //***************************************************************************
