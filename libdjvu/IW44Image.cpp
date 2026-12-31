@@ -165,7 +165,7 @@ mmx_bv_1 ( short* &q, short* e, int s, int s3 )
     {
       int a = (int)q[-s] + (int)q[s];
       int b = (int)q[-s3] + (int)q[s3];
-      *q -= (((a<<3)+a-b+16)>>5);
+      *q -= iw44_lift(a, b);
       q ++;
   }
   while (q+3 < e)
@@ -209,7 +209,7 @@ mmx_bv_2 ( short* &q, short* e, int s, int s3 )
     {
       int a = (int)q[-s] + (int)q[s];
       int b = (int)q[-s3] + (int)q[s3];
-      *q += (((a<<3)+a-b+8)>>4);
+      *q += iw44_interpolate(a, b);
       q ++;
     }
   while (q+3 < e)
@@ -318,7 +318,7 @@ filter_bh(short *p, int w, int h, int rowsize, int scale)
             a2 = q[s];
           if (q+s3 < e)
             a3 = q[s3];
-          b2 = b3 = q[0] - ((((a1+a2)<<3)+(a1+a2)-a0-a3+16) >> 5);
+          b2 = b3 = q[0] - iw44_lift(a1+a2, a0+a3);
           q[0] = b3;
           q += s+s;
         }
@@ -330,7 +330,7 @@ filter_bh(short *p, int w, int h, int rowsize, int scale)
           a2 = a3;
           if (q+s3 < e)
             a3 = q[s3];
-          b3 = q[0] - ((((a1+a2)<<3)+(a1+a2)-a0-a3+16) >> 5);
+          b3 = q[0] - iw44_lift(a1+a2, a0+a3);
           q[0] = b3;
           q += s+s;
         }
@@ -344,7 +344,7 @@ filter_bh(short *p, int w, int h, int rowsize, int scale)
           a2 = a3;
           if (q+s3 < e)
             a3 = q[s3];
-          b3 = q[0] - ((((a1+a2)<<3)+(a1+a2)-a0-a3+16) >> 5);
+          b3 = q[0] - iw44_lift(a1+a2, a0+a3);
           q[0] = b3;
           q[-s3] = q[-s3] + ((b1+b2+1)>>1);
           q += s+s;
@@ -359,9 +359,9 @@ filter_bh(short *p, int w, int h, int rowsize, int scale)
           b0=b1; 
           b1=b2; 
           b2=b3;
-          b3 = q[0] - ((((a1+a2)<<3)+(a1+a2)-a0-a3+16) >> 5);
+          b3 = q[0] - iw44_lift(a1+a2, a0+a3);
           q[0] = b3;
-          q[-s3] = q[-s3] + ((((b1+b2)<<3)+(b1+b2)-b0-b3+8) >> 4);
+          q[-s3] = q[-s3] + iw44_interpolate(b1+b2, b0+b3);
           q += s+s;
         }
       while (q < e)
@@ -374,9 +374,9 @@ filter_bh(short *p, int w, int h, int rowsize, int scale)
           b0=b1; 
           b1=b2; 
           b2=b3;
-          b3 = q[0] - ((((a1+a2)<<3)+(a1+a2)-a0-a3+16) >> 5);
+          b3 = q[0] - iw44_lift(a1+a2, a0+a3);
           q[0] = b3;
-          q[-s3] = q[-s3] + ((((b1+b2)<<3)+(b1+b2)-b0-b3+8) >> 4);
+          q[-s3] = q[-s3] + iw44_interpolate(b1+b2, b0+b3);
           q += s+s;
         }
       while (q-s3 < e)
@@ -1679,7 +1679,7 @@ IW44Image::Transform::Decode::YCbCr_to_RGB(GPixel *p, int w, int h, int rowsize)
           int t3 = y + 128 - t1;
           int tr = y + 128 + t2;
           int tg = t3 - (t2 >> 1);
-          int tb = t3 + (b << 1);
+          int tb = t3 + 2*b;
           q->r = max(0,min(255,tr));
           q->g = max(0,min(255,tg));
           q->b = max(0,min(255,tb));

@@ -12,6 +12,19 @@ namespace DJVU {
 #endif
 namespace {
 
+// The four-tap filters use signed samples. Multiplication by nine
+// is defined for negative sums too, unlike shifting them left in C++11.
+// Keep the two rounding constants identical in both transform directions.
+inline int iw44_interpolate(int near_sum, int far_sum)
+{
+  return (9*near_sum - far_sum + 8) >> 4;
+}
+
+inline int iw44_lift(int near_sum, int far_sum)
+{
+  return (9*near_sum - far_sum + 16) >> 5;
+}
+
 // The MMX paths leave any unprocessed tail for these scalar kernels.
 template<int Direction>
 inline void
@@ -22,7 +35,7 @@ lift_vertical(short *q, short *end, int stride, int scale)
     {
       const int near_sum = q[-stride] + q[stride];
       const int far_sum = q[-far_stride] + q[far_stride];
-      *q += Direction * ((9*near_sum - far_sum + 16) >> 5);
+      *q += Direction * iw44_lift(near_sum, far_sum);
     }
 }
 
@@ -35,7 +48,7 @@ interpolate_vertical(short *q, short *end, int stride, int scale)
     {
       const int near_sum = q[-stride] + q[stride];
       const int far_sum = q[-far_stride] + q[far_stride];
-      *q += Direction * ((9*near_sum - far_sum + 8) >> 4);
+      *q += Direction * iw44_interpolate(near_sum, far_sum);
     }
 }
 
@@ -62,7 +75,7 @@ lift_vertical_edge(short *row, int width, int y, int height, int stride, int sca
                          + (y+1 < height ? row[x+stride] : 0);
       const int far_sum = (y >= 3 ? row[x-far_stride] : 0)
                         + (y+3 < height ? row[x+far_stride] : 0);
-      row[x] += Direction * ((9*near_sum - far_sum + 16) >> 5);
+      row[x] += Direction * iw44_lift(near_sum, far_sum);
     }
 }
 

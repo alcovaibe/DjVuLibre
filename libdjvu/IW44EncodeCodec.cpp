@@ -317,7 +317,7 @@ mmx_fv_1 ( short* &q, short* e, int s, int s3 )
     {
       int a = (int)q[-s] + (int)q[s];
       int b = (int)q[-s3] + (int)q[s3];
-      *q -= (((a<<3)+a-b+8)>>4);
+      *q -= iw44_interpolate(a, b);
       q++;
     }
   while (q+3<e)
@@ -360,7 +360,7 @@ mmx_fv_2 ( short* &q, short* e, int s, int s3 )
     {
       int a = (int)q[-s] + (int)q[s];
       int b = (int)q[-s3] + (int)q[s3];
-      *q += (((a<<3)+a-b+16)>>5);
+      *q += iw44_lift(a, b);
       q ++;
     }
   while (q+3<e)
@@ -491,9 +491,9 @@ filter_fh(short *p, int w, int h, int rowsize, int scale)
           b0=b1; 
           b1=b2; 
           b2=b3;
-          b3 = q[0] - ((((a1+a2)<<3)+(a1+a2)-a0-a3+8) >> 4);
+          b3 = q[0] - iw44_interpolate(a1+a2, a0+a3);
           q[0] = b3;
-          q[-s3] = q[-s3] + ((((b1+b2)<<3)+(b1+b2)-b0-b3+16) >> 5);
+          q[-s3] = q[-s3] + iw44_lift(b1+b2, b0+b3);
           q += s+s;
         }
       while (q < e)
@@ -506,7 +506,7 @@ filter_fh(short *p, int w, int h, int rowsize, int scale)
           b2=b3;
           b3 = q[0] - ((a1+a2+1)>>1);
           q[0] = b3;
-          q[-s3] = q[-s3] + ((((b1+b2)<<3)+(b1+b2)-b0-b3+16) >> 5);
+          q[-s3] = q[-s3] + iw44_lift(b1+b2, b0+b3);
           q += s+s;
         }
       while (q-s3 < e)
@@ -517,7 +517,7 @@ filter_fh(short *p, int w, int h, int rowsize, int scale)
           b2=b3;
           b3=0;
           if (q-s3 >= p)
-            q[-s3] = q[-s3] + ((((b1+b2)<<3)+(b1+b2)-b0-b3+16) >> 5);
+            q[-s3] = q[-s3] + iw44_lift(b1+b2, b0+b3);
           q += s+s;
         }
       y += scale;
