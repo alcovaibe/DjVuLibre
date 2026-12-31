@@ -4,7 +4,10 @@
 #include "BSByteStream.h"
 #include "DjVuAnno.h"
 #include "DjVuText.h"
+#include "GMapAreas.h"
 #include "IFFByteStream.h"
+#include "ddjvuapi.h"
+#include "miniexp.h"
 #include <cstdio>
 #include <cstring>
 
@@ -38,6 +41,54 @@ void expect_id(const GP<ByteStream> &stream, const char *id)
   iff->close_chunk();
   check(!iff->get_chunk(name), "extra output chunk");
   stream->seek(0);
+}
+
+void polygon_coordinates()
+{
+  const int x[] = {-4, 0, 5, 5, -4};
+  const int y[] = {2, 2, 2, 6, 6};
+  GP<GMapPoly> poly = GMapPoly::create(x, y, 5);
+  check(poly->get_points_num() == 4 && poly->get_sides_num() == 4 &&
+        poly->get_xmin() == -4 && poly->get_xmax() == 6 &&
+        poly->get_ymin() == 2 && poly->get_ymax() == 7, "Polygon collinear point and bounds");
+  GP<GMapArea> copy = poly->get_copy();
+  poly->move(7, -3);
+  poly->resize(20, 10);
+  check(poly->get_x(0) == 3 && poly->get_y(0) == -1 &&
+        poly->get_x(2) == 21 && poly->get_y(2) == 7, "Resize translated polygon");
+  poly->transform(GRect(10, 20, 38, 27));
+  check(poly->get_x(0) == 10 && poly->get_y(0) == 20 &&
+        poly->get_x(2) == 46 && poly->get_y(2) == 44, "Independent polygon axes");
+  poly->move_vertex(2, 48, 47);
+  check(poly->get_xmax() == 49 && poly->get_ymax() == 48 &&
+        copy->get_xmin() == -4 && copy->get_ymin() == 2 &&
+        copy->get_xmax() == 6 && copy->get_ymax() == 7, "Independent polygon copy");
+}
+
+void wide_annotation(const char *id)
+{
+  GP<ByteStream> page = ByteStream::create();
+  {
+    GP<IFFByteStream> iff = IFFByteStream::create(page);
+    iff->put_chunk(id);
+    {
+      GP<ByteStream> out = iff->get_bytestream();
+      if (id[3] == 'z') out = BSByteStream::create(out, 50);
+      out->write16(0xfeff);
+      const char prefix[] = "(metadata (Title \"";
+      for (unsigned int i = 0; i < sizeof(prefix)-1; ++i) out->write16(prefix[i]);
+      out->write16(0x042f);
+      const char suffix[] = "\\320\\257\\000\\377Z\"))(xmp \"ok\")";
+      for (unsigned int i = 0; i < sizeof(suffix)-1; ++i) out->write16(suffix[i]);
+    }
+    iff->close_chunk();
+  }
+  page->seek(0);
+  minivar_t data = ddjvu_get_anno_from_ByteStream(page);
+  const char *title = ddjvu_anno_get_metadata(data, miniexp_symbol("Title"));
+  const char *xmp = ddjvu_anno_get_xmp(data);
+  check(title && !std::strcmp(title, "\xd0\xaf\xd0\xaf\xef\xbf\xbd\xef\xbf\xbdZ") &&
+        xmp && !std::strcmp(xmp, "ok"), "C API wide annotations and byte escapes");
 }
 
 void mixed_page(bool compressed_first)
@@ -192,6 +243,9 @@ int main()
   G_TRY {
     empty_page();
     annotation_syntax();
+    polygon_coordinates();
+    wide_annotation("ANTa");
+    wide_annotation("ANTz");
     mixed_page(false);
     mixed_page(true);
     text_selection(false);

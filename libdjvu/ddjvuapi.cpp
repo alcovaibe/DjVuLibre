@@ -111,6 +111,7 @@ using namespace DJVU;
 #include "DjVmNav.h"
 #include "DjVuText.h"
 #include "DjVuAnno.h"
+#include "TextCodec.h"
 #include "DjVuToPS.h"
 #include "PageRange.h"
 #include "DjVmDir.h"
@@ -4109,15 +4110,49 @@ anno_ungetc(miniexp_io_t *io, int c)
 }
 
 
+// MiniExp strings can contain arbitrary bytes, including those introduced
+// by octal escapes. Normalize only the document reader's fresh expressions.
+// Keep the public MiniExp input and binary string APIs byte-preserving.
+static miniexp_t
+anno_string(miniexp_t item)
+{
+  const char *s = 0;
+  const size_t size = miniexp_to_lstr(item, &s);
+  if (!s || TextCodec::valid(s, size)) return item;
+  const GUTF8String clean = TextCodec::decode(s, size, TextCodec::IgnoreOffsets(), false);
+  return miniexp_lstring(clean.length(), (const char *)clean);
+}
+
+static void
+anno_strings(miniexp_t cell)
+{
+  // The caller roots the whole tree. Traverse nested and dotted pairs
+  // without recursing on the nesting depth of the input.
+  minivar_t pending;
+  while (miniexp_consp(cell))
+    {
+      miniexp_t head = miniexp_car(cell);
+      miniexp_t tail = miniexp_cdr(cell);
+      if (miniexp_stringp(head)) miniexp_rplaca(cell, anno_string(head));
+      if (miniexp_stringp(tail)) miniexp_rplacd(cell, anno_string(tail));
+      if (miniexp_consp(head))
+        {
+          if (miniexp_consp(tail)) pending = miniexp_cons(tail, pending);
+          cell = head;
+        }
+      else if (miniexp_consp(tail)) cell = tail;
+      else
+        {
+          cell = miniexp_car(pending);
+          pending = miniexp_cdr(pending);
+        }
+    }
+}
+
 static void
 anno_sub(ByteStream *bs, miniexp_t &result)
 {
-  // Read bs
-  GUTF8String raw;
-  char buffer[1024];
-  int length;
-  while ((length=bs->read(buffer, sizeof(buffer))))
-    raw += GUTF8String(buffer, length);
+  const GUTF8String raw = bs->getAsUTF8();
   // Prepare 
   miniexp_t a;
   struct anno_dat_s anno_dat;
@@ -4160,6 +4195,7 @@ get_bytestream_anno(GP<ByteStream> annobs)
         anno_sub(bs, result);
       iff->close_chunk();
     }
+  anno_strings(result);
   return miniexp_reverse(result);
 }
 
