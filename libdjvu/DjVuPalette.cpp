@@ -184,23 +184,31 @@ struct PBox
   int boxsize;
   int sum;
 };
-int
-DjVuPalette::bcomp (const void *a, const void *b)
+
+// Keep the qsort adapters independent of the histogram sample layout.
+static int
+compare_sample(const void *a, const void *b, int channel)
 {
-  return ((PData*)a)->p[0] - ((PData*)b)->p[0];
+  return static_cast<const PData *>(a)->p[channel]
+       - static_cast<const PData *>(b)->p[channel];
 }
 
 int
+DjVuPalette::bcomp (const void *a, const void *b)
+{
+  return compare_sample(a, b, 0);
+}
 
+int
 DjVuPalette::gcomp (const void *a, const void *b)
 {
-  return ((PData*)a)->p[1] - ((PData*)b)->p[1];
+  return compare_sample(a, b, 1);
 }
 
 int
 DjVuPalette::rcomp (const void *a, const void *b)
 {
-  return ((PData*)a)->p[2] - ((PData*)b)->p[2];
+  return compare_sample(a, b, 2);
 }
 
 int
@@ -270,12 +278,11 @@ using CompareChannel = int (CALLINGCONVENTION *)(const void *, const void *);
 // SIGGRAPH '82, p. 297. Boxes borrow consecutive ranges of the histogram
 // samples. Finish collecting all samples before creating those ranges.
 static void
-collect_samples(GMap<int,int> &hist, GTArray<PData> &samples, GList<PBox> &boxes)
+collect_samples(const GMap<int,int> &hist, PData *samples, GList<PBox> &boxes)
 {
   int sum = 0, count = 0;
   for (GPosition p = hist; p; ++p)
     {
-      samples.touch(count);
       PData &data = samples[count++];
       const int key = hist.key(p);
       data.p[0] = (key>>16) & 0xff;
@@ -328,12 +335,17 @@ representative_color(const PBox &box, unsigned char *color)
 
 template<class Palette>
 static void
-median_cut(GMap<int,int> &hist, int maxcolors, int minboxsize,
+median_cut(const GMap<int,int> *hist, int maxcolors, int minboxsize,
            const CompareChannel *compare, Palette &palette)
 {
-  GTArray<PData> samples;
+  if (!hist)
+    G_THROW( ERR_MSG("DjVuPalette.no_color") );
+  if (maxcolors < 1 || maxcolors > MAXPALETTESIZE)
+    G_THROW( ERR_MSG("DjVuPalette.many_colors") );
+  // One sample per distinct bin. Allocate once before taking any pointers.
+  GTArray<PData> samples(0, hist->size()-1);
   GList<PBox> boxes;
-  collect_samples(hist, samples, boxes);
+  collect_samples(*hist, samples, boxes);
   partition_samples(boxes, maxcolors, minboxsize, compare);
   palette.empty();
   palette.resize(0, boxes.size()-1);
@@ -345,12 +357,8 @@ median_cut(GMap<int,int> &hist, int maxcolors, int minboxsize,
 int
 DjVuPalette::compute_palette(int maxcolors, int minboxsize)
 {
-  if (!hist.entries)
-    G_THROW( ERR_MSG("DjVuPalette.no_color") );
-  if (maxcolors<1 || maxcolors>MAXPALETTESIZE)
-    G_THROW( ERR_MSG("DjVuPalette.many_colors") );
   const CompareChannel compare[] = {bcomp, gcomp, rcomp};
-  median_cut(*hist.entries, maxcolors, minboxsize, compare, palette);
+  median_cut(hist.entries, maxcolors, minboxsize, compare, palette);
   // Save dominant color
   PColor dcolor = palette[0];
   // Sort palette colors in luminance order
@@ -396,30 +404,38 @@ DjVuPalette::allocate_pmap()
   pmap.initialize();
 }
 
-int 
-DjVuPalette::color_to_index_slow(const unsigned char *bgr)
+// Equal distances keep the first entry. An exact match cannot be improved.
+template<class Colors>
+static int
+nearest_color(const Colors &colors, const unsigned char *bgr)
 {
-  PColor *pal = palette;
-  const int ncolors = palette.size();
-  if (! ncolors)
+  const int ncolors = colors.size();
+  if (!ncolors)
     G_THROW( ERR_MSG("DjVuPalette.not_init") );
-  // Should be able to do better
+  const auto *pal = &colors[0];
   int found = 0;
   int founddist = 3*256*256;
-  { // extra nesting for windows
-    for (int i=0; i<ncolors; i++)
+  for (int i = 0; i < ncolors; ++i)
     {
-      int bd = bgr[0] - pal[i].p[0];
-      int gd = bgr[1] - pal[i].p[1];
-      int rd = bgr[2] - pal[i].p[2];
-      int dist = (bd*bd)+(gd*gd)+(rd*rd);
+      const int bd = bgr[0] - pal[i].p[0];
+      const int gd = bgr[1] - pal[i].p[1];
+      const int rd = bgr[2] - pal[i].p[2];
+      const int dist = bd*bd + gd*gd + rd*rd;
       if (dist < founddist)
         {
+          if (!dist)
+            return i;
           found = i;
           founddist = dist;
         }
     }
-  }
+  return found;
+}
+
+int
+DjVuPalette::color_to_index_slow(const unsigned char *bgr)
+{
+  const int found = nearest_color(palette, bgr);
   pmap.cache((bgr[0]<<16)|(bgr[1]<<8)|bgr[2], found);
   return found;
 }
@@ -585,8 +601,11 @@ DjVuPalette::decode_rgb_entries(ByteStream &bs, const int palettesize)
   palette.steal(replacement);
 }
 
-void
-DjVuPalette::decode(GP<ByteStream> gbs)
+// Validate the complete chunk before replacing either array or clearing
+// the lookup cache. A malformed index can follow otherwise valid colors.
+template<class Colors>
+static void
+read_palette(const GP<ByteStream> &gbs, Colors &colors, GTArray<short> &indices)
 {
   ByteStream &bs = *gbs;
   const int version = bs.read8();
@@ -595,11 +614,17 @@ DjVuPalette::decode(GP<ByteStream> gbs)
   const int count = bs.read16();
   if (count > MAXPALETTESIZE)
     G_THROW(ERR_MSG("DjVuPalette.bad_palette"));
-  GTArray<PColor> colors;
-  GTArray<short> indices;
   read_entries(bs, colors, count, ChannelOrder::BGR);
   if (version & 0x80)
     read_indices(gbs, count, indices);
+}
+
+void
+DjVuPalette::decode(GP<ByteStream> gbs)
+{
+  GTArray<PColor> colors;
+  GTArray<short> indices;
+  read_palette(gbs, colors, indices);
   histogram_clear();
   pmap.clear();
   palette.steal(colors);

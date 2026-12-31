@@ -284,6 +284,40 @@ void palette_reuse()
   check(actual.b == 1 && actual.g == 11 && actual.r == 212, "Merged histogram weights");
 }
 
+void palette_lookup()
+{
+  const unsigned char rgb[] = {0,0,0, 20,0,0, 20,0,0, 40,0,0};
+  GP<DjVuPalette> pal = DjVuPalette::create();
+  pal->decode_rgb_entries(*ByteStream::create(rgb, sizeof(rgb)), 4);
+  const unsigned char exact[] = {0,0,20}, halfway[] = {0,0,30};
+  check(pal->color_to_index(exact) == 1, "First duplicate color wins");
+  check(pal->color_to_index(halfway) == 1, "First equally close color wins");
+  check(pal->color_to_index(exact) == 1, "Cached exact palette match");
+
+  // A complete set of replacement colors followed by an invalid BZZ
+  // index must not discard the old entries, indices or histogram.
+  pal->histogram_add(GPixel::GREEN, 4);
+  pal->colordata.resize(0, 0);
+  pal->colordata[0] = 3;
+  GP<ByteStream> replacement = ByteStream::create();
+  replacement->write8(0x80);
+  replacement->write16(1);
+  replacement->write24(0xffffff);
+  replacement->write24(1);
+  BSByteStream::create(replacement, 50)->write16(1);
+  replacement->seek(0);
+  bool rejected = false;
+  try { pal->decode(replacement); }
+  catch (const GException &ex) { rejected = std::strstr(ex.get_cause(), "bad_palette") != 0; }
+  check(rejected && pal->size() == 4 && pal->colordata.size() == 1 &&
+        pal->colordata[0] == 3, "Failed decode preserves palette and index sequence");
+  check(pal->color_to_index(exact) == 1, "Lookup after failed decode");
+  GPixel actual;
+  pal->compute_palette(1);
+  pal->index_to_color(0, actual);
+  check(actual == GPixel::GREEN, "Failed decode preserves histogram");
+}
+
 void check_tile_crop(const JB2Image &image)
 {
   GP<GBitmap> full = image.get_bitmap(2, 4);
@@ -678,6 +712,7 @@ int main()
       bitmap_formats();
       palette_indices();
       palette_reuse();
+      palette_lookup();
       encoder_state(false);
       encoder_state(true);
       pixmap();
