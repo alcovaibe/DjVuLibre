@@ -184,6 +184,12 @@ It executes the existing native regression checks without changing the shipped l
 
 ## Local static analysis
 
+The [tenth dependency review](dependencies.md#tenth-pass-after-f6f71c3)
+covers document loading and editing, file ranges, includes, palettes,
+XML and message catalogues. Seven counts decreased. All 27 classes
+remain above the threshold. See the [regression cases](dependencies.md#changes-and-mandatory-regression-cases)
+and [compatibility results](dependencies.md#compatibility-checks-against-f6f71c3).
+
 The [ninth dependency review](dependencies.md#ninth-pass-after-19e08e1)
 covers directory indexing, batch deletion, OCR, annotations, JB2 and IW44.
 It records the [regressions](dependencies.md#mandatory-tests-and-behavior-changes)

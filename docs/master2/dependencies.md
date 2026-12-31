@@ -2,6 +2,157 @@
 
 [Build and test guide](README.md) · [Baseline b25aab9](https://github.com/alcovaibe/DjVuLibre/commit/b25aab9ed968e8ac9dccfdf8668325ef21552a7c)
 
+## Tenth pass after f6f71c3
+
+The [starting revision](https://github.com/alcovaibe/DjVuLibre/commit/f6f71c3fc48aa5c75d7c7891c6ebbe6284525666)
+and this revision both have **27 findings**. CodeQL CLI 2.27.7 and the
+C++ query pack 1.10.2 reported the same locations for
+`cpp/architecture/classes-with-many-dependencies`. The [five queries](../../tests/master2/quality.qls),
+the threshold of more than ten dependencies and the sample documents
+are unchanged. No finding was suppressed.
+
+Seven counts decreased and 20 stayed the same. The sum fell from
+**554 to 528** (4.7%). Of those dependencies, 466 were already present
+in declarations on both revisions. The remainder fell from 88 to 62.
+No class reached ten. Only classes with a change appear below.
+
+| Class or union | Before | After | In declarations after |
+| --- | ---: | ---: | ---: |
+| `DjVuMessageLite` | 17 | 16 | 15 |
+| `DjVuPalette` | 18 | 16 | 13 |
+| `lt_XMLTags` | 22 | 21 | 20 |
+| `DataPool` | 28 | 25 | 20 |
+| `DjVuDocEditor` | 49 | 40 | 29 |
+| `DjVuDocument` | 51 | 46 | 39 |
+| `DjVuFile` | 54 | 49 | 37 |
+
+The last column counts dependencies already present in declarations.
+It includes base classes, members, parameter and return types, and
+template specializations. See the [counting method](#counting-the-original-50-locations).
+All 27 declarations still exceed ten. Moving implementation code alone
+cannot clear these findings. The [four classes at eleven](#design-constraints)
+still have the same layouts and signatures. A further redesign has to
+account for callers of the exported methods and code compiled with the
+original inline accessors.
+
+### Changes and mandatory regression cases
+
+All six programs below run in both native `make check` profiles.
+
+* [Stream structures](../../tests/master2/stream-structures.cpp) checks
+  a four-byte range starting at offset three, a nested two-byte view,
+  zero-length views and a range ending past EOF. A stream, standard
+  input and a detached file now use the same copy loop. Availability
+  and length use offsets relative to the selected range. Only the file
+  seek adds the absolute start. Detaching preserves just that range
+  after the original file is deleted. Registration of a waiting reader
+  covers exactly the wait, including exceptional exits.
+* [Page operations](../../tests/master2/page-operations.cpp) checks
+  notification order, XML page selection, layer flags and byte equality
+  before and after decoding. The directory reader publishes the type
+  and directory when each becomes usable, keeping the IFF cursor open
+  across those notifications. A shared page writer chooses the fast
+  INFO path or the ordinary image decoder. A single page goes directly
+  to lookup without computing an exclusive upper bound of `page + 1`.
+* [Document components](../../tests/master2/lizard-documents.cpp) checks
+  repeated INCL references, first occurrence order, a missing navigation
+  directory and a snapshot retained across unlinking. Include traversal
+  uses the existing lock or a snapshot. Waiting and synchronous stopping
+  retain a reference to the selected decoder after releasing the list
+  lock. File and document URL construction uses the existing UTF-8
+  overloads directly where the input is already a `GUTF8String`.
+* [Editor tests](../../tests/master2/field-groups.cpp) import one valid
+  book between two failures. Both errors must reach the caller and the
+  valid pages must remain. The component cache uses the original ID
+  through renames. Alias lookup reuses the map position. Thumbnail
+  lookup follows page IDs and does not create missing entries.
+* [Palette tests](../../tests/master2/codec-roundtrip.cpp) clear a
+  reduced histogram and add normalized channel sums. The next palette
+  must start with a fresh mask. The private color map now owns bin
+  traversal and swaps in a reduced map only after a successful merge.
+  The legacy color comparison and encoded representation are unchanged.
+* [XML and catalogues](../../tests/master2/lizard-text.cpp) checks
+  access by name and position, a borrowed list versus an independent
+  copy, and missing keys with bounds checking enabled. A read-only
+  child index shares the existing map. The message loader uses one
+  FIFO. After an XML parse error the failing stream and its successor
+  stay queued. Retrying the repaired stream loads both in order and
+  preserves line breaks.
+
+### Compatibility checks against f6f71c3
+
+The original test suite printed 76 PASS lines in the full Linux build
+and 69 in the minimal build. The updated suite printed 78 and 71.
+Both revisions passed 20 and 16 installed smoke groups respectively.
+The minimal static build omits JPEG, TIFF and XML tools. The CLI
+suite skips its two codec cases there.
+
+Compile the six updated programs once with the starting revision's
+headers and shared library. Run each binary with both libraries.
+`page-operations` and `field-groups` take `doc/lizard2002.djvu` as
+their argument. The others take none. On the old library the file
+window check failed and a request for page `INT_MAX` returned an empty
+XML body instead of raising the usual out-of-range exception. All
+six prelinked programs passed with the replacement.
+
+An intermediate GCC build inlined the last call that emitted the weak
+`GSetImpl<GUTF8String>::get` definition in the shared library.
+[LegacyExports.cpp](../../libdjvu/LegacyExports.cpp) now explicitly
+instantiates the same implementation for GCC on ELF. There is no
+replacement entry point or change to the installed headers.
+
+* Linux x86-64 on GCC 14.2 retained the SONAME, both installed headers,
+  all 2,865 dynamic definitions and 2,868 distinct static definitions.
+  The name and symbol type sets match exactly. C++11 and C++17 kept
+  76 vtables, 285 original layouts and 16 storage layouts. Comparing
+  with f6f71c3 directly, every one of the 303 previously observed
+  class layouts matched. The one additional entry is the temporary
+  `xml_tags_detail::ChildIndex` view. The [ABI test](../../tests/master2/abi-check.py)
+  now compiles a standalone XML index client and requires the new
+  view to have the size and alignment of a pointer. All 231 fields
+  across 23 types, 68 protected paths and 38 header probes passed.
+* The [upstream comparison](cxx11.md#moving-an-application-from-upstream)
+  against 3.5.30.1 passed for 16 C layouts, 152 C definitions, 25 C++
+  MiniExp definitions and prelinked C11 and C++98 clients. The same 90
+  other definitions differ from upstream in both revisions. Private
+  C++ clients still need matching headers when migrating from upstream.
+* All six documents retained their input hashes, extracted text,
+  128 × 128 PGM output and byte-identical XML across 219 pages.
+  CLI, document, annotation and XML regressions passed. Local comparisons
+  also matched 128 editor deletion batches and 138 palette runs with
+  512 indices each. A local experiment replacing the green-channel
+  assignment in `lcomp` with subtraction changed four encoded results.
+  That change is outside this refactoring.
+* A local range check used a 32-byte file, 35 starting positions and
+  ten lengths, including a negative length and zero. For each nested
+  offset it tested zero, half the remaining length and all remaining
+  bytes. All 11,445 checks passed both before and after detaching.
+  Each checked the outer and inner lengths, available bytes and payload.
+* The [allocation benchmark](#measuring-the-cost-of-each-operation)
+  matched the result, allocation count and requested bytes for each
+  of 14 operations. It measures wrapped C++ allocations only. It
+  does not measure peak memory. On one CPU, the palette case took
+  56.3 versus 64.4 microseconds and the XML index took 99.0 versus
+  99.7 microseconds (medians of three runs of eleven calls). In eleven
+  paired exports of `djvulibre-book-ru.djvu`, median XML time went from
+  127.5 to 117.2 ms with default options and from 22.1 to 21.6 ms
+  without text and annotations. Short local runs vary with load.
+* LLVM-MinGW linked the DLL, 17 tools and a C client for x86, x64 and
+  ARM64. All 281 distinct imports resolved. Export sets matched with
+  3,052, 3,053 and 3,052 definitions respectively. Layout checks matched
+  all 231 fields on each target. Native Windows and MSVC were not run.
+* Clang-tidy checked 80 production units, the 14 changed C++ units
+  including tests, and C++11 and C++17 header clients. ShellCheck
+  covered five scripts. Lizard measured 4,432 production functions
+  with maximum complexity 15. Automake `distcheck` passed. The gzip,
+  bzip2 and xz archives had identical contents, with 491 files each
+  including all 468 tracked files.
+* ASan and UBSan covered the minimal library and six updated programs.
+  Five passed in strict mode. With recovery enabled for `lizard-text`,
+  UBSan again reported a signed left shift of -3 in the unchanged
+  `miniexp_number` inline function in `miniexp.h`. No ASan error was
+  observed. Leak detection was disabled for these runs.
+
 ## Ninth pass after 19e08e1
 
 The [baseline](https://github.com/alcovaibe/DjVuLibre/commit/19e08e1a95e5818786c937ac542553bd894645b8)
