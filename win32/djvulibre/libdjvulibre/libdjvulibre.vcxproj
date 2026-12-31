@@ -189,6 +189,7 @@
     <ClInclude Include="..\..\..\libdjvu\GScaler.h" />
     <ClInclude Include="..\..\..\libdjvu\GSmartPointer.h" />
     <ClInclude Include="..\..\..\libdjvu\GString.h" />
+    <ClInclude Include="..\..\..\libdjvu\TextCodec.h" />
     <ClInclude Include="..\..\..\libdjvu\GThreads.h" />
     <ClInclude Include="..\..\..\libdjvu\GURL.h" />
     <ClInclude Include="..\..\..\libdjvu\IFFByteStream.h" />

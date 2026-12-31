@@ -94,32 +94,28 @@ getargn(char const tag[], char const *&t)
   return GUTF8String(s,t-s);
 }
 
+static const char *
+skip_spaces(const char *p)
+{
+  while (isspace((unsigned char)*p)) ++p;
+  return p;
+}
+
 static GUTF8String
 getargv(char const tag[], char const *&t)
 {
-  GUTF8String retval;
-  if(tag && tag[0] == '=')
-  {
-    char const *s=t=tag+1;
-    if((*t == '"')||(*t == '\47'))
-    {
-      char const q=*(t++);
-      for(s++;(*t)&&((*t)!=q)&&((*t)!='>');++t);
-      retval=GUTF8String(s,t-s);
-      if (t[0] == q)
-      {
-        ++t;
-      }
-    }else
-    {
-      for(t=s;(*t)&&((*t)!='/')&&((*t)!='>')&&!isspace((unsigned char)(*t));++t);
-      retval=GUTF8String(s,t-s);
-    }
-  }else
-  {
-    t=tag;
-  }
-  return retval;
+  t = skip_spaces(tag);
+  if (*t != '=') return GUTF8String();
+  t = skip_spaces(t+1);
+  const char quote = (*t == '"' || *t == '\'') ? *t++ : 0;
+  const char *start = t;
+  if (quote)
+    while (*t && *t != quote && *t != '>') ++t;
+  else
+    while (*t && *t != '/' && *t != '>' && !isspace((unsigned char)*t)) ++t;
+  const GUTF8String value(start, t-start);
+  if (quote && *t == quote) ++t;
+  return value;
 }
 
 static GUTF8String
@@ -185,7 +181,7 @@ lt_XMLTags::init(const GURL &url)
 // '>' may occur inside a processing instruction or comment. Continue
 // through the complete terminator before treating text as element content.
 static void
-read_instruction(XMLByteStream &xmlbs, GUTF8String &tag, GUTF8String &encoding,
+read_instruction(XMLByteStream &xmlbs, GUTF8String &tag,
                  GMap<GUTF8String,GUTF8String> &args)
 {
   int len = tag.length();
@@ -201,13 +197,8 @@ read_instruction(XMLByteStream &xmlbs, GUTF8String &tag, GUTF8String &encoding,
   if (tagtoname(instruction, attributes).downcase() != "xml")
     return;
   lt_XMLTags::ParseValues(attributes, args);
-  GPosition pos = args.contains("encoding");
-  if (pos)
-    {
-      const GUTF8String name = args[pos].upcase();
-      if (name != encoding)
-        xmlbs.set_encoding(encoding = name);
-    }
+  // XMLByteStream selected the input encoding before any body bytes
+  // were interpreted. The declaration must not trigger a second read.
 }
 
 static void
@@ -249,6 +240,7 @@ static void
 read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
               GMap<GUTF8String,GUTF8String> &args)
 {
+  if (!root.get_count()) G_THROW(ERR_MSG("XMLTags.no_GP"));
   GPList<lt_XMLTags> level;
   GUTF8String tag,raw(xmlbs.gets(0,'<',false));
   int linesread=xmlbs.get_lines_read();
@@ -256,7 +248,6 @@ read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
   {
     G_THROW( (ERR_MSG("XMLTags.raw_string") "\t")+raw);
   }
-  GUTF8String encoding;
   for(int len;(len=(tag=xmlbs.gets(0,'>',true)).length());)
   {
     if(tag[len-1] != '>')
@@ -266,7 +257,7 @@ read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
     switch(tag[1])
     {
       case '?':
-        read_instruction(xmlbs, tag, encoding, args);
+        read_instruction(xmlbs, tag, args);
         break;
       case '!':
         skip_comment(xmlbs, tag);
@@ -320,8 +311,6 @@ read_elements(XMLByteStream &xmlbs, lt_XMLTags &root, GUTF8String &name,
 void
 lt_XMLTags::init(XMLByteStream &xmlbs)
 {
-  if (!get_count())
-    G_THROW(ERR_MSG("XMLTags.no_GP"));
   read_elements(xmlbs, *this, name, args);
 }
 

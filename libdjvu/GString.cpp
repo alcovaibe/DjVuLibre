@@ -70,6 +70,7 @@
 #endif
 
 #include "GString.h"
+#include "TextCodec.h"
 #include "GThreads.h"
 #include "debug.h"
 
@@ -1501,7 +1502,10 @@ numeric_entity(const char *digits)
 {
   const bool hex = digits[0] == 'x' || digits[0] == 'X';
   const unsigned long value = strtoul(hex ? digits+1 : digits, nullptr, hex ? 16 : 10);
-  unsigned char bytes[7];
+  // Check before narrowing unsigned long, including strtoul overflow.
+  if (!value || value > 0x10ffff || !TextCodec::scalar(value))
+    return GUTF8String("\xef\xbf\xbd");
+  unsigned char bytes[4];
   const unsigned char *end = GStringRep::UCS4toUTF8(value, bytes);
   return GUTF8String((const char *)bytes, end-bytes);
 }
@@ -1881,22 +1885,7 @@ GStringRep::UTF8::toUTF8(const bool nothrow) const
 bool 
 GStringRep::UTF8::is_valid(void) const
 {
-  bool retval=true;
-  if(data && size)
-  {
-    const unsigned char * const eptr=(const unsigned char *)(data+size);
-    for(const unsigned char *s=(const unsigned char *)data;(s<eptr)&& *s;)
-    {
-      const unsigned char * const r=s;
-      (void)UTF8toUCS4(s,eptr);
-      if(r == s)
-      {
-        retval=false;
-        break;
-      }
-    }
-  }
-  return retval;
+  return TextCodec::valid(data, size);
 }
 
 static inline uint32_t

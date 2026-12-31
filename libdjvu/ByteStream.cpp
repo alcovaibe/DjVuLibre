@@ -70,6 +70,7 @@
 
 #include "DjVuGlobal.h"
 #include "ByteStream.h"
+#include "TextCodec.h"
 #include "GOS.h"
 #include "GURL.h"
 #include "DjVuMessage.h"
@@ -1333,42 +1334,43 @@ void ByteStream::writemessage(const char *message)
   write_localized(*this, message);
 }
 
-template<class String>
-static String
-read_string(ByteStream &bs)
+template<class Decode>
+static auto
+read_string(ByteStream &bs, Decode decode) -> decltype(decode(nullptr,0))
 {
+  const unsigned int block = 32768;
+  unsigned int size = 0, capacity = block;
   char *buffer;
-  GPBuffer<char> gbuffer(buffer);
-  const int size=bs.size();
-  int pos=0;
-  if(size>0)
-  {
-    size_t readsize=size+1;
-    gbuffer.resize(readsize);
-    for(int i;readsize&&(i=bs.read(buffer+pos,readsize))>0;pos+=i,readsize-=i)
-      EMPTY_LOOP;
-  }else
-  {
-    const size_t readsize=32768;
-    gbuffer.resize(readsize);
-    for(int i;((i=bs.read(buffer+pos,readsize))>0);
-      gbuffer.resize((pos+=i)+readsize))
-      EMPTY_LOOP;
-  }
-  buffer[pos]=0;
-  return String(buffer);
+  GPBuffer<char> storage(buffer, capacity);
+  for (;;)
+    {
+      if (size == capacity)
+        {
+          if (capacity >= INT_MAX/2) G_THROW("Text input too large");
+          capacity *= 2;
+          storage.resize(capacity);
+        }
+      const size_t count = bs.read(buffer+size, capacity-size);
+      if (!count) break;
+      size += count;
+    }
+  return decode(buffer, size);
 }
 
 GNativeString
 ByteStream::getAsNative(void)
 {
-  return read_string<GNativeString>(*this);
+  return read_string(*this, [](const char *bytes, unsigned int size) {
+    return GNativeString(bytes, size);
+  });
 }
 
 GUTF8String
 ByteStream::getAsUTF8(void)
 {
-  return read_string<GUTF8String>(*this);
+  return read_string(*this, [](const char *bytes, unsigned int size) {
+    return TextCodec::decode(bytes, size);
+  });
 }
 
 

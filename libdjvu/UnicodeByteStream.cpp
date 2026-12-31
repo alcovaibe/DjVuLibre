@@ -62,6 +62,8 @@
 
 #include "UnicodeByteStream.h"
 #include "ByteStream.h"
+#include "TextCodec.h"
+#include "XMLTags.h"
 
 
 #ifdef HAVE_NAMESPACES
@@ -101,7 +103,8 @@ CountLines(const GUTF8String &str)
 void
 UnicodeByteStream::set_encodetype(const GStringRep::EncodeType et)
 {
-  seek(startpos,SEEK_SET);
+  bs->seek(startpos,SEEK_SET);
+  linesread=0;
   bufferpos=0;
   buffer=GUTF8String::create(0,0,et);
 }
@@ -109,7 +112,8 @@ UnicodeByteStream::set_encodetype(const GStringRep::EncodeType et)
 void
 UnicodeByteStream::set_encoding(const GUTF8String &xencoding)
 {
-  seek(startpos,SEEK_SET);
+  bs->seek(startpos,SEEK_SET);
+  linesread=0;
   bufferpos=0;
   buffer=GUTF8String::create(0,0,xencoding);
 }
@@ -117,8 +121,9 @@ UnicodeByteStream::set_encoding(const GUTF8String &xencoding)
 size_t
 UnicodeByteStream::read(void *buf, size_t size)
 {
+  if (!size) return 0;
   bufferpos=0;
-  const int retval=bs->read(buf,size);
+  const size_t retval=bs->read(buf,size > INT_MAX ? INT_MAX : size);
   if(retval)
   {
     buffer=GUTF8String::create(
@@ -133,8 +138,8 @@ UnicodeByteStream::read(void *buf, size_t size)
 size_t
 UnicodeByteStream::write(const void *buf, size_t size)
 {
-  bufferpos=0;
   buffer=GUTF8String::create(0,0,buffer.get_remainder());
+  bufferpos=buffer.length();
   return bs->write(buf,size);
 }
 
@@ -158,8 +163,8 @@ UnicodeByteStream::seek
 (long offset, int whence, bool nothrow)
 {
   int retval=bs->seek(offset,whence,nothrow);
-  bufferpos=0;
   buffer=GUTF8String::create(0,0,buffer.get_remainder());
+  bufferpos=buffer.length();
   return retval;
 }
 
@@ -167,58 +172,65 @@ void
 UnicodeByteStream::flush(void)
 {
   bs->flush();
-  bufferpos=0;
   buffer=GUTF8String::create(0,0,buffer.get_remainder());
+  bufferpos=buffer.length();
 }
 
 
 
-GUTF8String
-UnicodeByteStream::gets(
-  size_t const t,unsigned long const stopat,bool const inclusive)
+namespace {
+// Limit byte counts without returning half of a scalar. When the very
+// first character exceeds the limit, return it whole to make progress.
+int line_end(const GUTF8String &s, int start, int end, size_t room, bool first)
 {
-  GUTF8String retval;
-  unsigned int len=buffer.length()-bufferpos;
-  if(!len)
-  {
-    int i;
-    char *buf;
-  	static const size_t bufsize=327680;
-    GPBuffer<char> gbuf(buf,bufsize);
-    while((i=read(buf,bufsize)>0))
+  if (size_t(end-start) <= room) return end;
+  int i = start + int(room);
+  const char *data = s;
+  while (i > start && (data[i] & 0xc0) == 0x80) --i;
+  if (i == start && first)
+    do { ++i; } while (i < end && (data[i] & 0xc0) == 0x80);
+  return i;
+}
+
+int separator(unsigned long stopat, unsigned char *bytes)
+{
+  if (!stopat || stopat > 0x10ffff || !TextCodec::scalar(stopat)) return 0;
+  unsigned char *end = GStringRep::UCS4toUTF8(stopat, bytes);
+  *end = 0;
+  return end-bytes;
+}
+}
+
+GUTF8String
+UnicodeByteStream::gets(size_t limit, unsigned long stopat, bool inclusive)
+{
+  GUTF8String answer;
+  unsigned char delim[5];
+  const int width = separator(stopat, delim);
+  const size_t block = 32768;
+  if (!limit) limit = INT_MAX;
+  char *data;
+  GPBuffer<char> storage(data);
+  for (;;)
     {
-      if((len=buffer.length()-bufferpos))
-        break;
+      if (bufferpos >= (int)buffer.length())
+        {
+          if (!data) storage.resize(block);
+          const size_t count = read(data, block);
+          if (!count && !buffer.length()) break;
+          if (!buffer.length()) continue;
+        }
+      const int stop = width ? buffer.search((const char *)delim, bufferpos) : -1;
+      const int end = stop < 0 ? (int)buffer.length() : stop+(inclusive ? width : 0);
+      const int cut = line_end(buffer, bufferpos, end, limit-answer.length(),
+                               !answer.length());
+      if (cut > bufferpos)
+        answer += buffer.substr(bufferpos, cut-bufferpos);
+      bufferpos = cut;
+      if (stop >= 0 || cut < end || answer.length() >= limit) break;
     }
-  }
-  if(len)
-  {
-    int i=buffer.search((char)stopat,bufferpos);
-    if(i>=0)
-    {
-      if(inclusive)
-      {
-        ++i;
-      }
-      if(t&&(i>(int)t+bufferpos))
-      {
-        i=t+bufferpos;
-      }
-      if(i>bufferpos)
-      {
-        retval=buffer.substr(bufferpos,i-bufferpos);
-      }
-      bufferpos=i;
-      linesread+=CountLines(retval);
-    }else
-    {
-      retval=buffer.substr(bufferpos,len);
-      bufferpos=buffer.length();
-      linesread+=CountLines(retval);
-      retval+=gets(t?(t-(i-bufferpos)):0,stopat,inclusive);
-    }
-  }
-  return retval;
+  linesread += CountLines(answer);
+  return answer;
 }
 
 XMLByteStream::XMLByteStream(UnicodeByteStream &uni)
@@ -237,118 +249,63 @@ XMLByteStream::create(GP<ByteStream> ibs)
   return retval;
 }
 
-// Two leading zero bytes can introduce either the first XML character
-// or a UCS-4 byte order mark. Only a mark moves the restart position.
-static void
-init_zero_prefix(const unsigned char (&buf)[4], GUTF8String &buffer, long &startpos)
+// XML signatures are useful even when there is no byte order mark. The
+// four-byte forms must be checked before either of the UTF-16 forms.
+static GStringRep::EncodeType
+xml_order(const unsigned char *p, unsigned int n)
 {
-  const unsigned int tail=(buf[2]<<8)+buf[3];
-  switch(tail)
-  {
-    case 0x003C:
-      buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4BE);
-      break;
-    case 0x3C00:
-      buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4_2143);
-      break;
-    case 0xFEFF:
-    case 0xFFFE:
-      buffer=GUTF8String::create(0,0,
-        tail==0xFEFF ? GStringRep::XUCS4BE : GStringRep::XUCS4_2143);
-      startpos+=sizeof(buf);
-      break;
-    default:
-      buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-      break;
-  }
+  if (n == 4)
+    {
+      if (!memcmp(p, "\0\0\0<", 4)) return GStringRep::XUCS4BE;
+      if (!memcmp(p, "<\0\0\0", 4)) return GStringRep::XUCS4LE;
+      if (!memcmp(p, "\0\0<\0", 4)) return GStringRep::XUCS4_2143;
+      if (!memcmp(p, "\0<\0\0", 4)) return GStringRep::XUCS4_3412;
+      if (!memcmp(p, "\x4c\x6f\xa7\x94", 4)) return GStringRep::XEBCDIC;
+    }
+  if (n >= 2 && !p[0] && p[1] == '<') return GStringRep::XUTF16BE;
+  if (n >= 2 && p[0] == '<' && !p[1]) return GStringRep::XUTF16LE;
+  return GStringRep::XUTF8;
+}
+
+// Read only the declaration before selecting an ASCII-compatible legacy
+// encoding. This also works for a stream which cannot rewind.
+static GUTF8String
+xml_declaration(ByteStream &bs, const unsigned char *prefix)
+{
+  GP<ByteStream> header = ByteStream::create();
+  header->writall(prefix, 4);
+  unsigned char c;
+  while (bs.read(&c, 1))
+    {
+      header->write8(c);
+      if (c == '>') break;
+    }
+  header->seek(0);
+  const GUTF8String text = header->getAsUTF8();
+  GUTF8String label;
+  if (text.length() > 5 && text[4] == 'l' && strchr(" \t\r\n", text[5]))
+    {
+      GMap<GUTF8String,GUTF8String> attributes;
+      lt_XMLTags::ParseValues((const char *)text+5, attributes);
+      const GPosition position = attributes.contains("encoding");
+      if (position) label = attributes[position];
+    }
+  return GUTF8String::create((const char *)text, text.length(), GStringRep::XUTF8, label);
 }
 
 void
 XMLByteStream::init(void)
 {
-  unsigned char buf[4];
-  GP<ByteStream> ibs=bs;
-  bufferpos=0;
-  bs->readall(buf,sizeof(buf));
-  const unsigned int i=(buf[0]<<8)+buf[1];
-  switch(i)
-  {
-    case 0x0000:
-      init_zero_prefix(buf,buffer,startpos);
-      break;
-    case 0x003C:
-    {
-      const unsigned int j=(buf[2]<<8)+buf[3];
-      switch(j)
-      {
-        case 0x0000:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4_3412);
-          break;
-        case 0x003F:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF16BE);
-          break;
-        default:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-          break;
-      }
-      break;
-    }
-    case 0x3C00:
-    {
-      const unsigned int j=(buf[2]<<8)+buf[3];
-      switch(j)
-      {
-        case 0x0000:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUCS4LE);
-          break;
-        case 0x3F00:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF16LE);
-          break;
-        default:
-          buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-          break;
-      }
-      break;
-    }
-    case 0x4C6F:
-    {
-      const unsigned int j=(buf[2]<<8)+buf[3];
-      buffer=GUTF8String::create(buf,sizeof(buf),
-         (j == 0xA794)?(GStringRep::XEBCDIC):(GStringRep::XUTF8));
-      break;
-    }
-    case 0xFFFE:
-    {
-      buffer=GUTF8String::create(buf+2,sizeof(buf)-2,GStringRep::XUTF16LE);
-      startpos+=2;
-      break;
-    }
-    case 0xFEFF:
-    {
-      buffer=GUTF8String::create(buf+2,sizeof(buf)-2,GStringRep::XUTF16BE);
-      startpos+=2;
-      break;
-    }
-    case 0xEFBB:
-    {
-      if(buf[2] == 0xBF)
-      {
-        buffer=GUTF8String::create(buf+3,sizeof(buf)-3,GStringRep::XUTF8);
-        startpos+=3;
-      }else
-      {
-        buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-      }
-      break;
-    }
-    case 0x3C3F:
-    default:
-    {
-      buffer=GUTF8String::create(buf,sizeof(buf),GStringRep::XUTF8);
-      break;
-    }
-  }
-  bs=ibs;
+  unsigned char buf[4] = {};
+  const unsigned int size = bs->readall(buf, sizeof(buf));
+  GStringRep::EncodeType type = xml_order(buf, size);
+  const int skip = TextCodec::mark(buf, size, type, true);
+  startpos += skip;
+  bufferpos = 0;
+  if (size == 4 && !memcmp(buf, "<?xm", 4))
+    buffer = xml_declaration(*bs, buf);
+  else
+    buffer = GUTF8String::create(buf, size, type);
 }
 
 XMLByteStream::~XMLByteStream()

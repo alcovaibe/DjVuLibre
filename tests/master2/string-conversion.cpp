@@ -24,6 +24,13 @@ check_entities()
   check(escaped.fromEscaped() == text, "XML round trip");
   check(GUTF8String("&#1071;&#x42f;&#X42F;").fromEscaped() ==
         "\xd0\xaf\xd0\xaf\xd0\xaf", "decimal and hexadecimal references");
+  const char *invalid[] = {"&#0;", "&#xD800;", "&#x110000;", "&#x100000041;",
+                           "&#999999999999999999999999999999;"};
+  for (const char *ref : invalid)
+    check((GUTF8String(ref) + "Y").fromEscaped() == "\xef\xbf\xbdY",
+          "XML character reference must produce a scalar");
+  check(GUTF8String("&#x1F600;").fromEscaped() == "\xf0\x9f\x98\x80",
+        "XML supplementary scalar");
   check(GUTF8String("a&#65junk;&#X42x;b").fromEscaped() == "aABb",
         "legacy numeric prefixes");
   check(GUTF8String("a&unknown;&;b&amp;&tail").fromEscaped() ==

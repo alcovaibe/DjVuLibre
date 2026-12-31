@@ -305,6 +305,9 @@
     <ClInclude Include="..\..\..\libdjvu\GString.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\libdjvu\TextCodec.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\libdjvu\GThreads.h">
       <Filter>Header Files</Filter>
     </ClInclude>
