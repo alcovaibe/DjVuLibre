@@ -20,6 +20,23 @@ cmp "$work/text" "$work/restored"
 echo "PASS: djvused page count and bzz round trip"
 
 sample="$src/doc/lizard2002.djvu"
+# Each little-endian newline splits a code unit in the script reader.
+# Repeat the command to check that the encoding survives the next read.
+cp "$sample" "$work/input.djvu"
+printf '2\n2\n' > "$work/counts"
+printf '\377\376n\000\012\000n\000\012\000' > "$work/utf16"
+printf '\377\376\000\000n\000\000\000\012\000\000\000n\000\000\000\012\000\000\000' > "$work/utf32"
+for script in utf16 utf32; do
+    cp "$work/$script" "$work/script"
+    "$tools/djvused$ext" -f "$work/script" "$work/input.djvu" > "$work/from-file"
+    cat "$work/script" | "$tools/djvused$ext" "$work/input.djvu" > "$work/from-stdin"
+    cmp "$work/counts" "$work/from-file"
+    cmp "$work/counts" "$work/from-stdin"
+    cmp "$work/$script" "$work/script"
+done
+cmp "$sample" "$work/input.djvu"
+echo "PASS: UTF-16LE and UTF-32LE djvused scripts via files and stdin"
+
 "$tools/ddjvu$ext" -format=ppm -mode=foreground -subsample=2 -page=1 \
     "$sample" "$work/explicit.ppm"
 "$tools/ddjvu$ext" --format=ppm -foreground -2 -page 1 \
@@ -198,7 +215,7 @@ test "$("$tools/djvused$ext" -f "$work/dimensions" "$work/sep.djvu")" = 'width=6
 test "$("$tools/djvused$ext" -e size "$work/paper.iw44")" = 'width=6 height=4'
 echo "PASS: separated color runs, escaped OCR, and DjVu and IW44 dimensions"
 
-# A matching R4 page with a title, an outline, a link and two OCR lines.
+# A matching R4 mask for the separated text and metadata fixtures.
 {
     printf 'R4\n64 48\n'
     y=0
@@ -206,6 +223,32 @@ echo "PASS: separated color runs, escaped OCR, and DjVu and IW44 dimensions"
         printf '\010\010\060'
         y=$((y + 1))
     done
+} > "$work/mask.r4"
+
+# U+042F and U+1F600. Pass literal octal escapes through the PostScript
+# parser, including the zero bytes of the surrogate pair and UTF-32LE BOM.
+word=$(printf '(word 4 32 28 40 "\320\257\360\237\230\200")')
+for encoding in utf8 utf16be utf32le; do
+    case $encoding in
+        utf8)    octets='\357\273\277\320\257\360\237\230\200' ;;
+        utf16be) octets='\376\377\004\057\330\075\336\000' ;;
+        utf32le) octets='\377\376\000\000\057\004\000\000\000\366\001\000' ;;
+    esac
+    cp "$work/mask.r4" "$work/original.sep"
+    printf '# T 4:8 24:0 24x8+4+8 (%s)\n' "$octets" >> "$work/original.sep"
+    cp "$work/original.sep" "$work/$encoding.sep"
+    "$tools/csepdjvu$ext" "$work/$encoding.sep" "$work/$encoding.djvu"
+    cmp "$work/original.sep" "$work/$encoding.sep"
+    "$tools/djvutxt$ext" --detail=word "$work/$encoding.djvu" > "$work/$encoding.txt"
+    LC_ALL=C grep -Fq "$word" "$work/$encoding.txt"
+done
+cmp "$work/utf8.txt" "$work/utf16be.txt"
+cmp "$work/utf8.txt" "$work/utf32le.txt"
+echo "PASS: csepdjvu escaped UTF-8, UTF-16BE and UTF-32LE OCR with BOM"
+
+# A title, an outline, a link and two OCR lines.
+{
+    cat "$work/mask.r4"
     cat <<'END'
 # P (Cover)
 # B 0 (First page) (#1)

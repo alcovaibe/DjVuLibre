@@ -69,6 +69,8 @@
 #include "DjVuMessageLite.h"
 #include "BSByteStream.h"
 #include "DjVuText.h"
+#include "TextCodec.h"
+#include "UnicodeByteStream.h"
 #include "DjVuInfo.h"
 #include "IFFByteStream.h"
 #include "DataPool.h"
@@ -84,7 +86,9 @@ static bool verbose = false;
 static bool nosave = false;
 static bool utf8 = false;
 
+#ifdef _WIN32
 static unsigned char utf8bom[] = { 0xef, 0xbb, 0xbf };
+#endif
 
 // Command handlers share the open document and its current selection.
 struct DJVUSEDGlobal
@@ -124,14 +128,16 @@ class ParsingByteStream : public ByteStream
 {
 private:
   enum { bufsize=512 };
-  const GP<ByteStream> &gbs;
+  const GP<ByteStream> gbs;
   ByteStream &bs;
-  unsigned char buffer[bufsize];
+  // Reserve one byte for unget and room for replacement characters
+  // plus a scalar carried over from the previous block.
+  unsigned char buffer[bufsize*3+16];
+  GUTF8String state;
   int  bufpos;
   int  bufend;
   bool goteof;
   ParsingByteStream(const GP<ByteStream> &gbs);
-  int getbom(int c);
 public:
   static GP<ParsingByteStream> create(const GP<ByteStream> &gbs) 
   { return new ParsingByteStream(gbs); }
@@ -156,31 +162,34 @@ ParsingByteStream::eof() // aka. feof
 {
   if (bufpos < bufend) 
     return false;
-  if (goteof)
-    return true;
-  bufend = bufpos = 1;
-  while (bs.read(buffer+bufend,1) && ++bufend<(int)bufsize)
-    if (buffer[bufend-1]=='\r' || buffer[bufend-1]=='\n')
-      break;
-  if (bufend == bufpos)
-    goteof = true;
-  return goteof;
+  while (!goteof)
+    {
+      unsigned char raw[bufsize];
+      unsigned int n = 0;
+      // Do not wait for another line of interactive input.
+      while (n < bufsize && bs.read(raw+n, 1))
+        {
+          ++n;
+          if (raw[n-1] == '\r' || raw[n-1] == '\n') break;
+        }
+      goteof = !n;
+      state = GUTF8String::create(raw, n, state.get_remainder());
+      if (state.length())
+        {
+          bufpos = 1;
+          bufend = 1 + state.length();
+          memcpy(buffer+1, (const char *)state, state.length());
+          return false;
+        }
+    }
+  return true;
 }
 
-size_t 
+size_t
 ParsingByteStream::read(void *buf, size_t size)
 {
-  if (size < 1)
-    return 0;
-  if (bufend == bufpos) 
-    {
-      if (size >= bufsize)
-        return bs.read(buf, size);
-      if (eof())
-        return 0;
-    }
-  if (bufpos + (int)size > bufend)
-    size = bufend - bufpos;
+  if (!size || eof()) return 0;
+  if (size > size_t(bufend-bufpos)) size = bufend-bufpos;
   memcpy(buf, buffer+bufpos, size);
   bufpos += size;
   return size;
@@ -200,36 +209,11 @@ ParsingByteStream::tell() const
   return 0;
 }
 
-int 
-ParsingByteStream::getbom(int c)
+inline int
+ParsingByteStream::get()
 {
-  int i = 0;
-  while (c == utf8bom[i++])
-    {
-      if (i >= 3)
-        i = 0;
-      if (bufpos < bufend || !eof())
-        c = buffer[bufpos++];
-    }
-  while (--i > 0)
-    {
-      unget(c);
-      c = utf8bom[i-1];
-    }
-  return c;
+  return (bufpos < bufend || !eof()) ? buffer[bufpos++] : EOF;
 }
-
-inline int 
-ParsingByteStream::get() // like getc() skipping bom.
-{
-  int c = EOF;
-  if (bufpos < bufend || !eof())
-    c = buffer[bufpos++];
-  if (c == utf8bom[0])
-    return getbom(c);
-  return c;
-}
-
 
 int  
 ParsingByteStream::unget(int c) // like ungetc()
@@ -317,9 +301,9 @@ quoted_token(ParsingByteStream &stream, int delim, bool compat)
             c = read_escape(stream);
         }
       if (c != EOF)
-        str += c;
+        TextCodec::append_byte(str, (char)c);
     }
-  return str;
+  return TextCodec::unescaped(str);
 }
 
 GUTF8String
@@ -422,6 +406,7 @@ get_data_from_file(const char *cmd, ParsingByteStream &pbs, ByteStream &out)
   else
     {
       GP<ByteStream> in=ByteStream::create(GURL::Filename::UTF8(fname),"rb");
+      // Each consumer decodes its own stream, including XML declarations.
       out.copy(*in);
     }
 }
@@ -980,11 +965,11 @@ static bool
 filter_ant(GP<ByteStream> in, GP<ByteStream> out, int flags)
 {
   bool compat = false;
+  GUTF8String decoded;
   if (flags & CHKCOMPAT)
     {
-      GP<ByteStream> mem = ByteStream::create();
-      mem->copy(*in);
-      mem->seek(0);
+      decoded = in->getAsUTF8();
+      GP<ByteStream> mem = ByteStream::create_static((const char *)decoded, decoded.length());
       compat = needs_ant_compatibility(*mem);
       mem->seek(0);
       in = mem;
@@ -1421,12 +1406,7 @@ command_set_xmp(ParsingByteStream &pbs)
   get_data_from_file("set-meta", pbs, *metastream);
   metastream->seek(0);
   // read xmpmetadata
-  int size = metastream->size();
-  char *buffer = new char[size+1];
-  metastream->readall(buffer,size);
-  buffer[size] = 0;
-  GUTF8String xmpmetadata(buffer);
-  delete [] buffer;
+  GUTF8String xmpmetadata = XMLByteStream::create(metastream)->gets(0, 0);
   // possibly select shared annotations.
   if (! g().file)
     {
@@ -2363,7 +2343,7 @@ parse_arguments(int argc, char **argv, GUTF8String &djvufile, GP<ByteStream> &co
             usage();
           const char *script = argv[++i];
           if (arg[1] == 'f')
-            commands = ByteStream::create(GURL::Filename::UTF8(GNativeString(script)), "r");
+            commands = ByteStream::create(GURL::Filename::UTF8(GNativeString(script)), "rb");
           else
             commands = ByteStream::create_static(script, strlen(script));
         }

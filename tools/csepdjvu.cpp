@@ -142,6 +142,7 @@
 #include "GSmartPointer.h"
 #include "GContainer.h"
 #include "ByteStream.h"
+#include "TextCodec.h"
 #include "IFFByteStream.h"
 #include "GRect.h"
 #include "GBitmap.h"
@@ -378,33 +379,6 @@ BufferByteStream::read_geometry(GRect &r)
   return false;
 }
 
-static void
-add_to_string(GUTF8String &s, char *buffer, int len, int &bom)
-{
-  if (!s && !bom && len>=2)
-    {
-      if (buffer[0]==(char)0xfe && buffer[1]==(char)0xff)
-        bom = 0xfeff;
-      if (buffer[0]==(char)0xff && buffer[1]==(char)0xfe)
-        bom = 0xfffe;
-      if (bom)
-        {
-          buffer += 2; 
-          len -= 2;
-        }
-    }
-  if (bom == 0xfeff)
-    for (int i=0; i<len; i+=2)
-      *(uint16_t*)(buffer+i) = ((buffer[i]<<8) | buffer[i+1]);
-  if (bom == 0xfffe)
-    for (int i=0; i<len; i+=2)
-      *(uint16_t*)(buffer+i) = ((buffer[i+1]<<8) | buffer[i]);
-  if (bom)
-    s += GUTF8String((const uint16_t*)buffer, len/2);
-  else
-    s += GUTF8String((const char*)buffer, len);
-}
-
 static int
 read_ps_escape(BufferByteStream &bs)
 {
@@ -432,12 +406,11 @@ read_ps_escape(BufferByteStream &bs)
 bool 
 BufferByteStream::read_ps_string(GUTF8String &s)
 {
-  int bom = 0;
   unsigned int pos = 0;
   char buffer[512];
   if (get() != '(') 
     return false;
-  s = "";
+  GP<ByteStream> text;
   for(;;)
     {
       int c = get();
@@ -451,12 +424,20 @@ BufferByteStream::read_ps_string(GUTF8String &s)
         return false;
       if (pos >= (int)sizeof(buffer))
         {
-          add_to_string(s, buffer, pos, bom);
+          if (!text) text = ByteStream::create();
+          text->writall(buffer, pos);
           pos = 0;
         }
       buffer[pos++] = c;
     }
-  add_to_string(s, buffer, pos, bom);
+  if (!text)
+    {
+      s = TextCodec::decode(buffer, pos);
+      return true;
+    }
+  if (pos) text->writall(buffer, pos);
+  text->seek(0);
+  s = text->getAsUTF8();
   return true;
 }
 
