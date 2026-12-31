@@ -158,10 +158,13 @@ public:
     void normtext(const char *instr, GUTF8String &outstr);
     unsigned int memuse() const;
     static const int version;
+#if !DJVU_LEGACY_ITANIUM_X64
+    // Compatibility entry points only. DjVuTXT owns the wire format.
     void encode(const GP<ByteStream> &bs, 
                 const Zone * parent=0, const Zone * prev=0) const;
     void decode(const GP<ByteStream> &bs, int maxtext,
                 const Zone * parent=0, const Zone * prev=0);
+#endif
   };
   /** Textual data for this page.  
       The content of this string is encoded using the UTF8 code.

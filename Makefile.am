@@ -161,6 +161,11 @@ tests_master2_cxx11_SOURCES = tests/master2/cxx11.cpp
 tests_master2_cxx11_CPPFLAGS = -I$(top_srcdir)
 tests_master2_cxx11_LDADD = libdjvu/libdjvulibre.la
 
+check_PROGRAMS += tests/master2/zone-io
+tests_master2_zone_io_SOURCES = tests/master2/zone-io.cpp
+tests_master2_zone_io_CPPFLAGS = -I$(top_srcdir)/libdjvu
+tests_master2_zone_io_LDADD = libdjvu/libdjvulibre.la
+
 check_PROGRAMS += tests/master2/miniexp-numbers
 tests_master2_miniexp_numbers_SOURCES = tests/master2/miniexp-numbers.c
 tests_master2_miniexp_numbers_CPPFLAGS = -I$(top_srcdir)
@@ -210,6 +215,7 @@ if PINNED_CODECS
 endif
 	if test "x$(build)" = "x$(host)"; then \
 	  ./tests/master2/cxx11$(EXEEXT) || exit 1; \
+	  ./tests/master2/zone-io$(EXEEXT) || exit 1; \
 	  ./tests/master2/miniexp-numbers$(EXEEXT) || exit 1; \
 	  ./tests/master2/reading-order$(EXEEXT) || exit 1; \
 	  ./tests/master2/codec-roundtrip$(EXEEXT) || exit 1; \

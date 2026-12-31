@@ -64,6 +64,17 @@
 
 #include <new>
 
+// Legacy non-virtual member entry points. On Linux x86-64 the Itanium
+// C++ ABI passes 'this' as the first argument of these void functions.
+// Use the original C++ members for all other calling conventions, data
+// models and namespace configurations.
+#if defined(__linux__) && defined(__ELF__) && defined(__x86_64__) && \
+    defined(__LP64__) && defined(__GXX_ABI_VERSION) && defined(HAVE_NAMESPACES)
+# define DJVU_LEGACY_ITANIUM_X64 1
+#else
+# define DJVU_LEGACY_ITANIUM_X64 0
+#endif
+
 #ifndef DJVUAPI
 # ifdef _WIN32
 #  ifdef DJVUAPI_EXPORT

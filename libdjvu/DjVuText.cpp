@@ -248,6 +248,31 @@ DjVuTXT::Zone::memuse() const
 }
 
 
+namespace {
+
+// The wire format uses a different origin for the first child, a new
+// line and the next word. Share the choice of origin in both directions.
+using Zone = DjVuTXT::Zone;
+struct ZoneOrigin
+{
+  int x, y, start;
+  bool downward;
+};
+
+ZoneOrigin zone_origin(DjVuTXT::ZoneType type, const Zone *parent, const Zone *prev)
+{
+  if (prev)
+    {
+      const int start = prev->text_start + prev->text_length;
+      if (type == DjVuTXT::PAGE || type == DjVuTXT::PARAGRAPH || type == DjVuTXT::LINE)
+        return {prev->rect.xmin, prev->rect.ymin, start, true};
+      return {prev->rect.xmax, prev->rect.ymin, start, false};
+    }
+  if (parent)
+    return {parent->rect.xmin, parent->rect.ymax, parent->text_start, true};
+  return {0, 0, 0, false};
+}
+
 #ifndef NEED_DECODER_ONLY
 // Conversion can increase a gap between adjacent words. Never truncate the
 // signed relative offset or the byte count when explicitly re-encoding.
@@ -262,55 +287,23 @@ write_zone_range(ByteStream &bs, const DjVuTXT::Zone &zone, int start)
   bs.write24(zone.children.size());
 }
 
-void 
-DjVuTXT::Zone::encode(
-  const GP<ByteStream> &gbs, const Zone * parent, const Zone * prev) const
+void write_text_zone(ByteStream &bs, const Zone &zone, const Zone *parent, const Zone *prev)
 {
-  ByteStream &bs=*gbs;
-  // Encode type
-  bs.write8(ztype);
-  
-  // Modify text_start and bounding rectangle based on the context
-  // (whether there is a previous non-zero same-level-child or parent)
-  int start=text_start;
-  int x=rect.xmin, y=rect.ymin;
-  int width=rect.width(), height=rect.height();
-  if (prev)
-  {
-    if (ztype==PAGE || ztype==PARAGRAPH || ztype==LINE)
-    {
-      // Encode offset from the lower left corner of the previous
-      // child in the coord system in that corner with x to the
-      // right and y down
-      x=x-prev->rect.xmin;
-      y=prev->rect.ymin-(y+height);
-    } else // Either COLUMN or WORD or CHARACTER
-    {
-      // Encode offset from the lower right corner of the previous
-      // child in the coord system in that corner with x to the
-      // right and y up
-      x=x-prev->rect.xmax;
-      y=y-prev->rect.ymin;
-    }
-    start-=prev->text_start+prev->text_length;
-  }
-  else if (parent)
-  {
-    // Encode offset from the upper left corner of the parent
-    // in the coord system in that corner with x to the right and y down
-    x=x-parent->rect.xmin;
-    y=parent->rect.ymax-(y+height);
-    start-=parent->text_start;
-  }
+  bs.write8(zone.ztype);
+  const ZoneOrigin origin = zone_origin(zone.ztype, parent, prev);
+  const int start = zone.text_start - origin.start;
+  const int x = zone.rect.xmin - origin.x;
+  const int y = origin.downward ? origin.y - zone.rect.ymax : zone.rect.ymin - origin.y;
+  const int width = zone.rect.width(), height = zone.rect.height();
   // Encode rectangle
   bs.write16(0x8000+x);
   bs.write16(0x8000+y);
   bs.write16(0x8000+width);
   bs.write16(0x8000+height);
-  write_zone_range(bs, *this, start);
+  write_zone_range(bs, zone, start);
   const Zone *prev_child = 0;
-  visit_children(*this, [&](const Zone &child) {
-    child.encode(gbs, this, prev_child);
+  visit_children(zone, [&](const Zone &child) {
+    write_text_zone(bs, child, &zone, prev_child);
     prev_child = &child;
   });
 }
@@ -319,11 +312,10 @@ DjVuTXT::Zone::encode(
 // Each caller reserves all its direct children before descending. Pass the
 // same balance through sibling subtrees without changing the Zone ABI.
 static void
-decode_text_zone(DjVuTXT::Zone &zone, const GP<ByteStream> &gbs, int maxtext,
+decode_text_zone(Zone &zone, ByteStream &bs, int maxtext,
                  const DjVuTXT::Zone *parent, const DjVuTXT::Zone *prev,
                  unsigned int &remaining)
 {
-  ByteStream &bs=*gbs;
   zone.ztype = (DjVuTXT::ZoneType)bs.read8();
   if (zone.ztype < DjVuTXT::PAGE || zone.ztype > DjVuTXT::CHARACTER ||
       (parent && zone.ztype <= parent->ztype))
@@ -335,26 +327,10 @@ decode_text_zone(DjVuTXT::Zone &zone, const GP<ByteStream> &gbs, int maxtext,
   int height=(int)bs.read16()-0x8000;
   zone.text_start = (int)bs.read16()-0x8000;
   zone.text_length = bs.read24();
-  if (prev)
-  {
-    if (zone.ztype==DjVuTXT::PAGE || zone.ztype==DjVuTXT::PARAGRAPH ||
-        zone.ztype==DjVuTXT::LINE)
-    {
-      x=x+prev->rect.xmin;
-      y=prev->rect.ymin-(y+height);
-    } else
-    {
-      x=x+prev->rect.xmax;
-      y=y+prev->rect.ymin;
-    }
-    zone.text_start+=prev->text_start+prev->text_length;
-  }
-  else if (parent)
-  {
-    x=x+parent->rect.xmin;
-    y=parent->rect.ymax-(y+height);
-    zone.text_start+=parent->text_start;
-  }
+  const ZoneOrigin origin = zone_origin(zone.ztype, parent, prev);
+  x += origin.x;
+  y = origin.downward ? origin.y - (y + height) : y + origin.y;
+  zone.text_start += origin.start;
   zone.rect=GRect(x, y, width, height);
   unsigned int count = bs.read24();
   if (zone.rect.isempty() || zone.text_start<0 ||
@@ -368,27 +344,62 @@ decode_text_zone(DjVuTXT::Zone &zone, const GP<ByteStream> &gbs, int maxtext,
   while (count > 0)
   {
     DjVuTXT::Zone *child = zone.append_child();
-    decode_text_zone(*child, gbs, maxtext, &zone, prev_child, remaining);
+    decode_text_zone(*child, bs, maxtext, &zone, prev_child, remaining);
     prev_child = child;
     --count;
   }
 }
 
-void
-DjVuTXT::Zone::decode(const GP<ByteStream> &gbs, int maxtext,
-                      const Zone *parent, const Zone *prev)
+void read_zone_tree(Zone &root, ByteStream &bs, int maxtext, const Zone *parent, const Zone *prev)
 {
   unsigned int remaining = DJVU_MAX_TEXT_ZONES - 1;
-  reset_zone(*this);
+  reset_zone(root);
   G_TRY
     {
-      decode_text_zone(*this, gbs, maxtext, parent, prev, remaining);
+      decode_text_zone(root, bs, maxtext, parent, prev, remaining);
     }
   G_CATCH_ALL
-    reset_zone(*this);
+    reset_zone(root);
     G_RETHROW;
   G_ENDCATCH
 }
+
+} // namespace
+
+// These private, non-virtual methods were exported by older libraries.
+// Keep their exact ABI for linked binaries. The stream codec itself only
+// borrows a ByteStream and never retains or reacquires its smart pointer.
+#if DJVU_LEGACY_ITANIUM_X64
+#ifndef NEED_DECODER_ONLY
+void legacy_zone_encode(const Zone *, const GP<ByteStream> &, const Zone *, const Zone *)
+  __asm__("_ZNK4DJVU7DjVuTXT4Zone6encodeERKNS_2GPINS_10ByteStreamEEEPKS1_S8_");
+void legacy_zone_encode(const Zone *zone, const GP<ByteStream> &stream,
+                        const Zone *parent, const Zone *prev)
+{
+  write_text_zone(*stream, *zone, parent, prev);
+}
+#endif
+void legacy_zone_decode(Zone *, const GP<ByteStream> &, int, const Zone *, const Zone *)
+  __asm__("_ZN4DJVU7DjVuTXT4Zone6decodeERKNS_2GPINS_10ByteStreamEEEiPKS1_S8_");
+void legacy_zone_decode(Zone *zone, const GP<ByteStream> &stream, int size,
+                        const Zone *parent, const Zone *prev)
+{
+  read_zone_tree(*zone, *stream, size, parent, prev);
+}
+#else
+#ifndef NEED_DECODER_ONLY
+void DjVuTXT::Zone::encode(const GP<ByteStream> &stream,
+                           const Zone *parent, const Zone *prev) const
+{
+  write_text_zone(*stream, *this, parent, prev);
+}
+#endif
+void DjVuTXT::Zone::decode(const GP<ByteStream> &stream, int size,
+                           const Zone *parent, const Zone *prev)
+{
+  read_zone_tree(*this, *stream, size, parent, prev);
+}
+#endif
 
 void 
 DjVuTXT::normalize_text()
@@ -486,8 +497,7 @@ GUTF8String convert_ocr(const char *data, unsigned int size, DjVuTXT::Zone &root
 
 // The version byte and the zone tree are binary, regardless of the text
 // encoding. Keep the payload outside a GUTF8String until it is validated.
-template<class ReadZones>
-GUTF8String read_ocr(ByteStream &bs, DjVuTXT::Zone &root, int version, ReadZones read_zones)
+GUTF8String read_ocr(ByteStream &bs, Zone &root, int version)
 {
   const unsigned int size = bs.read24();
   std::unique_ptr<char[]> bytes(new char[size]);
@@ -501,7 +511,7 @@ GUTF8String read_ocr(ByteStream &bs, DjVuTXT::Zone &root, int version, ReadZones
     }
   if (v != version)
     G_THROW( ERR_MSG("DjVuText.bad_version") "\t" + GUTF8String(v) );
-  read_zones(size);
+  read_zone_tree(root, bs, size, nullptr, nullptr);
   return convert_ocr(bytes.get(), size, root);
 }
 
@@ -530,7 +540,7 @@ DjVuTXT::encode(const GP<ByteStream> &gbs) const
   if (has_valid_zones())
   {
     bs.write8(Zone::version);
-    page_zone.encode(gbs);
+    write_text_zone(bs, page_zone, nullptr, nullptr);
   }
 }
 #endif
@@ -538,8 +548,7 @@ DjVuTXT::encode(const GP<ByteStream> &gbs) const
 void 
 DjVuTXT::decode(const GP<ByteStream> &gbs)
 {
-  textUTF8 = read_ocr(*gbs, page_zone, Zone::version,
-                     [&](int size) { page_zone.decode(gbs, size); });
+  textUTF8 = read_ocr(*gbs, page_zone, Zone::version);
 }
 
 // Keep the original value copy (including its DLL constructor). The
