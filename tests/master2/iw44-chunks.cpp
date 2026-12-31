@@ -175,6 +175,45 @@ GP<ByteStream> encode(IW44Image::ImageType type)
   return file;
 }
 
+// The encoder factory also accepts compressed input. Starting an encoder
+// after decode_chunk must open fresh coding planes even without a close.
+GP<ByteStream> transcode(const GP<ByteStream> &file, bool close_first)
+{
+  file->seek(0);
+  const auto iff = IFFByteStream::create(file);
+  GUTF8String id;
+  check(iff->get_chunk(id) && id == "FORM:PM44", "Mixed session color form");
+  const auto image = IW44Image::create_encode(IW44Image::COLOR);
+  for (int i = 0; i < 2; ++i)
+    {
+      check(iff->get_chunk(id) && id == "PM44", "Mixed session progressive input");
+      image->decode_chunk(iff->get_bytestream());
+      iff->close_chunk();
+    }
+  iff->seek_close_chunk();
+  check(image->get_serial() == 2, "Two decoded chunks before re-encoding");
+  if (close_first)
+    image->close_codec();
+  const auto output = ByteStream::create();
+  IWEncoderParms params;
+  params.slices = 80;
+  image->encode_chunk(output, params);
+  check(image->get_serial() == 1 && output->size() > 9, "Restart the output sequence at zero");
+  image->close_codec();
+  check(!image->get_serial() && image->get_width() == 19, "Close both codecs and keep maps");
+  output->seek(0);
+  return output;
+}
+
+void mixed_session(const GP<ByteStream> &rgb)
+{
+  const auto reference = transcode(rgb, true);
+  const auto direct = transcode(rgb, false);
+  check(direct->size() == reference->size(), "Mixed session payload size");
+  for (long i = 0, end = direct->size(); i < end; ++i)
+    check(direct->read8() == reference->read8(), "Mixed session encoded bytes");
+}
+
 void reopen(const GP<ByteStream> &file, IW44Image &decoder)
 {
   file->seek(0);
@@ -288,6 +327,7 @@ int main()
     headers(IW44Image::GRAY);
     headers(IW44Image::COLOR);
     GP<ByteStream> gray = encode(IW44Image::GRAY), rgb = encode(IW44Image::COLOR);
+    mixed_session(rgb);
     reuse_decoder(rgb, gray);
     retry_first_chunk(IW44Image::GRAY);
     retry_first_chunk(IW44Image::COLOR);
